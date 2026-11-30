@@ -113,7 +113,7 @@ in the "I want to…" table, copy the recipe.
 
 ## What it solves (matrix-free, one primitive)
 
-Verified against dense ground truth in [`examples/`](examples/) — 65 gallery
+Verified against dense ground truth in [`examples/`](https://github.com/dimaq12/resona/tree/main/examples/) — 65 gallery
 scripts, every metric printed by the script itself:
 
 | task | what | metric |
@@ -197,7 +197,7 @@ selected-mode spectral flow is `eigsh`-cheap (820× over dense at N=4000).
 ## Honesty
 
 The underlying algorithms (SLQ, Lanczos, free probability, Carleman,
-Golub–Welsch) are **classical** and credited in [`NOVELTY.md`](NOVELTY.md).
+Golub–Welsch) are **classical** and credited in [`NOVELTY.md`](https://github.com/dimaq12/resona/blob/main/NOVELTY.md).
 `resona`'s contribution is the **single primitive + matrix-free composition
 algebra + the built-in cost law** as one object — organized around the free
 R/S-transforms the way Fourier analysis organizes signal processing. The unifying claims (the Extraction Law, Φ₁-as-boundary) are
@@ -213,10 +213,10 @@ where it matters, with `rayleigh_polish` — paying only on the defect's support
 The unified picture — the response measure as a conjugate pair, free
 probability (closure, the freeness boundary, the semicircle attractor), the
 defect = shock = edge identity, and the Extraction Law — is in
-[`THEORY.md`](THEORY.md), with reproducible scripts in [`theory/`](theory/).
-The claims are calibrated in [`NOVELTY.md`](NOVELTY.md); open conjectures and
-the research log **including the failures** are in [`FRONTIER.md`](FRONTIER.md).
-The cost of every method is in [`COMPLEXITY.md`](COMPLEXITY.md).
+[`THEORY.md`](https://github.com/dimaq12/resona/blob/main/THEORY.md), with reproducible scripts in [`theory/`](https://github.com/dimaq12/resona/tree/main/theory/).
+The claims are calibrated in [`NOVELTY.md`](https://github.com/dimaq12/resona/blob/main/NOVELTY.md); open conjectures and
+the research log **including the failures** are in [`FRONTIER.md`](https://github.com/dimaq12/resona/blob/main/FRONTIER.md).
+The cost of every method is in [`COMPLEXITY.md`](https://github.com/dimaq12/resona/blob/main/COMPLEXITY.md).
 
 ## License
 
