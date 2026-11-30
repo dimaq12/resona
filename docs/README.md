@@ -12,7 +12,9 @@ mapped to five calls:
 [numerical analysts](personas/numerical-analyst.md)
 
 Task-oriented guides: **find your task in the table, copy the recipe, follow the
-guide, read the full example.**  Every recipe is matrix-free unless noted — you
+guide, read the full example.**  The root **[`COOKBOOK.md`](../COOKBOOK.md)**
+has the task → primitive → snippet recipes with measured numbers and honest
+limits, including one per 4.0 instrument.  Every recipe is matrix-free unless noted — you
 supply a `matvec` (a function `v → A·v`), never a matrix.
 
 ```python
@@ -33,7 +35,7 @@ directly everywhere a matvec is taken — `resona.of(L)`, N read off `.shape`.)
 | grade a problem's structure / cost (Φ₁) | `resona.of(mv,N).effective_rank()` | [measuring-difficulty](measuring-difficulty.md) | [`killer_tasks.py`](../examples/killer_tasks.py) |
 | solve `A x = b` matrix-free | `resona.apply(mv, lambda l: 1/l, b)` | [solving-and-evolving](solving-and-evolving.md) | [`spectral_phenomena/universal_solver.py`](../examples/spectral_phenomena/universal_solver.py) |
 | evolve a (linear) PDE `u_t = A u` | `resona.apply(mv, lambda l: np.exp(t*l), u0)` | [solving-and-evolving](solving-and-evolving.md) | [`nonlinear_pde.py`](../examples/nonlinear_pde.py) |
-| simulate quantum dynamics `e^{-iHt}ψ` | `resona.apply(mv, lambda l: np.exp(-1j*t*l), psi, hermitian=False)` | [solving-and-evolving](solving-and-evolving.md) | [`quantum/`](../examples/quantum/) |
+| simulate quantum dynamics `e^{-iHt}ψ` (H Hermitian) | `resona.apply(mv, lambda l: np.exp(-1j*t*l), psi)` | [solving-and-evolving](solving-and-evolving.md) | [`quantum/`](../examples/quantum/) |
 | solve a NONLINEAR PDE | lift → `resona.apply` | [lifting-nonlinear](lifting-nonlinear.md) | [`nonlinear_pde.py`](../examples/nonlinear_pde.py) |
 | denoise a signal / image | `resona.apply(L, lowpass, x)` | [solving-and-evolving](solving-and-evolving.md) | [`image_anomaly.py`](../examples/image_anomaly.py) |
 | get the spectrum of `A+B` without forming it | `(sA + sB).extreme()` | [composing-operators](composing-operators.md) | [`killer_tasks.py`](../examples/killer_tasks.py) |
@@ -74,6 +76,20 @@ directly everywhere a matvec is taken — `resona.of(L)`, N read off `.shape`.)
 | tell integrable from chaotic (is there a lift?) | `resona.cost.level_spacing_ratio(λ)` | [measuring-difficulty](measuring-difficulty.md) | [`quantum/integrability_detector.py`](../examples/quantum/integrability_detector.py) |
 | find conserved charges blind | `resona.lift.conserved_charge(H, basis)` | [lifting-nonlinear](lifting-nonlinear.md) | [`quantum/integrability_detector.py`](../examples/quantum/integrability_detector.py) |
 | get a condition number matrix-free (a LOWER bound; `polish=True` for exact edges) | `resona.of(mv,N).condition()` | [measuring-difficulty](measuring-difficulty.md) | [`killer_tasks.py`](../examples/killer_tasks.py) |
+| certify Arnoldi Ritz values — drop the ghosts at zero matvecs (4.0) | `resona.cloud(mv, N).certify(tol)` | [precision-and-defects](precision-and-defects.md) | [`v4_showcase.py`](../examples/v4_showcase.py) |
+| read complex dispersion (damping + sign) from a solver's error (4.0) | `resona.defect.defect_phase(P_n, P_2n, t, n, P_4n=)` | [precision-and-defects](precision-and-defects.md) | [`v4_showcase.py`](../examples/v4_showcase.py) |
+| find a transition without knowing its energy (4.0) | `resona.defect.hard_points(family, ks, None, E=None)` / `(family, ks, B, E="auto")` | [precision-and-defects](precision-and-defects.md) | [`v4_showcase.py`](../examples/v4_showcase.py) |
+| rank + effective rank of an operator from p matvecs (4.0) | `resona.cost.mp_rank(A, probes=128)` | [measuring-difficulty](measuring-difficulty.md) | [`v4_showcase.py`](../examples/v4_showcase.py) |
+| read a Weyl exponent through an unknown shift / resolvent (4.0) | `resona.cost.weyl_exponent(λ, k=2)` | [measuring-difficulty](measuring-difficulty.md) | [`v4_showcase.py`](../examples/v4_showcase.py) |
+| typical LDOS (Anderson order parameter) on a block of sites (4.0) | `resona.local_density(mv, V, xs, typical=True)` | [reading-spectra](reading-spectra.md) | [`v4_showcase.py`](../examples/v4_showcase.py) |
+| predict a large spectrum from two small ones (4.0) | `resona.beta.beta_spectrum(E0, Emax, μ1, μ2, N, ref=(λ_D1, λ_D2))` | [reading-spectra](reading-spectra.md) | [`v4_showcase.py`](../examples/v4_showcase.py) |
+| exact band-merger time of the free heat flow (4.0) | `resona.flow.shock_time(s, caustic=True)` | [composing-operators](composing-operators.md) | [`v4_showcase.py`](../examples/v4_showcase.py) |
+| order matrix of a gate / operator schedule (4.0) | `K, counts = resona.free.order_matrix(seq, whiten=False)` | [composing-operators](composing-operators.md) | [`v4_showcase.py`](../examples/v4_showcase.py) |
+| clean a covariance without shrinking its spikes (4.0) | `resona.free.rie_clean(eigs, q)` (4.0 default) | [composing-operators](composing-operators.md) | [`v4_showcase.py`](../examples/v4_showcase.py) |
+| second-order eigenvalue response ∂²λ (4.0) | `resona.wkernel.hessian(λ, V, Bs)` | [inverse-problems](inverse-problems.md) | [`v4_showcase.py`](../examples/v4_showcase.py) |
+| complete a truncated spectral measure (4.0) | `resona.from_measure(λ, w, ref_measure=(λ0, w0))` | [inverse-problems](inverse-problems.md) | [`v4_showcase.py`](../examples/v4_showcase.py) |
+| reduce TRANSPORT data (travelling waves) and forecast (4.0) | `rec, predict_at = resona.lift.shadow_rom(U, rank)` | [lifting-nonlinear](lifting-nonlinear.md) | [`v4_showcase.py`](../examples/v4_showcase.py) |
+| fixed point of an iteration from its trajectory (4.0) | `mv, rmv, r, predict = resona.lift.koopman(X, affine=True)`; `predict(np.inf)` | [lifting-nonlinear](lifting-nonlinear.md) | [`v4_showcase.py`](../examples/v4_showcase.py) |
 
 ## The mental model
 
@@ -106,8 +122,10 @@ Plus the **theory modules** (`wkernel`, `lift`, `beta`, `defect`, `free`,
 - **You supply a matvec**, not a matrix. Sparse/implicit operators are the point.
 - **Forward is matrix-free and cheap** (cost = the matvec); **inverse is polynomial
   in N** — see [`COMPLEXITY.md`](../COMPLEXITY.md).
-- **`hermitian=False`** in `apply` for non-symmetric operators or complex `f`
-  (quantum `e^{-iHt}`); the default symmetric path is cheapest.
+- **`hermitian=False`** in `apply` is for **non-symmetric** operators (Arnoldi).
+  A complex `f` on a Hermitian H — quantum `e^{-iHt}` — stays on the default
+  Lanczos path (since 3.2.0 it keeps complex `f(θ)`; measured 4.4e-16 vs `scipy` `expm`),
+  which is the cheapest: ~10× faster than Arnoldi for a real start vector.
 - **Honest limits** are stated in each guide (conditioning, regularization,
   approximation order) — resona reports the real number, never a headline.
 

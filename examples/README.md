@@ -11,6 +11,7 @@ python3 examples/<dir>/<name>.py
 ## Core (root)
 | file | what | metric |
 |------|------|--------|
+| 🎯 `v4_showcase.py` | **resona 4.0 — ten head-to-heads** vs the textbook baseline, one scoreboard | shadow_rom 5e-15 vs POD 87%; Thue–Morse 3000×; caustic exact; 2.4 s |
 | ⭐ `grand_tour.py` | **the whole theory in one chained pipeline** — all 8 modules, consistent | Δm 0.01, beta 0.6%, t_c≈1, design 3e-15 |
 | `killer_tasks.py` | 5 flagship matrix-free tasks (log-det, Hessian, A+B, trainability, Φ₁) | see table in README |
 | `nonlinear_pde.py` | nonlinear Burgers via Cole–Hopf lift → `resona.apply` | residual 4.8e-9 |
@@ -20,7 +21,7 @@ python3 examples/<dir>/<name>.py
 | `tracy_widom_edge.py` | universal fluctuation law of `extreme()` | std·N^⅔→1.27, exp −0.65 |
 | `inverse_spectral.py` | hear the shape of an operator — the inverse of `of` (`from_measure`) | recover 3e-7; eigenvalues-alone fail |
 | `signals.py`, `image_anomaly.py` | spectral analysis of 1D signals / images | — |
-| 🎯 `covariance_cleaning.py` | FREE DECONVOLUTION: un-add MP noise from a sample covariance (RIE) | 1.81x closer, 95% of oracle; risk self-deception 4.15x → 0.94x |
+| 🎯 `covariance_cleaning.py` | FREE DECONVOLUTION: un-add MP noise from a sample covariance (RIE) | 1.84x closer, 96% of oracle; risk self-deception 4.15x → 0.93x |
 | 🎯 `defect_spectroscopy.py` | the solver's ERROR read back as physics (generator + band spectrum) | generator to 4.2e-5 (Richardson-checked); barycentre holds 5% noise, ratio dies at 1e-5 |
 | 🎯 `certified_logdet.py` | Gauss–Radau brackets: the answer PROVABLY inside | GP variance certified, width →3.8e-4; truncation vs scatter separated |
 
@@ -37,6 +38,7 @@ python3 examples/<dir>/<name>.py
 | `hubbard_mott.py` | Hubbard Mott crossover via trace moments, no sign problem | DOS depletes 0.114→0.024 (79%) |
 | `syk_chaos.py` | SYK free vs maximally-chaotic via self-averaging | CV gap +20% (correct direction) |
 | `heisenberg_thermo.py` | full thermodynamics Z,F,E,S,Cv from the spectrum | E err 0.6% @ L=10; L=20 = 9 TB for eigh |
+| 🎯 `golden_quantum_scars.py` | Lucas numbers in real quantum spectra: PXP Rydberg rings (L=6 sectors, L=18 scars) + Harper edges at Φ=2/3, 3/5 | E² = 1/3/7 per k-sector; Néel revival F=0.776 at t=4.8 (4484× floor, dense-checked 5.6e-15); 1+√3, φ² to ≤9e-16 |
 | 🎯 `integrability_detector.py` | is it integrable? ⟨r⟩ + blind conserved-charge search | ⟨r⟩ 0.392/0.532 (refs .386/.531); 4 vs 1 charges |
 | 🎯 `chern_from_noise.py` | a topological INTEGER from Krylov chains (Haldane, real space) | trivial: 0.0000 exact; topological ±0.92→±0.97 with L |
 | `thermal_response.py` | S(ω) by typicality where dense dies (L=14, D=16384) | L=8 calibration printed; sum rule C(0)=⟨O²⟩ agrees |

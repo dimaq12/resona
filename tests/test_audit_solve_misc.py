@@ -128,7 +128,12 @@ def test_shock_time_two_atoms_finite_and_pinned():
     assert tc is not None
     assert np.isfinite(tc)
     assert 0.0 < tc < 4.0
-    # hard pin: the converged value must be byte-identical (the g0-threading
-    # speed optimisation was deliberately SKIPPED to keep this exact).
-    assert tc == pytest.approx(0.8812830188679245, abs=0, rel=0)
+    # hard pin: the converged value must be byte-identical.  4.0: bracket +
+    # bisection replaced the 160-point scan (was the grid point 0.88128…).
+    assert tc == pytest.approx(0.8758863124847411, abs=0, rel=0)
     assert tc == shock_time(s)                          # deterministic across runs
+    # exact caustic: of(A) carries SLQ weights (not exactly ½/½) → the exact
+    # t_c of THAT measure, (2)²/(w₁^⅓+w₂^⅓)³ ≈ 1 to ~1e-3
+    assert shock_time(s, caustic=True) == pytest.approx(1.0, abs=1e-3)
+    exact = resona.Spectral(np.array([-1.0, 1.0]), np.array([0.5, 0.5]))
+    assert shock_time(exact, caustic=True) == pytest.approx(1.0, abs=1e-14)

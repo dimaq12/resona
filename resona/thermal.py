@@ -65,14 +65,60 @@ def expect(Hmv: Callable, Omv: Callable, beta: float, N: int, probes: int = 8,
     return mean, float(np.std(dev, ddof=1) / np.sqrt(probes))
 
 
+def _evolve_all(Hmv, v, ts, k, tol):
+    """e^{−iHt}·v for every t in ts from ONE Lanczos basis of v (H Hermitian):
+    columns of an (N, len(ts)) array, or None if the a-posteriori Krylov
+    error β_k·|e_kᵀ e^{−iT t} e₁| exceeds tol·‖v‖ at some t."""
+    from .spectral import _lanczos_core
+    nv = float(np.linalg.norm(v))
+    al, be, V = _lanczos_core(Hmv, np.asarray(v, complex) / nv, k + 1, True)
+    m = len(al)
+    if m > k:                                   # no breakdown: estimate the error
+        beta_k = float(be[k - 1])
+        al, be, V, m = al[:k], be[:k - 1], V[:, :k], k
+    else:
+        beta_k = 0.0                            # invariant subspace: exact
+    T = np.diag(al) + np.diag(be[:m - 1], 1) + np.diag(be[:m - 1], -1)
+    th, U = np.linalg.eigh(T)
+    C = U @ (np.exp(-1j * th[:, None] * ts[None, :]) * U[0, :, None])   # (m, nt)
+    if beta_k * float(np.max(np.abs(C[-1]))) > tol:
+        return None
+    return nv * (V @ C)
+
+
+def _correlator_one_basis(Hmv, Omv, beta, ts, N, probes, k, seed, tol=1e-12):
+    """C(t) on the whole grid from one Krylov basis per vector — the basis of
+    ψ_β (and of Oψ_β) does not depend on t.  None → the caller's stepping
+    path (the basis is too short for the largest t)."""
+    out = np.zeros((probes, len(ts)), complex)
+    wts = np.zeros(probes)
+    for p in range(probes):
+        psi, w = state(Hmv, beta, N, seed=seed + p, k=k)
+        wts[p] = w
+        phi = np.asarray(Omv(psi), complex)
+        Ps = _evolve_all(Hmv, psi, ts, k, tol)
+        Fs = None if Ps is None else _evolve_all(Hmv, phi, ts, k, tol)
+        if Fs is None:
+            return None
+        for i in range(len(ts)):
+            out[p, i] = np.vdot(Ps[:, i], np.asarray(Omv(Fs[:, i]), complex))
+    return (out * wts[:, None]).sum(0) / wts.sum()
+
+
 def correlator(Hmv: Callable, Omv: Callable, beta: float, ts, N: int,
                probes: int = 4, k: int = 64, seed: int = 0) -> np.ndarray:
     """C(t) = ⟨O(t) O⟩_β = ⟨ψ_β| e^{iHt} O e^{−iHt} O |ψ_β⟩, typicality-averaged.
 
-    Per probe and time: two real-time Krylov evolutions (`apply`,
-    hermitian=False) — O(len(ts) · probes · k) matvecs.  FFT C(t) for the
-    spectral function S(ω)."""
+    H must be Hermitian (as everywhere in this module).  The Krylov basis of
+    ψ_β and of O·ψ_β does not depend on t, so by default ONE Lanczos basis
+    per vector serves the whole time grid — O(probes · k) matvecs — and is
+    used only when its a-posteriori error β_k·|e_kᵀe^{−iTt}e₁| stays below
+    1e-12 at every t; otherwise (t·‖H‖ too large for k) the per-step
+    Krylov evolution below is used.  FFT C(t) for the spectral function S(ω)."""
     ts = np.asarray(ts, float)
+    fast = _correlator_one_basis(Hmv, Omv, beta, ts, N, probes, k, seed)
+    if fast is not None:
+        return fast
     dts = np.diff(ts)
     uniform = len(ts) > 1 and np.allclose(dts, dts[0])
     out = np.zeros((probes, len(ts)), complex)

@@ -23,6 +23,9 @@ from typing import Callable, Sequence, Union
 
 import numpy as np
 
+__all__ = ["cauchy", "r_transform", "s_transform", "r_inverse", "s_inverse", "free_convolution",
+           "carleman_scalar", "conserved_charge", "carleman_gf", "koopman", "shadow_rom"]
+
 Spectrum = Union["object", tuple]
 ArrayLike = Union[float, Sequence[float], np.ndarray]
 
@@ -34,10 +37,14 @@ def _nw(s):
     return np.asarray(nodes, float), np.asarray(weights, float)
 
 
-def cauchy(s: Spectrum, z: complex) -> complex:
-    """Stieltjes/Cauchy transform G(z) = Σ w_i/(z − λ_i) of a spectrum."""
+def cauchy(s: Spectrum, z) -> Union[complex, np.ndarray]:
+    """Stieltjes/Cauchy transform G(z) = Σ w_i/(z − λ_i) of a spectrum;
+    z scalar or array (the result has z's shape)."""
     nodes, w = _nw(s); w = w / w.sum()
-    return np.sum(w / (z - nodes))
+    zz = np.asarray(z)
+    if zz.ndim == 0:
+        return np.sum(w / (z - nodes))
+    return np.sum(w / (zz[..., None] - nodes), axis=-1)
 
 
 def r_transform(s: Spectrum, w: ArrayLike, tol: float = 1e-7) -> Union[float, np.ndarray]:
@@ -294,32 +301,127 @@ def carleman_gf(p: int, n: int, func: Callable) -> tuple:
 
 
 def koopman(snapshots: np.ndarray, rank: int | None = None,
-            rtol: float = 1e-10) -> tuple:
+            rtol: float = 1e-10, affine: bool = False) -> tuple:
     """DATA → OPERATOR: the action of the Koopman/DMD propagator, never formed.
 
     `snapshots`: (n_features, n_times) trajectory matrix of a dynamical
     system.  One thin SVD of X₀ = snapshots[:, :-1] gives the least-squares
     propagator  K = X₁ X₀⁺  in its rank-r POD basis:  K̃ = UᵀX₁ V Σ⁻¹  (r×r).
-    Returns (matvec, rmatvec, r) — the action of K̃ and K̃ᵀ on R^r — so the
+    Returns (matvec, rmatvec, r) — the action of K̃ and K̃* on R^r (C^r for
+    complex snapshots, e.g. I/Q or wavefunction data) — so the
     WHOLE library falls onto data: `cloud(matvec, r)` reads the dynamics'
     frequencies/damping, `cost.is_extractable` grades it, etc.
 
     THE LIFT VIEW: for nonlinear dynamics, feed lifted observables (delay
     stacks, monomials) as rows — Koopman is the data-driven Carleman.
 
+    affine=True: the AFFINE model x_{t+1} = K x_t + c (a fixed point x* ≠ 0,
+    e.g. gradient descent toward w*, a shifted oscillator).  The propagator
+    is fitted on the INCREMENTS ΔX_t = X_{t+1} − X_t, where the unknown
+    offset cancels exactly (ΔX_{t+1} = K ΔX_t), and a fourth value is
+    returned: predict(steps) — the state `steps` after the LAST snapshot,
+        x_{T+s} = x_T + U Σ_{j=1..s} K̃ʲ (Uᵀ ΔX_{T−1})
+    (steps=np.inf → the fixed point x* = x_T + U K̃(I−K̃)⁻¹ Uᵀ ΔX_{T−1}).
+
     HONEST LIMITS: the rank cutoff (singular values below rtol·σ₁ dropped) is
     REPORTED via r — a hard low-rank truncation, not a free lunch; short or
     noisy data make K̃ a least-squares fit, not the true propagator; continuous
     frequencies follow as log(λ)/Δt with the usual aliasing caveats.
     """
-    X = np.asarray(snapshots, float)
+    X = np.asarray(snapshots)
+    if not np.issubdtype(X.dtype, np.inexact):
+        X = X.astype(float)                    # complex data keeps its phase
+    xlast = X[:, -1]
+    if affine:
+        if X.shape[1] < 3:
+            raise ValueError("koopman(affine=True) needs ≥ 3 snapshots")
+        X = np.diff(X, axis=1)                 # increments: the offset cancels
     X0, X1 = X[:, :-1], X[:, 1:]
     U, sv, Vt = np.linalg.svd(X0, full_matrices=False)
     r = int(np.sum(sv > rtol * sv[0]))
     if rank is not None:
         r = min(r, int(rank))
     U, sv, Vt = U[:, :r], sv[:r], Vt[:r]
-    M = U.T @ X1 @ Vt.T / sv[None, :]          # r×r reduced propagator (formed:
-    mv = lambda v: M @ v                       # r is DATA-rank, tiny by design)
-    rmv = lambda v: M.T @ v
-    return mv, rmv, r
+    M = U.conj().T @ X1 @ Vt.conj().T / sv[None, :]   # r×r reduced propagator
+    mv = lambda v: M @ v                       # (formed: r is DATA-rank, tiny)
+    rmv = lambda v: M.conj().T @ v
+    if not affine:
+        return mv, rmv, r
+    d_last = U.conj().T @ X[:, -1]             # last increment, reduced
+
+    def predict(steps):
+        if np.isinf(steps):
+            return xlast + U @ np.linalg.solve(np.eye(r) - M, M @ d_last)
+        acc = np.zeros(r, M.dtype if np.iscomplexobj(M) else float)
+        d = d_last
+        for _ in range(int(steps)):
+            d = M @ d
+            acc = acc + d
+        return xlast + U @ acc
+    return mv, rmv, r, predict
+
+
+def shadow_rom(snapshots: np.ndarray, rank: int = 2) -> tuple:
+    """Modulus–phase ("shadow") reduced-order model of a space–time field —
+    the lift in which TRANSLATION is linear.
+
+    Plain POD of a travelling profile u(x − ct) needs many modes (the
+    Kolmogorov n-width barrier: a shift rotates every Fourier phase).  In
+    Fourier modulus–phase coordinates the same motion is trivial:
+        A(k,t) = |û(k,t)|            — invariant under translation (rank 1),
+        Φ(k,t) = unwrap_t arg û(k,t) = φ₀(k) − k·c·t   (rank 2, LINEAR in t).
+    Each is truncated to `rank` by its own SVD and the field rebuilt as
+    ifft(A_r · e^{iΦ_r}).
+
+    snapshots : (n_space, n_times), real or complex, on a periodic grid.
+    Returns (reconstruction, predict_at): the rank-r field on the sampled
+    times, and predict_at(t) for fractional/future time indices (Φ's time
+    modes extended by their least-squares LINEAR trend, A's held at the
+    nearest sample — exact for pure translation).
+
+    HONEST LIMITS: the lift is made for transport (fronts, solitons, waves of
+    slowly varying shape).  The time-unwrap of the phase needs |k·c·Δt| < π
+    per step for every mode carrying energy; modes with near-zero modulus
+    carry meaningless phase — Φ is truncated in the modulus-weighted norm so
+    they cannot steer the basis.  For
+    genuinely diffusive / mixing fields plain POD (`koopman`) is the right
+    basis.
+    """
+    U0 = np.asarray(snapshots)
+    if U0.ndim != 2:
+        raise ValueError("shadow_rom expects a (n_space, n_times) array")
+    real = not np.iscomplexobj(U0)
+    n_x, n_t = U0.shape
+    r = max(1, min(int(rank), n_t))
+    F = np.fft.rfft(U0, axis=0) if real else np.fft.fft(U0, axis=0)
+    amp = np.abs(F)
+    phase = np.unwrap(np.angle(F), axis=1)
+
+    def trunc(Mx, wk=None):
+        Uu, sv, Vt = np.linalg.svd(Mx if wk is None else wk[:, None] * Mx,
+                                   full_matrices=False)
+        Uu = Uu[:, :r] * sv[:r]
+        return (Uu if wk is None else Uu / wk[:, None]), Vt[:r]
+    Ua, Va = trunc(amp)
+    # the phase of a near-empty mode is noise (and unwraps to huge values):
+    # truncate Φ in the modulus-WEIGHTED norm so it cannot steer the basis
+    wk = amp.mean(axis=1)
+    wk = wk / max(wk.max(), 1e-300) + 1e-12
+    Up, Vp = trunc(phase, wk)
+    inv = (lambda G: np.fft.irfft(G, n=n_x, axis=0)) if real else \
+          (lambda G: np.fft.ifft(G, axis=0))
+    rebuild = lambda va, vp: inv(np.maximum(Ua @ va, 0.0) * np.exp(1j * (Up @ vp)))
+    rec = rebuild(Va, Vp)
+    tg = np.arange(n_t, dtype=float)
+    trend = np.polyfit(tg, Vp.T, 1) if n_t > 1 else np.vstack([np.zeros(r), Vp[:, 0]])
+
+    def predict_at(t_query):
+        tq = np.atleast_1d(np.asarray(t_query, float))
+        va = np.vstack([np.interp(tq, tg, Va[j]) for j in range(r)])
+        vp = trend[0][:, None] * tq[None, :] + trend[1][:, None]
+        inside = (tq >= 0) & (tq <= n_t - 1)
+        for j in range(r):
+            vp[j, inside] = np.interp(tq[inside], tg, Vp[j])
+        out = rebuild(va, vp)
+        return out[:, 0] if np.ndim(t_query) == 0 else out
+    return rec, predict_at

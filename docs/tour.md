@@ -136,13 +136,13 @@ b = rng.standard_normal(2000)
 mv5 = lambda v: A @ v + v                          # A + I  (decently conditioned)
 x  = resona.apply(mv5, lambda l: 1/l, b)           # solve (A+I)x = b
 u  = resona.apply(mv, lambda l: np.exp(-0.1*l), b) # heat / diffusion
-psi = resona.apply(mv, lambda l: np.exp(-1j*l), b.astype(complex),
-                   hermitian=False)                # quantum e^{-iA}ψ
+psi = resona.apply(mv, lambda l: np.exp(-1j*l), b)  # quantum e^{-iA}ψ (A symmetric)
 print(np.linalg.norm(A @ x + x - b) / np.linalg.norm(b))   # ~1e-7 from 48 matvecs
 ```
 
-🎓 Krylov evaluation of matrix functions: Lanczos (symmetric) / Arnoldi
-(general, complex f). One engine = solver + integrator + filter.
+🎓 Krylov evaluation of matrix functions: Lanczos (symmetric — real or complex
+f, so `e^{-iA}` stays here) / Arnoldi (`hermitian=False`, for a non-symmetric
+operator). One engine = solver + integrator + filter.
 `examples/spectral_phenomena/universal_solver.py`, `affine_flow.py`,
 the JWST denoiser in the README.
 
@@ -154,12 +154,12 @@ the JWST denoiser in the README.
 Find the right change of variables — the **lift** — and Stop 5 solves them.
 
 ```python
-# logistic ODE  ẋ = x − x²  →  EXACTLY linear on z = (x, x², x³, …)
-M = resona.lift.carleman_scalar([0.0, 1.0, -1.0], order=8)
+# logistic ODE  ẋ = x − x²  →  EXACTLY linear on z = (1, x, x², …)
+M = resona.lift.carleman_scalar([0.0, 1.0, -1.0], order=8)   # (order+1)² matrix
 x0, dt = 0.1, 0.05
-z = np.array([x0 ** j for j in range(1, 9)])
+z = np.array([x0 ** j for j in range(0, 9)])
 z = resona.apply(lambda v: M @ v, lambda l: np.exp(dt * l), z, hermitian=False)
-print(z[0].real)                      # x(0.05), machine-accurate per step
+print(z[1].real)                      # x(0.05), machine-accurate per step
 ```
 
 🎓 Carleman linearization; Cole–Hopf does Burgers (`examples/nonlinear_pde.py`,
@@ -266,7 +266,13 @@ Shor. The library never claims to break it; it claims to *price* it.
 ## Where next
 
 - **[Cookbook](README.md)** — "I want to…" recipes, one line each.
-- **[Examples gallery](../examples/README.md)** — 44 verified scripts, from
+- **[What's new in 4.0](../COOKBOOK.md)** — the 4.0 instruments, each with a
+  measured number and its honest limit: `Cloud.certify` (drop Arnoldi ghosts,
+  zero matvecs), `shock_time(caustic=True)`, `hard_points(E=None | "auto")`,
+  `lift.shadow_rom` / `koopman(affine=True)`, `wkernel.hessian`, `cost.mp_rank`,
+  `cost.weyl_exponent`, `free.order_matrix`, `defect.defect_phase`.  All twelve
+  head-to-heads run in seconds: `python examples/v4_showcase.py`.
+- **[Examples gallery](../examples/README.md)** — 65 verified scripts, from
   sorting to JWST images to quantum chains; each prints its own metrics.
 - **[THEORY.md](../THEORY.md)** / **[FRONTIER.md](../FRONTIER.md)** — the
   unified picture, the open conjectures, and the recorded failures.

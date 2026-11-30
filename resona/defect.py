@@ -31,6 +31,10 @@ from typing import Callable, Sequence
 
 import numpy as np
 
+__all__ = ["defect", "richardson", "richardson_limit", "sigma_min", "normality", "hard_points",
+           "pseudospectrum_radius", "pseudospectrum", "defect_jump", "generator_read",
+           "defect_phase", "generator_read_converged", "defect_barycentres"]
+
 
 def defect(P_n, P_2n) -> np.ndarray:
     """The defect D_n = P_n − P_{2n} — the module's OWNED OBJECT.
@@ -152,7 +156,44 @@ def normality(A, N: int | None = None, rmatvec: Callable | None = None,
     return est, se
 
 
-def hard_points(family: Callable, ks, B, N: int | None = None, E: float = 0.0,
+def _omega2_curvature(family, ks, N, probes, seed):
+    """E=None branch of `hard_points`: |d²Ω₂/dk²| from one block matvec and
+    the two spectral edges per k — no resolvent, no CG, no energy."""
+    from scipy.sparse.linalg import LinearOperator, eigsh
+    if len(ks) < 11:
+        raise ValueError("hard_points(E=None) needs ≥ 11 scan points (curvature + smoothing)")
+    Z = None
+    om = np.empty(len(ks))
+    v0 = None
+    for i, k in enumerate(ks):
+        Hk = family(float(k))
+        n = N if callable(Hk) else Hk.shape[0]
+        if n is None:
+            raise ValueError("hard_points(family→matvec, ...) needs N")
+        if Z is None:
+            Z = np.random.default_rng(seed).choice([-1.0, 1.0], size=(n, probes))
+        op = (LinearOperator((n, n), matvec=Hk, dtype=float) if callable(Hk) else Hk)
+        if n <= 64:
+            ev = np.linalg.eigvalsh(np.asarray(op @ np.eye(n)) if callable(Hk) else Hk)
+            e0, em = float(ev[0]), float(ev[-1])
+        else:
+            e0, w0 = eigsh(op, k=1, which="SA", tol=1e-8, v0=v0)
+            em = eigsh(op, k=1, which="LA", tol=1e-8, return_eigenvectors=False)
+            e0, em, v0 = float(e0[0]), float(em[0]), w0[:, 0]
+        HZ = (np.column_stack([np.asarray(Hk(Z[:, j])) for j in range(probes)])
+              if callable(Hk) else np.asarray(Hk @ Z))
+        W = (HZ - e0 * Z) / max(em - e0, 1e-300)
+        m1 = float(np.sum(Z * W)) / (n * probes)
+        m2 = float(np.sum(W * W)) / (n * probes)
+        r = max(m2 / m1 ** 2, 1.0001)
+        om[i] = 0.5 - 2.0 ** (-((r - 1) + np.sqrt(r * (r - 1))))
+    d2 = np.gradient(np.gradient(om, ks), ks)
+    prof = np.abs(np.convolve(d2, np.ones(5) / 5, "same"))
+    prof[:5] = 0.0; prof[-5:] = 0.0                 # finite-difference / window edges
+    return float(ks[int(np.argmax(prof))]), prof
+
+
+def hard_points(family: Callable, ks, B, N: int | None = None, E: float | str | None = 0.0,
                 eta: float = 0.08, probes: int = 8, seed: int = 0,
                 cg_tol: float = 1e-7) -> tuple[float, np.ndarray]:
     """Locate the HARD points of a parametric family — avoided crossings /
@@ -171,13 +212,62 @@ def hard_points(family: Callable, ks, B, N: int | None = None, E: float = 0.0,
     E      : energy window centre (where the crossing is sought); eta: resolvent
              smoothing (smaller → sharper peak, more CG work).
     Returns (k_star, profile): the peak parameter and the Φ_η profile over ks.
+
+    E=None — the BLIND detector (no energy, no CG, B unused): per k one block
+    matvec H(k)·Z on fixed Rademacher probes and the two edges E₀(k), E_max(k)
+    give the edge-normalized moment ratio r = m₂/m₁² of (H − E₀)/(E_max − E₀),
+    Ω₂ = ½ − 2^{−a}, a = (r−1) + √(r(r−1)); the profile is the smoothed
+    |d²Ω₂/dk²| (5-point window, 5 points dropped at each end; ≥ 11 points).
+    Invariant to H → H + μ·I (the edges move with μ).  Measured on the
+    periodic TFIM (g_c = 1), L = 8/10/12: peak at g = 0.90/0.92/0.94, and a
+    no-transition control (longitudinal field h_z = 1.5) has a ~4× lower
+    peak.  A SCALE parameter (Kramers–Wannier g ↔ 1/g) is better scanned in
+    its log: ``family=lambda s: H(np.exp(s))`` over ``ks=np.log(g)`` puts the
+    peak at g = 1.00 for L = 8, 10, 12 — at the price of a lower control
+    contrast (~2.5–3×).  HONEST: the read is a global-moment one — it sees
+    many-body reshaping of the whole spectrum; a single gap closing inside
+    one band barely moves it (use E="auto" or a known E there).  An open
+    chain (L−1 bonds, L fields) drifts further: g ≈ 0.72–0.80.
+
+    E="auto" — the resolvent scan at the spectral BARYCENTRE
+    Ê = Tr H(k_mid)/N, read by Hutchinson (Rademacher probes) at the middle
+    of the scan: for a family whose gap closes at the band centre under an
+    unknown shift (chiral / particle-hole-symmetric bands + μ·I) this finds
+    the energy without being told.  HONEST: it assumes the closing happens
+    at the barycentre — a ground-state gap at the spectral EDGE is not found
+    this way.  Ê is exact for an explicit matrix (mean of the diagonal);
+    for a matvec it is a Hutchinson estimate with noise ~‖H‖_F/(N√probes),
+    which shifts k* (measured on SSH, 8 probes: k* = −0.04 vs 0.00).
     """
+    if E is None:
+        return _omega2_curvature(family, np.atleast_1d(np.asarray(ks, float)), N,
+                                 max(int(probes), 1), seed)
+    if isinstance(E, str):
+        if E != "auto":
+            raise ValueError(f"E must be a float, None or 'auto'; got {E!r}")
+        ks_ = np.atleast_1d(np.asarray(ks, float))
+        Hm = family(float(ks_[len(ks_) // 2]))
+        n = N if callable(Hm) else Hm.shape[0]
+        if n is None:
+            raise ValueError("hard_points(family→matvec, ...) needs N")
+        if hasattr(Hm, "diagonal"):                 # explicit matrix: exact trace
+            E = float(np.mean(np.asarray(Hm.diagonal())))
+        else:                                       # matvec: Hutchinson estimate
+            Zr = np.random.default_rng(seed).choice([-1.0, 1.0], size=(n, max(int(probes), 1)))
+            HZ = np.column_stack([np.asarray(Hm(Zr[:, j])) for j in range(Zr.shape[1])])
+            E = float(np.sum(Zr * HZ)) / Zr.size
     import warnings
     from scipy.sparse.linalg import LinearOperator, cg
     rng = np.random.default_rng(seed)
     ks = np.atleast_1d(np.asarray(ks, float))
     Bmv = B if callable(B) else (lambda v: B @ v)
     unconverged = [0]
+    # ONE probe set for the whole scan (common random numbers: the profile is
+    # smooth in k, no probe-to-probe jitter) and warm-started CG continuation —
+    # the solves at k_prev seed the solves at k (the resolvent varies smoothly).
+    X = None
+    warm = {}
+    iters = [0]
 
     def phi(Hk):
         Hmv = Hk if callable(Hk) else (lambda v: Hk @ v)
@@ -191,16 +281,26 @@ def hard_points(family: Callable, ks, B, N: int | None = None, E: float = 0.0,
 
         Aop = LinearOperator((n, n), matvec=AzA)
 
-        def R(z):
-            y, info = cg(Aop, z, rtol=cg_tol, maxiter=2000)
+        def R(z, key):
+            x0 = warm.get(key)
+            if x0 is not None and len(x0) != n:
+                x0 = None
+            def cb(_):
+                iters[0] += 1
+            y, info = cg(Aop, z, x0=x0, rtol=cg_tol, maxiter=2000, callback=cb)
             if info != 0:                               # capture & check the CG flag
                 unconverged[0] += 1
+            else:
+                warm[key] = y
             return y
 
+        nonlocal X
+        if X is None or X.shape[1] != n:
+            X = rng.choice([-1.0, 1.0], size=(probes, n))   # Rademacher probes
         acc = 0.0
-        for _ in range(probes):
-            x = rng.choice([-1.0, 1.0], size=n)         # Rademacher probe
-            acc += float(x @ Bmv(R(Bmv(R(x)))))         # xᵀ B R B R x
+        for p in range(probes):
+            x = X[p]
+            acc += float(x @ Bmv(R(Bmv(R(x, (p, 1))), (p, 2))))   # xᵀ B R B R x
         return (eta / np.pi) ** 2 * acc / probes
 
     profile = np.array([phi(family(float(k))) for k in ks])
@@ -253,6 +353,16 @@ def pseudospectrum(A, zs, eps: float, N: int | None = None,
     """Boolean mask of the ε-pseudospectrum  Λ_ε = { z : σ_min(A − zI) < eps }
     over an array of complex grid points zs."""
     zs = np.asarray(zs)
+    if not callable(A):                 # dense: batched LAPACK over the grid
+        M = np.asarray(A, complex); n = len(M); I = np.eye(n)
+        zf = zs.ravel().astype(complex); out = np.empty(len(zf), bool)
+        batch = max(1, min(len(zf), (1 << 28) // max(1, 16 * n * n)))
+        for s0 in range(0, len(zf), batch):
+            zb = zf[s0:s0 + batch]
+            sig = np.linalg.svd(M[None] - zb[:, None, None] * I[None],
+                                compute_uv=False)
+            out[s0:s0 + batch] = sig[:, -1] < eps
+        return out.reshape(zs.shape)
     return np.array([sigma_min(A, z, N=N, rmatvec=rmatvec, k=k) < eps
                      for z in zs.ravel()]).reshape(zs.shape)
 
@@ -297,6 +407,45 @@ def generator_read(P_n, P_2n, t: float, n: int, solver: str = "be") -> np.ndarra
         raise ValueError("generator_read needs t>0")
     D = np.asarray(P_n) - np.asarray(P_2n)
     return (4.0 * n / t ** 2) * D
+
+
+def defect_phase(P_n, P_2n, t: float, n: int, P_4n=None, P_0=None) -> np.ndarray:
+    """The COMPLEX mode eigenvalue λ(k) = λ_R(k) + i·λ_I(k) — damping AND
+    dispersive frequency — from backward-Euler mode amplitudes in the caller's
+    diagonalizing basis (e.g. FFT modes).
+
+    The magnitude reads see |D_n| only; dividing the generator read by the
+    fine state keeps the phase:
+        (P̂_n − P̂_2n)/P̂_2n = (t²/4n)·λ² + O(n⁻²)   ⇒   λ = √((4n/t²)·D̂_n/P̂_2n).
+    P_4n given → one Richardson step on λ² (2·G_2n − G_n), error O(n⁻²).
+
+    The square root fixes λ only up to sign.  Default branch: Re λ ≥ 0 (a
+    decaying e^{−tA}).  P_0 (the initial amplitudes û₀) given → the sign is
+    taken from the propagated phase arg(P̂_2n/P̂_0) ≈ −t·λ_I instead, which
+    also resolves PURELY dispersive modes (Re λ = 0, where the default branch
+    cannot tell ±ω apart; valid while |t·λ_I| < π).
+    Modes with |P̂_2n| below 1e-300 return 0.
+    """
+    if not t > 0:
+        raise ValueError("defect_phase needs t > 0")
+    p1 = np.asarray(P_n, complex); p2 = np.asarray(P_2n, complex)
+    ok = np.abs(p2) > 1e-300
+    s2 = np.where(ok, p2, 1.0)
+    lam2 = (4.0 * n / t ** 2) * (p1 - p2) / s2
+    if P_4n is not None:
+        p4 = np.asarray(P_4n, complex)
+        s4 = np.where(np.abs(p4) > 1e-300, p4, 1.0)
+        lam2 = 2.0 * (8.0 * n / t ** 2) * (p2 - p4) / s4 - lam2
+    lam = np.sqrt(lam2)
+    if P_0 is None:
+        lam = np.where(lam.real < 0, -lam, lam)
+    else:
+        p0 = np.asarray(P_0, complex)
+        ph = np.angle(p2 / np.where(np.abs(p0) > 1e-300, p0, 1.0))   # ≈ −t·λ_I
+        wrap = lambda a: np.angle(np.exp(1j * a))
+        flip = np.abs(wrap(ph + t * (-lam).imag)) < np.abs(wrap(ph + t * lam.imag))
+        lam = np.where(flip, -lam, lam)
+    return np.where(ok, lam, 0.0)
 
 
 def generator_read_converged(P_n, P_2n, P_4n, t: float, n: int,

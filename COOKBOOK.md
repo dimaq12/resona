@@ -114,6 +114,84 @@ runs at **N = 10,000,000 in ~90 s** matrix-free (no dense check possible there).
 Honest limit: the Beta law needs ONE smooth band — a spiked spectrum fails at
 50.6% of span (documented, not hidden).
 
+### Rank and spikes under Marchenko–Pastur noise (4.0)
+
+`cost.mp_rank` sketches a (possibly non-symmetric) operator with `p` Gaussian
+probes and returns the sketch rank (exact when rank < p) and the participation
+ratio of `AAᵀ` from U-statistics over distinct probe pairs — the naive
+`‖Y‖⁴/‖YᵀY‖²` is inflated by the probes' self-contractions.
+`free.rie_clean(λ, q)` (4.0 default) is the leave-one-out, scale-covariant RIE
+with the self-term re-admitted by local neighbour density: a signal spike is no
+longer shrunk by its own self-term, and the bulk keeps its η-smoothing
+(`loo=False` = the 3.x estimator).
+
+```python
+from resona import cost, free
+sketch_rank, eff_rank = cost.mp_rank(A, probes=128)       # A: N×N, rank 60
+xi = free.rie_clean(eigvals_of_sample_cov, q=N / T)
+```
+
+Verified (`examples/v4_showcase.py`, act 9; N = 1000, rank 60, cosine singular
+values): effective rank **42.2 vs truth 42.8 (1.5%) at p = 128**, 17% at
+p = 32, naive sketch PR 56% off. Spiked covariance (60/25/10 over a unit bulk,
+q = ½): top spike **56.8 vs oracle 59.5 (4.5%)**, 3.x RIE **18.6 (69% off)**;
+bulk Frobenius 2.14 → **1.99**. Held out on 84 Wisharts (N = 50…400, q = 0.2…0.9):
+mean Frobenius to oracle 62.0 → 6.2, bulk better than 3.x in 77/84. The GitHub
+#2 case [83.6, 257.6, 55675.3], q = 1/12 keeps its spike (→ 55647, was 0.008).
+N < 30 warns; PSD output is clipped to [0, max λ] (q → 1 hard edge).
+
+### Weyl exponent through a shift and a resolvent (4.0)
+
+`cost.weyl_exponent(λ, k=2)` reads α of λ_n ~ n^α from a 4-point quantile
+cross-ratio, `CR_k → 2 + 2cosh(α ln k)` — invariant under every Möbius map, so
+an unknown energy shift or a resolvent view leaves it unchanged.
+
+```python
+from resona import cost
+alpha, cr = cost.weyl_exponent(1.0 / (-5.0 - (levels + 1000.0)))   # levels in index order
+```
+
+Verified: n^1.5 seen through `+1000` and a resolvent → **α = 1.500000000**
+(6.7e-16); the log-ratio read gives −1.49 on the resolvent and 1.490 on the
+shift alone. Honest: asymptotic — on a 2D lattice Weyl law at N = 4096 it reads
+0.956 (log-ratio 0.993), the sub-leading boundary term biases it.
+
+### Typical LDOS — Anderson localization's order parameter (4.0)
+
+`local_density(H, V, xs, typical=True)` takes a block of probe vectors (e.g.
+sites `np.eye(N)[:, sites]`), harvests all local densities in one block Lanczos
+and returns their geometric mean; `typical=False` the arithmetic mean.
+
+```python
+import resona
+V = np.eye(N)[:, sites]
+ratio = (resona.local_density(H, V, xs, k=150, eta=0.01, typical=True).sum()
+         / resona.local_density(H, V, xs, k=150, eta=0.01).sum())
+```
+
+Verified (3D Anderson, L = 8, 32 sites, η = 0.01): ρ_typ/ρ_mean **0.88 → 0.45
+→ 0.12 → 0.02** at W = 0.5, 8, 16.5 (≈ W_c), 30; block vs per-site 9e-16.
+Honest: η is a floor — resolve below the local level spacing.
+
+### Cross-size transfer: two small spectra inform a large one (4.0)
+
+`beta.beta_spectrum(E0, Emax, μ1, μ2, N, ref=(λ_D1, λ_D2))` adds the shape
+residual of the larger reference on top of the target Beta, attenuated by the
+decay γ it measures between D₁ and D₂ (a lattice van Hove shape persists, a
+finite-difference grid artifact dies away). `beta_from(s, ref=(λ_D1, λ_D2))`
+passes the target moments itself.
+
+```python
+from resona import beta
+levels = beta.beta_spectrum(E0, Emax, mu1, mu2, 1024, ref=(lam_64, lam_256))
+```
+
+Verified (act 11, mean |error|/span at N = 1024, plain Beta → pair): TFIM
+0.542 → **0.328%**, 2D tight binding 2.61 → **0.83%**, oscillator β = 1e4
+0.012 → **0.002%**, β = 1e5 0.115 → **0.074%**. The 2.5 in γ was set on these
+four; on 10 held-out systems/sizes: 9 wins, 1 tie, 0 losses. A single
+`ref=λ_D2` is sometimes better on lattices but 10× worse on the oscillator.
+
 ---
 
 ## READ — non-Hermitian: eigenvalues in the plane
@@ -139,6 +217,38 @@ prediction **1/π = 0.3183**; total mass **1.01** (support inside the box). Use
 `exact=True` for a dense ground-truth SVD; drop it (with `k`, `probes`) for the
 matrix-free SLQ read at scale. `brown.brown_boxplus(A, B)` gives the Brown
 measure of a *-free sum.
+
+### Certify the Arnoldi cloud — drop the ghosts at zero cost (4.0)
+
+`cloud(...)` now stores each Ritz value's exact relative residual
+`‖(A−θ)u‖/‖H_m‖_F = |h_{m+1,m}|·|e_mᵀy|/(‖y‖‖H_m‖_F)` (the Arnoldi relation —
+zero extra matvecs); `Cloud.certify(tol)` keeps the small ones.
+
+```python
+import resona
+c = resona.cloud(A, k=48, probes=2)
+good = c.certify(0.02)          # good.nodes, good.residuals
+```
+
+Verified (act 3, Grcar(200) ⊕ 5 planted modes): **96 → 44** Ritz values, all 5
+planted modes inside to **8.9e-15**; residual identity vs explicit
+`‖(A−θ)u‖` to 2e-15. Honest: a small residual proves θ ∈ Λ_ε(A), not closeness
+to an eigenvalue — on a strongly non-normal A certified points can sit 0.8 away.
+
+### Complex dispersion from a solver's error (4.0)
+
+`defect.defect_phase(P_n, P_2n, t, n, P_4n=None, P_0=None)` reads the full
+complex mode eigenvalue λ = λ_R + iλ_I from backward-Euler mode amplitudes:
+`(P̂_n − P̂_2n)/P̂_2n = (t²/4n) λ² + O(n⁻²)`.
+
+```python
+from resona import defect
+lam = defect.defect_phase(P_n, P_2n, t, n, P_4n=P_4n)   # FFT-mode amplitudes of 3 BE runs
+```
+
+Verified (act 7, advection–diffusion `u_t = ν u_xx − c u_x`, n = 2048): modes
+|k| ≤ 8 to **3.6e-6**, signed dispersion (k = ±3 → 0.45 ± 2.40i). Orders
+O(1/n) and O(1/n²) with Richardson measured. Honest: asymptotic in |tλ|²/n.
 
 ---
 
@@ -193,6 +303,22 @@ Puiseux derivative `1/(2√k)` to <1e-4: |∂λ/∂k| = **0.500** at k=1, **50.0
 k=1e-4. (For the unreliable-but-cheap Arnoldi Ritz cloud, see `resona.cloud`;
 `brown` is its reliable 2-D completion.)
 
+### Second-order spectral response where W = 0 (4.0)
+
+`wkernel.hessian(λ, V, Bs)` is the Rayleigh–Schrödinger curvature
+`∂²λ_i/∂k_j∂k_l = 2 Re Σ_{p≠i} ⟨v_i|B_j|v_p⟩⟨v_p|B_l|v_i⟩/(λ_i − λ_p)` from the
+eigenbasis you already have — zero extra eigensolves.
+
+```python
+from resona import wkernel
+lam, V = np.linalg.eigh(A0)
+H = wkernel.hessian(lam, V, [B1, B2])        # (N, 2, 2)
+```
+
+Verified: at an avoided-crossing apex (gap Δ = 0.05) W = 0 and **H = ∓20 =
+∓1/Δ** (7e-15); random 30×30 vs finite differences — the mixed term converges
+as h² (1e-3 → 1e-5), complex Hermitian 3.6e-8. Needs simple λ_i.
+
 ---
 
 ## TRUST — is the spectrum the whole story, or is it lying?
@@ -232,6 +358,28 @@ k_star, profile = defect.hard_points(family=lambda k: H_of(k), ks=k_grid,
 Returns the peak parameter `k_star` (the avoided crossing / EP) and the Φ_η
 profile — the matrix-free divining rod for where a family goes singular.
 
+### Transitions without being told the energy (4.0)
+
+`hard_points(..., E=None)` is the blind read: per k one block matvec on fixed
+probes and the two spectral edges give the moment invariant Ω₂(k); the profile
+is |d²Ω₂/dk²| — no CG, shift-invariant. `E="auto"` runs the usual resolvent
+scan at the spectral barycentre Tr H/N (exact for an explicit matrix).
+
+```python
+from resona import defect
+s_star, prof = defect.hard_points(lambda s: H0 + np.exp(s) * X, np.log(gs), None, E=None)
+k_star, prof = defect.hard_points(H_of_k, ks, B, E="auto")
+```
+
+Verified: periodic TFIM, scan step 0.02 — in g → g* = 0.90/0.92/0.94, in
+ln g (a scale parameter, Kramers–Wannier) → **g* = 1.00** at L = 8, 10, 12
+(the showcase's coarser 0.04 grid reads 0.90 / 1.02 at L = 10); a
+no-transition control (h_z = 1.5) has a 4.3× lower peak. SSH shifted by an
+unknown μ = 3.7: E = 0 → k* = −0.60 (blind), **E = "auto" → k* = 0.00**
+(contrast 340), E = None → k* = −0.02 with contrast 1.2. Honest: Ω₂ is global —
+it sees many-body reshaping, barely one gap closing; "auto" assumes the closing
+is at the band centre.
+
 ---
 
 ## COMPOSE & SYNTHESIZE — add operators, order a spectrum
@@ -241,16 +389,74 @@ These are the existing core verbs; the new non-Hermitian completion is
 non-Hermitian analogue of `s.boxplus(t)`. See the main README's "Choose your
 door" table and the Hermitian recipes in `docs/`.
 
+### Linearize transport: the shadow ROM (4.0)
+
+`lift.shadow_rom(U, rank)` truncates the Fourier MODULUS and the time-unwrapped
+PHASE separately (phase in the modulus-weighted norm): a translation is rank 1
+in the modulus and rank 2 — linear in t — in the phase.
+
+```python
+from resona import lift
+rec, predict_at = lift.shadow_rom(U, rank=2)     # U: (n_space, n_times)
+future = predict_at(n_times + 30)
+```
+
+Verified (act 1, travelling sech², 256 × 120): rank 2 **4.8e-15**, forecast
++30 steps **9.7e-15**; POD rank 2: **87%**. Honest: built for transport — on a
+diffusing field it ties POD (5.8% vs 5.9%).
+
+### Affine Koopman: fixed point without gradients (4.0)
+
+`lift.koopman(X, affine=True)` fits the propagator on increments (the offset
+w* cancels) and returns `predict(steps)`; `predict(np.inf)` is the fixed point.
+
+```python
+mv, rmv, r, predict = lift.koopman(trajectory, affine=True)
+w_star = predict(np.inf)
+```
+
+Verified (act 2, gradient descent on a d = 40 quadratic, κ = 20): w* to
+**9.5e-6**, 500 steps ahead 9.5e-6; plain DMD reports a spurious |λ| = 1.009.
+
+### Exact band-merger time (4.0)
+
+`flow.shock_time(s, caustic=True)` = Biane's criterion: the root u* of
+Σ wᵢ/(u − λᵢ)³ = 0 in the widest gap, t_c = 1/Σ wᵢ/(u* − λᵢ)².
+
+Verified (act 5): weights 0.2/0.8 at ±1 → **1.1546191188149937** = (2)²/(w₁^⅓ +
+w₂^⅓)³ exactly, 0.2 ms; the default 2%-fill scan reads 0.415 (64% off) there
+and 0.876 for equal weights. Honest: reads the measure as given — an SLQ
+`of(A)` carries weights not exactly ½/½ (1.0002).
+
+### The order matrix of a schedule (4.0)
+
+`free.order_matrix(seq)` = K_ab, the Magnus Ω₂ coefficient of a word in
+non-commuting generators; `whiten=True` divides by the exact Mann–Whitney null.
+
+Verified (act 6): ABAB … has K₀₁ = −2048, Thue–Morse K ≡ 0 → Trotter error on
+(iX, iZ) **1.1e-7 vs 3.4e-4 — 3034× smaller** at the same 4096 gates.
+Brute-force match exact; shuffled-null Var(Z) ≈ 1.
+
+### Complete a truncated measure (4.0)
+
+`from_measure(nodes_obs, weights_obs, ref_measure=(nodes0, weights0))` fills
+the unobserved tail from a reference operator, shifted by the Weyl mean B̂ of
+the observed upper half and rescaled to the missing mass.
+
+Verified (act 8, discrete Sturm–Liouville N = 40, 12 observed modes): potential
+error **13.6%** vs 236% for an unshifted tail (17×); full rank restored.
+
 ---
 
 ## The five verbs, both corners
 
 | verb | Hermitian | non-Hermitian |
 |------|-----------|---------------|
-| **read** | `of(mv,N).trace/density/extreme`, `effective_rank`, `cost.rmt_class`, `beta.beta_from` | `brown.brown_measure` (eigenvalue density in the plane) |
-| **move** | `wkernel.track`/`kappa_w` (`modes=k` matrix-free) | `cloud_flow` ∂λ + `exceptional_point` |
-| **trust** | `quadform(certified=True)`, `defect.barycentres` | `defect.normality`, `defect.hard_points` |
-| **compose** | `s + t`, `s @ t`, `s.boxplus(t)` | `brown.brown_boxplus` |
-| **synthesize** | `from_measure` / `from_eigenbasis` | (via the Brown log-potential) |
+| **read** | `of(mv,N).trace/density/extreme`, `effective_rank`, `cost.rmt_class`, `beta.beta_from` (+`ref=(λ_D1,λ_D2)`), `cost.mp_rank`, `cost.weyl_exponent`, `local_density(typical=True)`, `free.rie_clean` (4.0 leave-one-out default) | `brown.brown_measure`, `Cloud.certify`, `defect.defect_phase` |
+| **move** | `wkernel.track`/`kappa_w` (`modes=k` matrix-free), `wkernel.hessian` | `cloud_flow` ∂λ + `exceptional_point` |
+| **trust** | `quadform(certified=True)`, `defect.barycentres`, `hard_points(E=None/"auto")` | `defect.normality`, `defect.hard_points`, `Cloud.certify` |
+| **compose** | `s + t`, `s @ t`, `s.boxplus(t)`, `flow.shock_time(caustic=True)`, `free.order_matrix` | `brown.brown_boxplus` |
+| **synthesize** | `from_measure` (+`ref_measure=`) / `from_eigenbasis` | (via the Brown log-potential) |
+| **linearize** | `lift.carleman_*`, `lift.koopman(affine=True)`, `lift.shadow_rom` | `lift.koopman` on complex snapshots |
 
 Every number above is reproducible by running the snippet or its named stand.

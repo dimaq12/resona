@@ -27,7 +27,12 @@ labelled with its honest status.
    example gallery, C++ profiling (BLAS-bound everywhere except `carleman_gf` →
    20× by numpy), API hygiene (36 functions, none dead), the `grand_tour`
    capstone, and a public `local_density` primitive (added when a tail exposed a
-   real gap).
+   real gap).  **v4.0** — 14 modules; new instruments with ground-truth checks
+   (`Cloud.certify`, `defect_phase`, `wkernel.hessian`, `shock_time(caustic)`,
+   `order_matrix`, `mp_rank`, `weyl_exponent`, `shadow_rom`, `koopman(affine)`,
+   cross-size `beta` transfer, blind `hard_points`), and a habit worth keeping:
+   roughly half of the claims in the 4.0 specs did NOT reproduce as written and
+   were shipped with their measured numbers instead (see CHANGELOG / TASKS).
 
 ---
 
@@ -60,6 +65,12 @@ under-weights small/clustered modes. What *is* razor-sharp is the **binary**
 split (saturates ⇒ extractable; grows ⇒ wall: periodic/3-tone vs aˣ mod N/noise).
 *Status:* honest correction — soft dial + sharp classifier, **not** an exact counter.
 
+*4.0 addendum — the dial from a sketch.* The participation ratio can be read
+from `p` matvecs of a sketch `Y = AG`, but the naive `‖Y‖⁴/‖YᵀY‖²` is biased by
+the probes' self-contractions (Marchenko–Pastur inflation: 56% off at p = 32).
+U-statistics over distinct probe pairs remove it (`cost.mp_rank`: 1.5% at
+p = 128). Still a soft dial — the same participation ratio, now unbiased.
+
 ### ③ The lift is ONE functor across three unrelated categories
 
 Written next to each other, these are the same move — *a hard composition becomes
@@ -72,6 +83,14 @@ addition in a basis of monomials/powers*:
 *Ours:* the identification of all four as one *linearizing lift*. *Classical:*
 every instance (Cole–Hopf, Koopman, R-transform, ANF). *Status:* **organizing
 principle**, not a theorem.
+
+*4.0 — two more instances of the same move.* `lift.shadow_rom`: TRANSPORT is
+nonlinear in a POD basis (the Kolmogorov n-width barrier) but linear on the
+Fourier modulus–phase torus — rank 1 in the modulus, rank 2 (linear in t) in
+the unwrapped phase; a travelling soliton at rank 2 to 5e-15 where POD is 87%
+off (and a tie on a diffusing field — the lift fits transport, not mixing).
+`lift.koopman(affine=True)`: an AFFINE map is linear on increments (the offset
+cancels), and the fixed point is a resolvent of the fitted propagator.
 
 ### ④ The response is matrix-valued, read at three levels
 

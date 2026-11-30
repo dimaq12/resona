@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "resona"
-version = "3.2.0"
-description = "The FFT of operators: probe, compose, read — matrix-free spectral computation with a built-in cost law."
+version = "4.0.0"
+description = "Matrix-free operator spectroscopy, free resolvent calculus, and defect geometry — probe, compose, linearize, and certify black-box operators."
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
@@ -13,10 +13,11 @@ authors = [{ name = "Dmitry Sierikov" }]
 keywords = [
     "spectral", "operator", "matrix-free", "stochastic-lanczos-quadrature",
     "free-probability", "density-of-states", "log-determinant", "trace-estimation",
-    "krylov", "numerical-linear-algebra",
+    "krylov", "numerical-linear-algebra", "pseudospectra", "koopman", "dmd",
+    "non-hermitian", "random-matrix-theory", "anderson-localization",
 ]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",

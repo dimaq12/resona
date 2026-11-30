@@ -51,6 +51,28 @@ dk = resona.wkernel.design(W, target_shift, reg=1e-3)  # Tikhonov-regularized st
 when under-determined); **`reg>0` is bounded and robust, recovering a smoothed
 solution** — the bias–variance dial of an ill-posed inverse.
 
+### 4. (4.0) Complete a truncated measure; second-order response
+
+```python
+alpha, beta = resona.from_measure(nodes_obs, weights_obs, ref_measure=(nodes0, weights0))
+H = resona.wkernel.hessian(lam, V, [B1, B2])      # (N, 2, 2): ∂²λ_i/∂k_j∂k_l
+```
+
+`ref_measure=` fills the unobserved tail from a reference operator's measure,
+shifted by the Weyl mean B̂ of the observed upper half and rescaled to the missing
+mass.  Verified (`examples/v4_showcase.py`, act 8, discrete Sturm–Liouville
+N = 40, 12 observed modes): potential error **13.6%** vs 236% for an unshifted
+tail (17×); full rank restored.  Honest: the reference must carry more atoms than
+the observed prefix, and the tail is only as good as its Weyl-shift model.
+
+`wkernel.hessian` is the Rayleigh–Schrödinger curvature
+`∂²λ_i/∂k_j∂k_l = 2 Re Σ_{p≠i} ⟨v_i|B_j|v_p⟩⟨v_p|B_l|v_i⟩/(λ_i − λ_p)` from the full
+eigenbasis you already have — zero extra eigensolves.  Verified (act 10): at an
+avoided-crossing apex (gap Δ = 0.05) W = 0 and **H = ∓20 = ∓1/Δ** (7e-15);
+random 30×30 vs finite differences — the mixed term converges as h² (1e-3 →
+1e-5), complex Hermitian 3.6e-8.  Honest: needs simple λ_i and the FULL (N, N)
+eigenbasis.
+
 ## How it works
 
 A symmetric tridiagonal (Jacobi) operator is determined by its `e₀` spectral
@@ -73,6 +95,7 @@ only eigenvalues the problem is under-determined and needs regularization
 
 - **All three inverses side by side, the full hierarchy** —
   [`examples/inverse_spectral.py`](../examples/inverse_spectral.py)
+- **Measure completion + Hessian at W = 0** — [`examples/v4_showcase.py`](../examples/v4_showcase.py) (acts 8, 10)
 - **Inverse graph design (iterated `wkernel.design`)** —
   [`examples/graphs/inverse_graph_design.py`](../examples/graphs/inverse_graph_design.py),
   [`examples/graphs/edge_weight_recovery.py`](../examples/graphs/edge_weight_recovery.py)

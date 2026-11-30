@@ -16,6 +16,8 @@ from __future__ import annotations
 import numpy as np
 from . import subordination as _sub
 
+__all__ = ["burgers_density", "shock_time"]
+
 
 def burgers_density(spectral, t: float, xs, eta: float = 1e-3, g0=None) -> np.ndarray:
     """Density of the free-heat-flowed measure μ_t = μ_0 ⊞ semicircle(t), on xs.
@@ -27,13 +29,45 @@ def burgers_density(spectral, t: float, xs, eta: float = 1e-3, g0=None) -> np.nd
     return _sub.averaged_dos(spectral, np.sqrt(max(t, 0.0)), xs, eta=eta, g0=g0)
 
 
-def shock_time(spectral, t_max: float = 4.0, eta: float = 2e-3) -> float | None:
+def _caustic_time(spectral, t_max):
+    """Exact gap-closing time of the free heat flow (Biane): on a gap
+    (λ_r, λ_{r+1}) of the atomic measure, the characteristic map
+    x_t(u) = u + t·G₀(u) loses monotonicity first at the inflection point
+    u* — the unique root of Σ w_i/(u−λ_i)³ = 0 in the gap (the sum is
+    strictly decreasing there) — and the gap closes when x'_t(u*) = 0:
+        t_c = 1 / Σ w_i/(u*−λ_i)².
+    Applied to the WIDEST gap between distinct atoms."""
+    from scipy.optimize import brentq
+    lam, w = _sub._nw(spectral)
+    lam = np.asarray(lam, float); w = np.asarray(w, float)
+    o = np.argsort(lam); lam, w = lam[o], w[o]
+    keep = w > 0
+    lam, w = lam[keep], w[keep]
+    # merge atoms that coincide to rounding (SLQ repeats an eigenvalue per probe)
+    tol = 1e-12 * max(1.0, float(np.abs(lam).max()) if lam.size else 1.0)
+    grp = np.concatenate([[0], np.cumsum(np.diff(lam) > tol)])
+    lam = np.bincount(grp, weights=lam) / np.bincount(grp)
+    w = np.bincount(grp, weights=w)
+    if lam.size < 2:
+        return None
+    r = int(np.argmax(np.diff(lam)))
+    a, b = lam[r], lam[r + 1]
+    psi = lambda u: float(np.sum(w / (u - lam) ** 3))
+    eps = 1e-12 * (b - a)
+    u = brentq(psi, a + eps, b - eps, xtol=1e-15 * max(1.0, abs(a), abs(b)), rtol=4 * np.finfo(float).eps)
+    tc = 1.0 / float(np.sum(w / (u - lam) ** 2))
+    return tc if tc <= t_max else None
+
+
+def shock_time(spectral, t_max: float = 4.0, eta: float = 2e-3,
+               caustic: bool = False) -> float | None:
     """The band-merger / shock time t_c: the smallest t at which the spectral gap
     fills in under the free heat flow (two bands → one).  Returns t_c or None.
 
     Two dials (the 2.0 diet): `t_max` — how far to flow; `eta` — resolvent
     broadening (smaller = sharper gap detection, slower fixed point).  Grid
-    resolution and the fill threshold are internal (160 × 400, 2% of peak):
+    resolution and the fill threshold are internal (32-point bracket + 18
+    bisections, 400 x-points, 2% of peak):
     knobs nobody should have had to turn.
 
     MIDPOINT LIMITATION: the gap is probed at the ARITHMETIC midpoint
@@ -41,17 +75,52 @@ def shock_time(spectral, t_max: float = 4.0, eta: float = 2e-3) -> float | None:
     — i.e. for two equal-weight atoms (the symmetric ±a case).  For asymmetric /
     unequal-weight spectra the true gap is off-centre and this probe can miss it
     (read None when a merger did occur, or detect the wrong band).
+
+    caustic=True: the EXACT closing time of the widest gap from the
+    characteristics of the flow (Biane's criterion): t_c = 1/Σ wᵢ/(u*−λᵢ)²
+    at the root u* of Σ wᵢ/(u−λᵢ)³ = 0 in the gap — no grid, no η, no
+    midpoint assumption (unequal weights included).  Two atoms at ±a with
+    weights w₁, w₂: t_c = (2a)²/(w₁^{1/3}+w₂^{1/3})³ (= a² when equal).
+    It reads the measure AS GIVEN: for an SLQ-harvested Spectral the
+    atoms are Gauss nodes, so the widest gap must be a genuine spectral gap
+    (resolve the spectrum with enough k first).  The fill-threshold read
+    (default) instead reports when the centre density reaches 2% of the
+    peak — systematically EARLIER than t_c (≈0.88 for ±1 vs the exact 1).
     """
-    n_t, n_x, thresh = 160, 400, 0.02
+    if caustic:
+        return _caustic_time(spectral, t_max)
+    n_coarse, n_bisect, n_x, thresh = 32, 18, 400, 0.02
     nodes, _ = _sub._nw(spectral)
     lo, hi = float(nodes.min()), float(nodes.max())
     mid = 0.5 * (lo + hi)
     pad = 0.5 * (hi - lo) + 1.0
     xs = np.linspace(lo - pad, hi + pad, n_x)
-    for t in np.linspace(1e-3, t_max, n_t):
-        rho = burgers_density(spectral, t, xs, eta=eta)
+    centre = np.abs(xs - mid) < 0.05 * (hi - lo + 1e-9)
+    if not centre.any():
+        return None
+
+    def filled(t):
         # gap is filled when the density near the centre exceeds a fraction of its peak
-        centre = rho[np.abs(xs - mid) < 0.05 * (hi - lo + 1e-9)]
-        if centre.size and centre.min() > thresh * rho.max():
-            return float(t)
-    return None
+        rho = burgers_density(spectral, t, xs, eta=eta)
+        return rho[centre].min() > thresh * rho.max()
+
+    # coarse bracket, then bisection on the first [not filled, filled] cell —
+    # the returned t_c is no longer quantized to the scan step
+    ts = np.linspace(1e-3, t_max, n_coarse)
+    if filled(float(ts[0])):
+        return float(ts[0])
+    a = float(ts[0])
+    for t in ts[1:]:
+        if filled(float(t)):
+            b = float(t)
+            break
+        a = float(t)
+    else:
+        return None
+    for _ in range(n_bisect):
+        m = 0.5 * (a + b)
+        if filled(m):
+            b = m
+        else:
+            a = m
+    return 0.5 * (a + b)

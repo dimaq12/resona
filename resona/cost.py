@@ -24,6 +24,9 @@ from typing import Sequence
 import numpy as np
 from scipy.linalg import hankel as _hankel, svdvals as _svdvals
 
+__all__ = ["lift_rank", "is_extractable", "level_spacing_ratio", "rmt_class", "weyl_exponent",
+           "mp_rank", "extraction_cost", "fit_law"]
+
 
 def lift_rank(signal: Sequence, k: int = 60) -> float:
     """Effective rank of the trajectory (Hankel) operator of a signal at window k.
@@ -135,6 +138,98 @@ def rmt_class(eigenvalues: Sequence, deg: int = 8) -> tuple[str, float]:
     refs = {"Poisson": 0.199, "GOE": 0.009, "GUE": -0.080, "GSE": -0.230}
     cls = min(refs, key=lambda c: abs(R4 - refs[c]))
     return cls, float(R4)
+
+
+def weyl_exponent(eigenvalues: Sequence, k: float = 2.0,
+                  projective: bool = True) -> tuple[float, float]:
+    """The Weyl growth exponent α of an ordered level sequence λ_n ~ c·n^α.
+
+    projective=True (default): the 4-point quantile CROSS-RATIO at geometric
+    scale k,
+        CR_k = (λ_N − λ_{N/k²})(λ_{N/k} − λ_{N/k³}) / [(λ_N − λ_{N/k})(λ_{N/k²} − λ_{N/k³})]
+             → 2 + k^α + k^{−α}  = 2 + 2 cosh(α ln k),
+    so α = arccosh((CR_k − 2)/2) / ln k.  A cross-ratio is invariant under
+    EVERY Möbius map T(λ) = (aλ+b)/(cλ+d): an unknown energy shift E₀, a
+    rescaling, or reading the levels through a resolvent (z − λ)⁻¹ leave the
+    read unchanged — to machine precision (the plain log-ratio read breaks
+    under all three).
+    projective=False: the classic scale-invariant read α = −ln(λ_{N/k}/λ_N)/ln k
+    (needs λ > 0, not shift-invariant).
+
+    eigenvalues : levels IN INDEX ORDER n = 1..N (not re-sorted: a decreasing
+                  Möbius map such as a resolvent reverses the values but not
+                  the index).  Fractional indices N/k^j are linearly interpolated.
+    Returns (alpha, invariant): α and the raw CR_k (or the ratio λ_{N/k}/λ_N).
+
+    HONEST: an ASYMPTOTIC read — sub-leading Weyl terms (c₁ n^β, β < α) bias it
+    at finite N as (N/k³)^{β−α}; use the largest k³ ≪ N the data allow.
+    """
+    lam = np.asarray(eigenvalues, float)
+    N = len(lam)
+    if N < 8:
+        raise ValueError(f"weyl_exponent needs at least 8 levels, got {N}")
+    if not k > 1.0:
+        raise ValueError(f"scale factor k must be > 1, got {k}")
+    if N / k ** (3 if projective else 1) < 1.0:
+        raise ValueError(f"k={k} too large for N={N} levels (need N/k^3 ≥ 1)")
+    idx = np.arange(1.0, N + 1.0)
+    q = lambda pos: float(np.interp(pos, idx, lam))
+    q0, q1 = q(float(N)), q(N / k)
+    if not projective:
+        ratio = q1 / q0
+        if not ratio > 0:
+            raise ValueError("projective=False needs positive levels; use projective=True")
+        return float(-np.log(ratio) / np.log(k)), float(ratio)
+    q2, q3 = q(N / k ** 2), q(N / k ** 3)
+    denom = (q0 - q1) * (q2 - q3)
+    if denom == 0.0:
+        raise ValueError("degenerate quantiles (repeated levels) — cross-ratio undefined")
+    cr = (q0 - q2) * (q1 - q3) / denom
+    return float(np.arccosh(max(1.0, 0.5 * (cr - 2.0))) / np.log(k)), float(cr)
+
+
+def mp_rank(A, N: int | None = None, probes: int = 32, rtol: float = 1e-8,
+            seed: int = 0) -> tuple[float, float]:
+    """Rank of a (possibly non-symmetric) operator from `probes` matvecs: a
+    Gaussian sketch Y = A·G (G ∈ R^{N×p}), two reads.
+
+    1. sketch rank — #singular values of Y above rtol·σ₁.  When rank(A) < p
+       this IS rank(A) (with probability 1); when rank(A) ≥ p it saturates at
+       p (read it as "≥ p").
+    2. effective rank — the participation ratio (Tr B)²/Tr B² of B = A Aᵀ,
+       estimated WITHOUT the sketch's Marchenko–Pastur bias: the naive
+       ‖Y‖⁴_F/‖YᵀY‖²_F inflates Tr B² by the diagonal self-contractions
+       E(gᵀBg)² = (Tr B)² + 2 Tr B² (it reads ~p/(1+…) instead of the rank);
+       the U-statistics over DISTINCT probe pairs i≠j,
+           Tr B²  ≈ mean_{i≠j} (g_iᵀ B g_j)²,   (Tr B)² ≈ mean_{i≠j} (g_iᵀBg_i)(g_jᵀBg_j),
+       are unbiased, so the ratio is consistent.
+
+    Returns (sketch_rank, effective_rank).
+
+    HONEST: the effective rank is a PARTICIPATION ratio — it equals the true
+    rank only for a flat nonzero singular spectrum; decaying singular values
+    read lower (that is what it measures).  It is a ratio of noisy estimates:
+    raise `probes` for a tighter read.
+    """
+    from .spectral import _as_operator, _supports_block
+    matvec, n = _as_operator(A, N)
+    p = int(probes)
+    if p < 2:
+        raise ValueError("mp_rank needs probes ≥ 2 (the U-statistic uses distinct pairs)")
+    G = np.random.default_rng(seed).standard_normal((n, p))
+    Y = (np.asarray(matvec(G)) if _supports_block(matvec, n)
+         else np.column_stack([np.asarray(matvec(G[:, j])) for j in range(p)]))
+    sv = np.linalg.svd(Y, compute_uv=False)
+    if sv.size == 0 or sv[0] == 0.0:
+        return 0.0, 0.0
+    sketch = float(np.sum(sv > rtol * sv[0]))
+    Gm = Y.conj().T @ Y                          # (g_iᵀ B g_j)
+    d = np.real(np.diag(Gm))
+    off = ~np.eye(p, dtype=bool)
+    t2 = float(np.mean(np.abs(Gm[off]) ** 2))
+    t11 = float((d.sum() ** 2 - (d ** 2).sum()) / (p * (p - 1)))
+    eff = float(np.clip(t11 / t2, 1.0, n)) if t2 > 0 else 0.0
+    return sketch, eff
 
 
 def extraction_cost(eps, dist, a: float = 1.0, b: float = 1.0,

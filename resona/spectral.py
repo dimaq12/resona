@@ -1,10 +1,13 @@
 """
-resona.spectral — the Response transform: the "FFT of operators".
+resona.spectral — the response transform: matrix-free operator spectroscopy.
 
-`fft(x)` takes a signal to the basis where convolution becomes pointwise multiply.
-`Spectral.of(A)` takes an operator (black-box matvec) to the representation where
-COMPOSITION becomes ADDITION (free convolution) — matrix-free — and from which
-every spectral functional is read.
+`Spectral.of(A)` takes an operator (black-box matvec) to its spectral measure
+(stochastic Lanczos / Gauss quadrature) — matrix-free — and every spectral
+functional is read from it.  The Fourier analogy, stated precisely: as the
+characteristic function's logarithm makes convolution of INDEPENDENT variables
+additive, Voiculescu's R- and S-transforms make free convolution of FREE
+operators additive / multiplicative (R_{A⊞B} = R_A + R_B, S_{A⊠B} = S_A·S_B),
+solved by Biane–Pastur subordination — so A+B and A·B are read unformed.
 
 One object.  Three verbs:
     s = Spectral.of(matvec, N)     # PROBE   — harvest the field   (like fft)
@@ -29,7 +32,8 @@ Operator = Any                                    # callable matvec / LinearOper
 Func = Union[Callable[[np.ndarray], np.ndarray], str]   # callable or family name ('log', ...)
 ArrayLike = Any                                   # ndarray / device array / sequence
 
-__all__ = ["Spectral", "apply", "quadform", "local_spectrum", "local_density", "from_measure", "from_eigenbasis"]
+__all__ = ["Spectral", "apply", "quadform", "grad_trace", "local_spectrum", "local_density",
+           "from_measure", "from_eigenbasis", "synthesize"]
 
 
 def _supports_block(matvec, N):
@@ -51,11 +55,12 @@ def _supports_block(matvec, N):
         return False
 
 
-def _lanczos_block(matvec, V0, k):
+def _lanczos_block(matvec, V0, k, basis=False):
     """`probes` independent Lanczos recurrences advanced together — one BLOCK
     matvec per step (BLAS-3) instead of `probes` single matvecs.  Identical math
     per probe (same probe vectors, full reorthogonalization); returns the list
-    of (alpha, beta) pairs, one per probe."""
+    of (alpha, beta) pairs, one per probe — or (alpha, beta, V) with each
+    probe's (N, m) Krylov basis when ``basis=True`` (host path only)."""
     xp = _xp(V0)
     if xp is not None:                  # device block → device recurrence
         return _lanczos_block_xp(matvec, V0, k, xp)
@@ -72,7 +77,9 @@ def _lanczos_block(matvec, V0, k):
         W = W - a_j * Q
         for i in range(p):                                       # full reorth against
             Vi = V[i, :j + 1]                                    # each probe's OWN basis
-            W[:, i] -= Vi.T @ (Vi @ W[:, i])                     # (contiguous BLAS-2)
+            W[:, i] -= Vi.T @ (Vi @ W[:, i])                     # (contiguous BLAS-2;
+                                                                 # measured faster than a
+                                                                 # batched matmul/einsum)
         if j < k - 1:
             nb = np.linalg.norm(W, axis=0)
             newly_done = active & (nb < 1e-12)
@@ -84,7 +91,33 @@ def _lanczos_block(matvec, V0, k):
             Qprev, Q = Q, Qn
             b = be[:, j]
             V[:, j + 1, :] = Q.T
+    if basis:
+        return [(al[i, :m[i]], be[i, :m[i] - 1], V[i, :m[i]].T) for i in range(p)]
     return [(al[i, :m[i]], be[i, :m[i] - 1]) for i in range(p)]
+
+
+def _gauss_rules(tridiags):
+    """Gauss nodes and first-component weights (θ, S[0,:]²) for every (α, β)
+    pair.  Equal-length Jacobi matrices (the no-breakdown norm) are
+    diagonalized in ONE batched LAPACK call; ragged lengths fall back to the
+    per-probe loop.  Returns a list of (theta, w0) pairs."""
+    lens = [len(t[0]) for t in tridiags]
+    if len(lens) > 1 and lens[0] > 0 and all(L == lens[0] for L in lens):
+        p, m = len(lens), lens[0]
+        T = np.zeros((p, m, m)); i = np.arange(m)
+        T[:, i, i] = np.array([t[0] for t in tridiags])
+        if m > 1:
+            B = np.array([t[1][:m - 1] for t in tridiags])
+            T[:, i[:-1], i[1:]] = B; T[:, i[1:], i[:-1]] = B
+        th, S = np.linalg.eigh(T)
+        return [(th[r], S[r, 0, :] ** 2) for r in range(p)]
+    out = []
+    for t in tridiags:
+        al, be = t[0], t[1]; kk = len(al)
+        T = np.diag(al) + np.diag(be[:kk - 1], 1) + np.diag(be[:kk - 1], -1)
+        th, S = np.linalg.eigh(T)
+        out.append((th, S[0, :] ** 2))
+    return out
 
 
 def _lanczos_core(matvec, q, k, cplx):
@@ -688,7 +721,12 @@ class Spectral:
     def __init__(self, nodes: ArrayLike, weights: ArrayLike,
                  matvec: Operator = None, N: Optional[int] = None,
                  probe_sizes: Optional[Sequence[int]] = None) -> None:
-        self.nodes = np.asarray(nodes, float)
+        nd = np.asarray(nodes)
+        if np.iscomplexobj(nd) and np.any(nd.imag != 0):
+            raise ValueError("Spectral nodes must be real (a self-adjoint spectrum); "
+                             "for complex Ritz values of a non-Hermitian operator "
+                             "use resona.cloud / resona.Cloud")
+        self.nodes = np.asarray(nd.real if np.iscomplexobj(nd) else nd, float)
         self.weights = np.asarray(weights, float)
         self.matvec = matvec
         self.N = N
@@ -696,6 +734,50 @@ class Spectral:
         self._tridiags = None               # per-probe (α, β) when built by of()
         self._slq_scale = 1.0               # complement mass (deflate)
         self._n_atoms = 0                   # exact deflated atoms at the tail
+
+    # ── what this instance can do (it depends on how it was built) ──────────
+    @property
+    def has_matvec(self) -> bool:
+        """True iff a live operator is attached (enables +, @, zoom, condition(polish=True))."""
+        return self.matvec is not None
+
+    @property
+    def has_error_bars(self) -> bool:
+        """True iff built from ≥ 2 independent probes (enables ``with_err=True``)."""
+        return bool(self.probe_sizes and len(self.probe_sizes) >= 2)
+
+    @property
+    def is_certifiable(self) -> bool:
+        """True iff the Lanczos Jacobi matrices are kept (enables `trace_certified`)."""
+        return bool(self._tridiags)
+
+    @property
+    def capabilities(self) -> Tuple[str, ...]:
+        """The active subset of ('matvec', 'err', 'certified').  `of()` (Lanczos,
+        ≥2 probes) has all three; engine='kpm' and `zoom` drop 'certified';
+        a measure built by hand or by ``boxplus(as_spectral=True)`` has none."""
+        return tuple(c for c, ok in (("matvec", self.has_matvec),
+                                     ("err", self.has_error_bars),
+                                     ("certified", self.is_certifiable)) if ok)
+
+    def _per_probe(self):
+        """The p single-probe measures (each probe's block ×p plus any exact
+        deflated atoms) — what every ``with_err`` read propagates through."""
+        sizes, _ = self._probe_blocks()
+        p, used = len(sizes), int(np.sum(sizes))
+        out, i = [], 0
+        for sz in sizes:
+            out.append(Spectral(np.r_[self.nodes[i:i + sz], self.nodes[used:]],
+                                np.r_[self.weights[i:i + sz] * p, self.weights[used:]],
+                                N=self.N))
+            i += sz
+        return out
+
+    def _with_err(self, read, x):
+        val = read(self, x)
+        per = np.array([read(t, x) for t in self._per_probe()])
+        se = np.std(per, axis=0, ddof=1) / np.sqrt(len(per))
+        return val, (float(se) if np.ndim(se) == 0 else se)
 
     # ── PROBE (forward transform) ────────────────────────────────────────────
     @classmethod
@@ -784,9 +866,10 @@ class Spectral:
                                       (rng.standard_normal(N)
                                        + 1j * rng.standard_normal(N)) / np.sqrt(2), k)
                         for _ in range(probes)]
-        # block pays when the matvec dominates the per-step bookkeeping: measured
-        # crossover ~N=1000 (4× faster at N≥2000, ~even below)
-        elif probes > 1 and N >= 1000 and _supports_block(mv, N):
+        # block pays once the matvec is not trivially small: re-measured in 4.0
+        # (dense A, best of 7) — 1.4–2.9× faster than the per-probe loop over
+        # N = 120…1000 (p = 8…32), 3–8× at N = 2000; below ~100 it is a wash
+        elif probes > 1 and N >= 120 and _supports_block(mv, N):
             V0 = rng.standard_normal((probes, N)).T          # same draws as the loop
             if proj is not None:
                 V0 = proj(V0)                  # probes live in the complement
@@ -796,11 +879,8 @@ class Spectral:
             tridiags = [_lanczos(mv, proj(v) if proj is not None else v, k)
                         for v in draws]
         nodes, weights = [], []
-        for al, be in tridiags:
-            kk = len(al)
-            T = np.diag(al) + np.diag(be[:kk - 1], 1) + np.diag(be[:kk - 1], -1)
-            theta, S = np.linalg.eigh(T)
-            w = S[0, :] ** 2 * (scale / probes)
+        for theta, w0 in _gauss_rules(tridiags):
+            w = w0 * (scale / probes)
             if deflate:
                 # rounding leaks ~1e-16 of each probe back into the deflated
                 # span; it surfaces as massless nodes near 0 that can poison
@@ -864,7 +944,7 @@ class Spectral:
         if not as_spectral:
             return m
         nodes, weights = _gauss_from_moments(m)
-        return Spectral(nodes, weights, matvec=None, N=self.N)
+        return Spectral(nodes, weights, matvec=None, N=self.N or other.N)
 
     # ── READ (inverse transform: any spectral functional) ─────────────────────
     def trace(self, f: Func, with_err: bool = False):
@@ -882,6 +962,10 @@ class Spectral:
         per return shape).
         """
         f, fam = _resolve_f(f)
+        if self.N is None:
+            raise ValueError("Spectral.trace needs N (the operator dimension): pass "
+                             "N to Spectral(...), or read the unit-mass expectation "
+                             "np.sum(s.weights * f(s.nodes))")
         if fam in ("log", "sqrt") and self.nodes.size and float(self.nodes.min()) <= 0.0:
             warnings.warn(
                 f"trace('{fam}'): the spectrum reaches <= 0 (min node "
@@ -999,22 +1083,32 @@ class Spectral:
                           float(np.std(maxs, ddof=1) / np.sqrt(p)))
 
     # ── TRANSFORMS (the lifted coordinates, read off the measure) ─────────────
-    def cauchy(self, z):
-        """Stieltjes/Cauchy transform G(z) = Σ w_i/(z − λ_i)."""
+    def cauchy(self, z, with_err: bool = False):
+        """Stieltjes/Cauchy transform G(z) = Σ w_i/(z − λ_i); z scalar or array.
+        ``with_err=True`` → (value, stderr) from the per-probe scatter (the
+        transform recomputed on each probe's measure, as in `cumulants`)."""
         from .lift import cauchy
+        if with_err:
+            return self._with_err(lambda t, x: cauchy(t, x), z)
         return cauchy(self, z)
 
-    def r(self, w):
+    def r(self, w, with_err: bool = False):
         """R-transform R(w) = G⁻¹(w) − 1/w — linearizes ⊞: R_{A⊞B} = R_A + R_B
-        (the Cole–Hopf of free probability).  Scalar or array w > 0."""
+        (the Cole–Hopf of free probability).  Scalar or array w > 0.
+        ``with_err=True`` → (value, stderr), per-probe scatter."""
         from .lift import r_transform
+        if with_err:
+            return self._with_err(lambda t, x: r_transform(t, x), w)
         return r_transform(self, w)
 
-    def s(self, w):
+    def s(self, w, with_err: bool = False):
         """S-transform — linearizes ⊠: S_{A⊠B} = S_A · S_B (positive spectrum).
         Scalar or array w > 0.  (`s.s(w)` reads oddly on a variable named `s` —
-        `s_transform` is the same method under its full name.)"""
+        `s_transform` is the same method under its full name.)
+        ``with_err=True`` → (value, stderr), per-probe scatter."""
         from .lift import s_transform
+        if with_err:
+            return self._with_err(lambda t, x: s_transform(t, x), w)
         return s_transform(self, w)
 
     r_transform = r          # full-name aliases (same methods; pick what reads
@@ -1205,7 +1299,12 @@ class Spectral:
         if self.nodes.size == 0:
             return f"Spectral(N={self.N}, empty)"
         lo, hi = self.extreme()
-        return f"Spectral(N={self.N}, support=[{lo:.3g}, {hi:.3g}], eff_rank={self.effective_rank():.1f})"
+        caps = ",".join(self.capabilities) or "measure-only"
+        if self.N is None:
+            return (f"Spectral(N=None, support=[{lo:.3g}, {hi:.3g}], "
+                    f"nodes={self.nodes.size}, caps={caps})")
+        return (f"Spectral(N={self.N}, support=[{lo:.3g}, {hi:.3g}], "
+                f"eff_rank={self.effective_rank():.1f}, caps={caps})")
 
 
 def _gauss_from_moments(moments):
@@ -1252,11 +1351,18 @@ def apply(matvec: Operator, f: Func, v: ArrayLike, k: int = 48,
     Cole–Hopf) and evolve ``u(t)=exp(tK)·u0`` — so this also solves nonlinear
     ODE/PDE on the manifold where they linearize.
 
-    hermitian=True : symmetric/self-adjoint A — Lanczos (cheapest, real f).
-    hermitian=False: GENERAL (non-symmetric / non-normal) A — Arnoldi, and f may
-                     be COMPLEX (e.g. exp(-itλ)).  The result is returned complex
-                     if f or A drives it complex.  This is what makes resona a
-                     general solver, not a spectra-only tool.
+    hermitian=True : symmetric/self-adjoint A — Lanczos (cheapest).  f may be
+                     COMPLEX here too (e^{-iHt} on a Hermitian H: θ are real,
+                     f(θ) is kept complex — measured 4.4e-16 vs expm; ~10×
+                     faster than Arnoldi from a real start vector).
+    hermitian=False: GENERAL (non-symmetric / non-normal) A — Arnoldi, f real
+                     or complex.  The result is returned complex if f or A
+                     drives it complex.  This is what makes resona a general
+                     solver, not a spectra-only tool.
+
+    v may be a BLOCK (N, p) of right-hand sides: the result is f(A)·V column-
+    wise; for a real symmetric A with a block-capable matvec all columns ride
+    one block Lanczos (BLAS-3), otherwise each column is applied in turn.
 
     If v is a torch/cupy/array-API array, the whole Krylov loop runs on its
     device and the result is returned there (float32 caveat: see `Spectral.of`).
@@ -1270,6 +1376,8 @@ def apply(matvec: Operator, f: Func, v: ArrayLike, k: int = 48,
     if xp is not None:                  # device vector → device Krylov
         return _apply_xp(matvec, f, v, k, hermitian, xp)
     v = np.asarray(v, complex if not hermitian else None)
+    if v.ndim == 2:
+        return _apply_block(matvec, f, v, k, hermitian)
     nv = np.linalg.norm(v)
     if nv < 1e-15:
         raise ValueError("probe/seed vector is (near) zero")
@@ -1319,6 +1427,39 @@ def apply(matvec: Operator, f: Func, v: ArrayLike, k: int = 48,
     return out
 
 
+def _apply_block(matvec, f, V, k, hermitian):
+    """f(A)·V for a BLOCK of right-hand sides V (N, p), column by column in
+    meaning.  Real symmetric A with a block-capable matvec: all columns ride
+    ONE block Lanczos (BLAS-3 matvec, batched reorth and batched eigh of the
+    Jacobi matrices).  Anything else: the single-vector `apply` per column."""
+    N, p = V.shape
+    norms = np.linalg.norm(V, axis=0)
+    if np.any(norms < 1e-15):
+        raise ValueError("probe/seed vector is (near) zero")
+    real_sym = (hermitian and not np.iscomplexobj(V) and p > 1
+                and not _is_complex_operator(matvec, N)
+                and _supports_block(matvec, N))
+    if not real_sym:
+        cols = [apply(matvec, f, V[:, j], k=k, hermitian=hermitian) for j in range(p)]
+        return np.column_stack(cols)
+    trid = _lanczos_block(matvec, np.asarray(V, float), k, basis=True)
+    out = None
+    for j, (al, be, Vb) in enumerate(trid):
+        m = len(al)
+        T = np.diag(al) + np.diag(be[:m - 1], 1) + np.diag(be[:m - 1], -1)
+        theta, S = np.linalg.eigh(T)
+        fth = np.asarray(f(theta))
+        if not np.iscomplexobj(fth):
+            fth = fth.astype(float)
+        col = norms[j] * (Vb @ (S @ (fth * S[0, :])))
+        if out is None:
+            out = np.zeros((N, p), col.dtype)
+        elif np.iscomplexobj(col) and not np.iscomplexobj(out):
+            out = out.astype(complex)
+        out[:, j] = col
+    return out
+
+
 def grad_trace(matvec: Operator, dmatvecs: Any,
                fprime: Callable[[np.ndarray], np.ndarray],
                N: Optional[int] = None, k: int = 48, probes: int = 16,
@@ -1354,12 +1495,16 @@ def grad_trace(matvec: Operator, dmatvecs: Any,
     dms = [dmatvecs] if single else list(dmatvecs)
     dms = [_as_operator(d, N)[0] for d in dms]
     rng = np.random.default_rng(seed)
+    Z = rng.standard_normal((probes, N)).T           # same draws as a per-probe loop
+    U = apply(matvec, fprime, Z, k=k) if probes > 1 else \
+        apply(matvec, fprime, Z[:, 0], k=k)[:, None]  # ONE block Krylov chain
     ests = np.empty((probes, len(dms)))
-    for r in range(probes):
-        z = rng.standard_normal(N)
-        u = apply(matvec, fprime, z, k=k)
-        for j, dm in enumerate(dms):
-            ests[r, j] = float(u @ np.asarray(dm(z)))
+    for j, dm in enumerate(dms):
+        if probes > 1 and _supports_block(dm, N):
+            ests[:, j] = np.einsum('np,np->p', U, np.asarray(dm(Z)))
+        else:
+            for r in range(probes):
+                ests[r, j] = float(U[:, r] @ np.asarray(dm(Z[:, r])))
     g = ests.mean(axis=0)
     if with_err:
         se = ests.std(axis=0, ddof=1) / np.sqrt(probes)
@@ -1395,16 +1540,49 @@ def local_spectrum(matvec: Operator, v: ArrayLike, k: int = 48
 
 
 def local_density(matvec: Operator, v: ArrayLike, xs: ArrayLike, k: int = 48,
-                  eta: float = 0.1) -> np.ndarray:
+                  eta: float = 0.1, typical: bool = False) -> np.ndarray:
     """LDOS / vector-resolved density  ρ_v(x) = Σ_i |⟨v|ψ_i⟩|² · L_η(x − λ_i),
-    a Lorentzian-smoothed local_spectrum (matrix-free, one Lanczos from v)."""
-    theta, w = local_spectrum(matvec, v, k)
+    a Lorentzian-smoothed local_spectrum (matrix-free, one Lanczos from v).
+
+    v may be a BLOCK (N, S) of probe vectors (e.g. sites: ``np.eye(N)[:, sites]``):
+    the S local densities are harvested together (one block Lanczos when the
+    operator is real symmetric and block-capable) and AVERAGED — the arithmetic
+    mean by default; ``typical=True`` → the GEOMETRIC mean
+        ρ_typ(x) = exp( mean_s ln ρ_s(x) ),
+    the typical LDOS, Anderson localization's order parameter: it tracks the
+    mean in an extended phase and collapses where states localize (the
+    ratio ∫ρ_typ/∫ρ_mean is the dial).  HONEST: η sets a floor — ρ_typ cannot
+    fall below the Lorentzian tails, so resolve the localized phase with η
+    below the local level spacing (and k large enough to resolve it).
+    """
     xs = np.asarray(xs, float)
-    return (w[None, :] * (eta / np.pi)
-            / ((xs[:, None] - theta[None, :]) ** 2 + eta ** 2)).sum(1)
+    lor = lambda th, w: (w[None, :] * (eta / np.pi)
+                         / ((xs[:, None] - th[None, :]) ** 2 + eta ** 2)).sum(1)
+    V = np.asarray(v)
+    if V.ndim == 1:
+        if typical:
+            raise ValueError("typical=True needs a block of probe vectors (N, S)")
+        return lor(*local_spectrum(matvec, V, k))
+    if V.ndim != 2 or V.shape[1] < 1:
+        raise ValueError("v must be a vector (N,) or a block (N, S)")
+    if hasattr(matvec, "shape"):
+        matvec, _ = _as_operator(matvec)
+    N, S = V.shape
+    if np.any(np.linalg.norm(V, axis=0) < 1e-15):
+        raise ValueError("probe/seed vector is (near) zero")
+    if (S > 1 and not np.iscomplexobj(V) and not _is_complex_operator(matvec, N)
+            and _supports_block(matvec, N)):
+        rules = _gauss_rules(_lanczos_block(matvec, np.asarray(V, float), k))
+    else:
+        rules = [local_spectrum(matvec, V[:, s], k) for s in range(S)]
+    rho = np.array([lor(th, w) for th, w in rules])          # (S, len(xs))
+    if typical:
+        return np.exp(np.mean(np.log(np.maximum(rho, 1e-300)), axis=0))
+    return rho.mean(axis=0)
 
 
-def from_measure(nodes: ArrayLike, weights: ArrayLike, k: Optional[int] = None
+def from_measure(nodes: ArrayLike, weights: ArrayLike, k: Optional[int] = None,
+                 ref_measure: Optional[Tuple[ArrayLike, ArrayLike]] = None
                  ) -> Tuple[np.ndarray, np.ndarray]:
     """The INVERSE response transform: a spectral measure (nodes, weights) → the
     Jacobi (tridiagonal) operator whose e₀-measure it is, as (α, β) — diagonal and
@@ -1419,8 +1597,34 @@ def from_measure(nodes: ArrayLike, weights: ArrayLike, k: Optional[int] = None
     well-conditioned / smooth operator to ~machine precision; the long recurrence
     is genuinely ill-conditioned when the weights span many orders of magnitude
     (sharp operators) — the inverse spectral problem's intrinsic difficulty.
+
+    ``ref_measure=(nodes0, weights0)`` — a TRUNCATED measure: (nodes, weights)
+    are only the lowest M atoms of the operator, and ref is the full measure
+    of a known reference operator H₀ (e.g. the free Laplacian of a
+    Sturm–Liouville / Jacobi problem H = H₀ + diag(q)).  The tail is
+    completed from the reference, shifted by the Weyl mean
+    B̂ = mean(λ[n] − λ₀[n]) over the upper half of the observed window, with
+    the reference tail weights rescaled to the missing mass 1 − Σw.  Without
+    it the recursion breaks down after M steps (rank M); an unshifted tail
+    leaves an O(B) step at mode M.
+    HONEST: the completion assumes the high modes differ from H₀ by a
+    constant shift (the leading Weyl correction) — exact for the mean of q,
+    blind to its higher Fourier content beyond the observed window.
     """
     lam = np.asarray(nodes, float); w = np.asarray(weights, float)
+    if ref_measure is not None:
+        o = np.argsort(lam); lam, w = lam[o], w[o]
+        l0 = np.asarray(ref_measure[0], float); w0 = np.asarray(ref_measure[1], float)
+        o0 = np.argsort(l0); l0, w0 = l0[o0], w0[o0]
+        M = len(lam)
+        if len(l0) <= M:
+            raise ValueError(f"ref_measure needs more atoms ({len(l0)}) than the "
+                             f"observed prefix ({M}) to complete a tail")
+        B = float(np.mean(lam[M // 2:] - l0[M // 2:M]))
+        tail = w0[M:].sum()
+        scale = max(1e-8, 1.0 - float(w.sum())) / tail if tail > 0 else 0.0
+        lam = np.concatenate([lam, l0[M:] + B])
+        w = np.concatenate([w, w0[M:] * scale])
     return _lanczos(lambda x: lam * x, np.sqrt(np.clip(w, 0.0, None)), k or len(lam))
 
 

@@ -19,6 +19,8 @@ from typing import Sequence
 
 import numpy as np
 
+__all__ = ["wkernel", "hessian", "design", "track", "kappa_w"]
+
 
 def wkernel(eigvecs, perturbations: Sequence) -> np.ndarray:
     """W[i,j] = v_iᵀ B_j v_i = ∂λ_i/∂k_j.
@@ -27,15 +29,74 @@ def wkernel(eigvecs, perturbations: Sequence) -> np.ndarray:
     perturbations : list of the B_j (each a dense/sparse matrix OR a matvec callable).
     returns       : (m, M) spectral Jacobian.
     """
-    V = np.asarray(eigvecs, float)
+    V = np.asarray(eigvecs)
+    if not np.issubdtype(V.dtype, np.inexact):
+        V = V.astype(float)
     m = V.shape[1]
     W = np.empty((m, len(perturbations)))
     for j, B in enumerate(perturbations):
-        mv = B if callable(B) else (lambda x, B=B: B @ x)
-        for i in range(m):
-            v = V[:, i]
-            W[i, j] = float(v @ mv(v))
+        if callable(B):
+            for i in range(m):
+                v = V[:, i]
+                W[i, j] = float(np.real(np.vdot(v, B(v))))
+        else:                                   # one block product per B_j
+            W[:, j] = np.real(np.einsum('ni,ni->i', V.conj(), B @ V))
     return W
+
+
+def _match(V, Vm):
+    """Bijective mode matching old → new by maximal total squared overlap
+    (Hungarian).  Row-wise argmax can send two old modes to the SAME new
+    vector near a crossing and lose a branch for good; this cannot."""
+    from scipy.optimize import linear_sum_assignment
+    _, perm = linear_sum_assignment(-np.abs(V.conj().T @ Vm) ** 2)
+    return perm
+
+
+def hessian(eigvals, eigvecs, perturbations: Sequence, modes=None,
+            gap_tol: float = 1e-12) -> np.ndarray:
+    """H[i,j,l] = ∂²λ_i/∂k_j∂k_l — the SECOND-order spectral Jacobian
+    (Rayleigh–Schrödinger), from the eigenbasis you already have:
+
+        H[i,j,l] = 2 Re Σ_{p≠i} ⟨v_i|B_j|v_p⟩⟨v_p|B_l|v_i⟩ / (λ_i − λ_p).
+
+    Where W = ∂λ/∂k vanishes (band extrema, symmetric points, the vertex of
+    an avoided-crossing hyperbola) this is the leading response — the
+    curvature `design`/`track` steps cannot see.  Zero extra eigensolves:
+    one product Vᴴ B_j V per perturbation.
+
+    eigvals, eigvecs : the FULL eigen-decomposition of A₀ (N values, N×N) —
+                       the sum runs over every p ≠ i.
+    perturbations    : the B_j (dense/sparse matrices or matvec callables), Hermitian.
+    modes            : which i to return — None (all), an int m (the first m),
+                       or a sequence of indices.
+    Returns (m, M, M), symmetric in (j, l).
+
+    HONEST: second-order theory needs λ_i SIMPLE; pairs closer than
+    `gap_tol` are dropped from the sum (degenerate perturbation theory is a
+    different object), so H is meaningless for a degenerate λ_i.
+    """
+    lam = np.asarray(eigvals, float)
+    V = np.asarray(eigvecs)
+    if not np.issubdtype(V.dtype, np.inexact):
+        V = V.astype(float)
+    N = len(lam)
+    if V.shape != (N, N):
+        raise ValueError("hessian needs the FULL eigenbasis: eigvecs of shape (N, N)")
+    idx = (np.arange(N) if modes is None else
+           np.arange(min(int(modes), N)) if np.ndim(modes) == 0 else np.asarray(modes, int))
+    Bs = list(perturbations)
+    Vi = V[:, idx].conj().T                                   # (m, N)
+    cplx = np.iscomplexobj(V)
+    Mj = np.empty((len(Bs), len(idx), N), complex if cplx else float)
+    for j, B in enumerate(Bs):
+        BV = (np.column_stack([np.asarray(B(V[:, p])) for p in range(N)])
+              if callable(B) else B @ V)
+        Mj[j] = Vi @ BV                                       # ⟨v_i|B_j|v_p⟩
+    d = lam[idx][:, None] - lam[None, :]
+    inv = np.zeros_like(d)
+    np.divide(1.0, d, out=inv, where=np.abs(d) > gap_tol)
+    return 2.0 * np.real(np.einsum('jip,lip,ip->ijl', Mj, Mj.conj(), inv))
 
 
 def design(W, target_shift, reg: float = 0.0, rcond: float | None = None) -> np.ndarray:
@@ -112,7 +173,7 @@ def track(A0, perturbations: Sequence, path, steps: int = 1,
                 a = path[seg - 1] + (path[seg] - path[seg - 1]) * s / steps
                 b = path[seg - 1] + (path[seg] - path[seg - 1]) * (s + 1) / steps
                 _, Vm = np.linalg.eigh(build(0.5 * (a + b)))
-                perm = np.argmax(np.abs(V.T @ Vm), axis=1)
+                perm = _match(V, Vm)
                 Wm = np.einsum('ni,mni->im', Vm[:, perm], Bstack @ Vm[:, perm])
                 lam = lam + Wm @ (b - a)
                 V = Vm[:, perm]
@@ -135,6 +196,10 @@ def track(A0, perturbations: Sequence, path, steps: int = 1,
         return np.asarray(A0, float) + sum(float(k[j]) * np.asarray(Bs[j], float)
                                            for j in range(Mp))
 
+    # eigsh start vector: deterministic first call (ARPACK's default v0 is
+    # random → run-to-run drift), then the previous block (warm start)
+    hint = [np.cos(np.arange(N) * 0.7) + 0.1]
+
     def block(k):
         """The kg extreme eigenpairs of build(k): eigsh on the large-N path,
         dense eigh when kg >= N (eigsh requires k < N) — same selected block."""
@@ -145,7 +210,7 @@ def track(A0, perturbations: Sequence, path, steps: int = 1,
             sel = np.arange(kg) if which == "SA" else np.arange(N - kg, N)
             return w[sel], Vf[:, sel]
         try:
-            return eigsh(mat, k=kg, which=which)
+            return eigsh(mat, k=kg, which=which, v0=hint[0])
         except Exception as e:                       # non-convergence → a clear error
             raise RuntimeError(
                 f"track: eigsh failed to converge for the bottom/top-{kg} block "
@@ -171,12 +236,13 @@ def track(A0, perturbations: Sequence, path, steps: int = 1,
                               "may lose accuracy; raise |modes| or use modes='all'.")
                 warned = True
             Vm = Vm[:, :m]
-            perm = np.argmax(np.abs(V.T @ Vm), axis=1)
+            perm = _match(V, Vm)
             Vsel = Vm[:, perm]
             Wm = np.array([[float(Vsel[:, i] @ Bmv(j, Vsel[:, i])) for j in range(Mp)]
                            for i in range(m)])
             lam = lam + Wm @ (b - a)
             V = Vsel
+            hint[0] = V.sum(axis=1)
         lams.append(lam.copy())
     return np.array(lams), V
 

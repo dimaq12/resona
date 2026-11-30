@@ -49,6 +49,30 @@ dimension.  (Golub–Meurant / Ubaru–Saad stochastic Lanczos quadrature.)
   individual eigenvalues you need a different tool (Lanczos with restarts, or the
   inverse guides).
 
+## 4.0 — typical LDOS on a block; cross-size Beta
+
+```python
+V = np.eye(N)[:, sites]                       # a block of probe vectors
+rho_typ  = resona.local_density(H, V, xs, k=150, eta=0.01, typical=True)   # geometric mean
+rho_mean = resona.local_density(H, V, xs, k=150, eta=0.01)                 # arithmetic mean
+levels = resona.beta.beta_spectrum(E0, Emax, mu1, mu2, 1024, ref=(lam_D1, lam_D2))
+```
+
+- **`local_density` on a block** harvests all local densities in one block
+  Lanczos (block vs per-site 9e-16); `typical=True` returns their geometric mean —
+  Anderson's order parameter.  Verified (`examples/v4_showcase.py`, act 10, 3D
+  Anderson, L = 8, 32 sites, η = 0.01): ρ_typ/ρ_mean **0.88 → 0.45 → 0.12 →
+  0.02** at W = 0.5, 8, 16.5 (≈ W_c), 30.  Honest: η is a floor — resolve below
+  the local level spacing.
+- **`beta_spectrum/beta_from(ref=(λ_D1, λ_D2))`** adds the shape residual of the
+  larger reference on top of the target Beta, attenuated by the decay γ measured
+  between D₁ and D₂ (a lattice van Hove shape persists, a grid artifact dies).
+  Verified (act 11, mean |error|/span at N = 1024, plain Beta → pair): TFIM
+  0.542 → **0.328%**, 2D tight binding 2.61 → **0.83%**, oscillator β = 1e4
+  0.012 → **0.002%**, β = 1e5 0.115 → **0.074%**.  Honest: the 2.5 in γ was set
+  on these four; on 10 held-out systems/sizes: 9 wins, 1 tie, 0 losses.  A single
+  `ref=λ_D2` is sometimes better on lattices but 10× worse on the oscillator.
+
 ## Worked examples
 
 - **GP log-determinant, loss-Hessian spectrum, effective rank** —
@@ -57,6 +81,7 @@ dimension.  (Golub–Meurant / Ubaru–Saad stochastic Lanczos quadrature.)
   [`examples/image_anomaly.py`](../examples/image_anomaly.py)
 - **Detecting a planted signal (BBP threshold)** via `extreme()` —
   [`examples/spike_detection.py`](../examples/spike_detection.py)
+- **Typical LDOS + cross-size Beta** — [`examples/v4_showcase.py`](../examples/v4_showcase.py) (acts 10, 11)
 - **Quantum many-body DOS / spectrum from 2 moments** —
   [`examples/quantum/many_body_spectrum.py`](../examples/quantum/many_body_spectrum.py)
 

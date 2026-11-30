@@ -3,6 +3,88 @@
 All notable changes to resona.  The discipline throughout: every number below
 is printed by a test or a gallery stand, not asserted by hand.
 
+## [4.0.0] — 2026-11-30
+Speed, new instruments, honest re-baselines.  **263 tests green** — the full
+suite (new tests in `tests/test_v4_upgrades.py`, each against dense / analytic
+ground truth).  Gallery ratchet (`.audit/`, restored from a backup) run on a second machine, 3.2.0 vs 4.0:
+all 63/64 stands rc=0; 36 identical, 11 timing-only; of 16 to review — 9 timing columns or
+~1e-15 rounding, 5 intended (shock_time bisection t_c 0.88→0.87, RIE, more accurate track /
+wkernel stands), 2 pre-existing non-determinism (`edge_weight_recovery` scipy FD baseline
+varies run to run on 3.2.0 itself; `inverse_spectral` regularized column moves under 1e-15
+noise). Convergence gate: 4/4 certificates, 0 new discarded solver flags (same 4 as 3.2.0).
+New stand `examples/v4_showcase.py` — 12 head-to-head acts (each 4.0 instrument
+vs the classical read), every number computed at run time.
+
+### Faster (same numbers)
+- `grad_trace` rides one block Krylov chain (4.7×); `apply(A, f, V)` accepts an
+  (N, p) block (3.5× vs a loop); batched Gauss rules in `of`.
+- `free_cumulants` 450×, `moments_from_cumulants` 115× (convolution powers);
+  `wkernel.wkernel` 20× (block products).
+- `brown`: one complex matvec + one rmatvec per realified application (2× fewer
+  operator calls); batched SVD in `log_potential(exact=True)` and dense
+  `defect.pseudospectrum`; `hard_points` warm-started CG on one probe set.
+- `brown._free_add_dos`: plain steps, ½-damping only on stall — the
+  non-convergence warnings of `brown_boxplus` are gone (fixed point now converged).
+- `thermal.correlator`: one Lanczos basis per vector for the whole time grid,
+  taken **only if** the a-posteriori Krylov error is < 1e-12 at every t, else the
+  previous stepping path.  L = 8, t ≤ 5 (51 points): **10.9 → 0.16 s**, agreement
+  8e-15; at t ≤ 20 the k = 64 basis fails the check and the stepping path runs.
+- `Spectral.of`: block-Lanczos threshold lowered N ≥ 1000 → **N ≥ 120** after
+  measurement — block 1.4–2.9× faster than the loop at N = 120…1000, 3–8× at
+  N = 2000 (α within ~1e-14).  `beta_from(robust=True)` uses one block matvec.
+- `brown_boxplus`: converged points are frozen + even symmetry (half grid,
+  reflected): **8.60 → 4.12 s**, S within 2.4e-14.
+
+### Fixed
+- **`free.rie_clean` default is now the leave-one-out RIE** (GitHub #2): bulk-unit
+  η (exactly scale-covariant) and the self-term re-admitted by local density,
+  w = (Im G_loo)²/((Im G_loo)² + ¼). The 3×3 array case [83.6, 257.6, 55675.3],
+  q = 1/12 keeps its spike (0.008 → 55647); on 84 held-out Wisharts mean
+  Frobenius to the oracle 62.0 → 6.2 and the bulk is better than 3.x in 77/84.
+  `loo=False` reproduces 3.x. N < 30 warns; PSD output clipped to [0, max λ].
+- `lift.koopman` keeps complex snapshots (was a float cast dropping the phase).
+- `wkernel.track` matches modes bijectively (Hungarian) and is deterministic
+  (fixed ARPACK start vector, then warm start).
+- `cloud`: exact conjugate pairs for real operators.
+- `lift.cauchy` with an array z: when `len(z)` equalled the number of nodes it
+  **silently** returned one wrong scalar; otherwise it crashed.  Fixed, tested.
+
+### Added
+- `Cloud.residuals` / `Cloud.certify(tol)` — free Arnoldi residuals (proves
+  ε-pseudospectral membership, not eigenvalue proximity).
+- `flow.shock_time(caustic=True)` — exact gap-closing time (Biane); the
+  default fill read is now bracket + bisection (re-baselined pin 0.87588…).
+- `free.rie_clean(loo=True)`, `free.order_matrix`, `cost.weyl_exponent`,
+  `cost.mp_rank`, `defect.defect_phase`, `lift.koopman(affine=True)`,
+  `lift.shadow_rom`, `wkernel.hessian`, `from_measure(ref_measure=)`,
+  `local_density` on a block with `typical=True`.
+- `beta_spectrum/beta_from(ref=(λ_D1, λ_D2))` — the shape residual of the larger
+  reference, attenuated by the decay γ measured between D₁ and D₂; TFIM
+  0.542 → 0.328%, 2D tight binding 2.61 → 0.83% (N = 1024).  The 2.5 in γ was
+  tuned on those four systems; held out on 10 others: 9 wins, 1 tie, 0 losses.
+- `defect.hard_points(E=None | "auto")` — `None`: blind moment-invariant read
+  (one block matvec + two edge solves per k, no CG; sees many-body reshaping,
+  barely a single gap closing); `"auto"`: resolvent scan at the barycentre Tr H/N
+  (assumes the closing is at the band centre).
+
+### API seams (no breaking change)
+- `__all__` in every module (8 had none; `spectral` gained `synthesize`,
+  `grad_trace`) — a test checks every listed name exists and every public
+  function is listed, across 14 modules.
+- `Spectral.capabilities` (+ `has_matvec`, `has_error_bars`, `is_certifiable`)
+  and `repr` show what an instance can do — `of()` vs `kpm`/`zoom` vs a
+  hand-built measure; `boxplus(as_spectral=True)` keeps `N`.
+- `Spectral(nodes, weights)` without `N`: `repr` no longer raises `TypeError`,
+  `trace` raises a clear `ValueError`; complex nodes are refused (pointing to
+  `resona.cloud`) instead of silently dropping the imaginary part.
+- `with_err=True` on `s.cauchy`, `s.r`, `s.s` (per-probe scatter, value
+  unchanged) and on `free.freeness_defect` / `free.cross_moment`.
+- New gallery stands: `examples/v4_showcase.py` (12 acts comparing `resona 4.0`
+  primitives against analytic truth and textbook baselines) and
+  `examples/quantum/golden_quantum_scars.py` (Rydberg PXP Lucas momentum sectors
+  $E^2 \in \{1, 3, 7\}$, $L=18$ $\dim=5778$ matrix-free Néel scar revivals, and
+  Hofstadter/Harper edges $1+\sqrt{3}, \varphi^2$ at golden fluxes $\Phi=2/3, 3/5$).
+
 ## [3.2.0] — 2026-06-26
 Correctness-hardening batch — a full adversarial audit of all 17 modules, every
 claim reproduced against dense/analytic ground truth, then fixed in one pass.

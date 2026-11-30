@@ -21,6 +21,8 @@ import warnings
 import numpy as np
 from .lift import _nw, cauchy as _cauchy   # internal; the public read is lift.cauchy / s.cauchy
 
+__all__ = ["pastur", "pastur_grid", "averaged_dos", "contraction"]
+
 
 def pastur(GA, z, sigma2: float, iters: int = 2000, tol: float = 1e-13,
            damp: float = 0.5):

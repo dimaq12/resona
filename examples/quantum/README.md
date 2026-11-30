@@ -20,6 +20,7 @@ ratio) — *how many modes a response really carries.*
 | 3 | [`entanglement_transition.py`](entanglement_transition.py) | measurement-induced (volume↔area) entanglement transition | entanglement entropy = **effective rank over GF(2)** | p_c bracketed **≈0.16–0.22** |
 | 4 | [`dequantize.py`](dequantize.py) | beat "exponential" low-rank quantum ML (Tang) | low Φ₁ ⇒ length-squared sampling harvests it | overlap **1.000** touching **0.006%** of data |
 | 5 | [`shor_wall.py`](shor_wall.py) | the honest boundary: where we *don't* beat quantum | high Φ₁ of aˣ mod N ⇒ no handle | Φ₁ **~10×** the structured signal |
+| 6 | [`golden_quantum_scars.py`](golden_quantum_scars.py) | Lucas numbers inside real quantum spectra (PXP Rydberg rings, Harper/Hofstadter) | `local_spectrum` in symmetry sectors, `apply` real-time revivals, KPM sub-bands | E² = **1, 3, 7** per k-sector; Néel revival **0.776** (4484× floor); **1+√3, φ²** to ≤9e-16 |
 
 ## The two halves
 

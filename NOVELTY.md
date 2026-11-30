@@ -35,11 +35,13 @@ If you need a specific sub-algorithm, it predates this package.
 The contribution is **synthesis, framing, and one interface** — not new
 sub-algorithms:
 
-1. **A single primitive — `Spectral`, the "FFT of operators".** One object that
-   unifies *probe → compose → read* for any operator given as a black-box matvec.
-   The organizing claim: `Spectral.of(A)` is to operators what `fft` is to
-   signals — the representation in which the hard operation (composition / spectral
-   computation) is linear, computed matrix-free.
+1. **A single primitive — `Spectral`, matrix-free operator spectroscopy** (pitched
+   through 3.x as the "FFT of operators").  One object that unifies *probe →
+   compose → read* for any operator given as a black-box matvec.  The precise
+   form of the Fourier analogy: for FREE operators the R/S-transforms make ⊞/⊠
+   additive/multiplicative, as the characteristic function does for independent
+   variables — `Spectral.of(A)` is the representation in which that composition
+   is linear, computed matrix-free.
 
 2. **Matrix-free operator composition as an algebra.** Exposing `A+B`, `A·B`
    (via the exact closure `(A+B)x = Ax + Bx`, and free additive/multiplicative

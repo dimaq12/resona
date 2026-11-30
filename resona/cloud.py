@@ -30,7 +30,13 @@ __all__ = ["Cloud", "cloud"]
 
 
 def _arnoldi_ritz(matvec, v0, k):
-    """k-step Arnoldi (modified Gram–Schmidt) → complex Ritz values."""
+    """k-step Arnoldi (classical Gram–Schmidt, twice = DGKS) → complex Ritz
+    values θ_j AND their relative full-space residuals
+
+        ‖(A − θ_j I) u_j‖₂ / ‖H_m‖_F  =  |h_{m+1,m}| · |e_mᵀ y_j| / (‖y_j‖ ‖H_m‖_F)
+
+    read off the Arnoldi relation A Q_m = Q_m H_m + h_{m+1,m} q_{m+1} e_mᵀ —
+    zero extra matvecs (u_j = Q_m y_j / ‖y_j‖)."""
     N = len(v0)
     Q = np.zeros((N, k + 1), complex)
     H = np.zeros((k + 1, k), complex)
@@ -39,12 +45,11 @@ def _arnoldi_ritz(matvec, v0, k):
     for j in range(k):
         w = np.asarray(matvec(Q[:, j]), complex)
         norm_before = np.linalg.norm(w)           # RELATIVE breakdown reference
-        for i in range(j + 1):
-            H[i, j] = np.vdot(Q[:, i], w)
-            w -= H[i, j] * Q[:, i]
-        corr = Q[:, :j + 1].conj().T @ w          # DGKS re-orthogonalization:
-        H[:j + 1, j] += corr                      # twice is enough — keeps the
-        w -= Q[:, :j + 1] @ corr                  # Ritz cloud inside W(A)
+        Qj = Q[:, :j + 1]
+        for _ in range(2):                        # CGS2 (DGKS): twice is enough —
+            c = Qj.conj().T @ w                   # keeps the Ritz cloud inside W(A)
+            H[:j + 1, j] += c
+            w -= Qj @ c
         h = np.linalg.norm(w)
         H[j + 1, j] = h
         # breakdown is a RELATIVE loss of rank: scale by the pre-orthogonalization
@@ -53,20 +58,46 @@ def _arnoldi_ritz(matvec, v0, k):
             m = j + 1
             break
         Q[:, j + 1] = w / h
-    return np.linalg.eigvals(H[:m, :m])
+    Hm = H[:m, :m]
+    # real operator + real probe → H is exactly real: the real solver returns
+    # EXACT conjugate pairs (equal modulus), the complex one only to rounding
+    vals, Y = np.linalg.eig(Hm.real if not np.any(Hm.imag) else Hm)
+    scale = max(float(np.linalg.norm(Hm)), 1e-300)
+    res = abs(H[m, m - 1]) * np.abs(Y[-1, :]) / np.maximum(np.linalg.norm(Y, axis=0), 1e-300)
+    return vals, res / scale
 
 
 class Cloud:
     """Complex Ritz cloud of a (possibly non-normal) operator.
 
     `nodes` are Arnoldi Ritz values pooled over probes.  Reads are LOWER
-    bounds by construction (the cloud sits inside the numerical range)."""
+    bounds by construction (the cloud sits inside the numerical range).
 
-    def __init__(self, nodes, matvec=None, N=None, probe_sizes=None):
+    `residuals` (when built by `cloud`) are the exact relative Ritz residuals
+    ‖(A − θ_j I) u_j‖ / ‖H_m‖_F, free from the Arnoldi relation.  A residual r
+    PROVES θ_j ∈ Λ_ε(A) with ε = r·‖H_m‖_F (the ε-pseudospectrum) — small for
+    converged eigenvalues, O(1) for numerical-range ghosts.  HONEST: for a
+    strongly non-normal A a tiny residual certifies pseudospectral membership,
+    not closeness to an eigenvalue (the ε^{1/q} bloom of a defect)."""
+
+    def __init__(self, nodes, matvec=None, N=None, probe_sizes=None,
+                 residuals=None):
         self.nodes = np.asarray(nodes, complex)
         self.matvec = matvec
         self.N = N
         self.probe_sizes = probe_sizes
+        self.residuals = None if residuals is None else np.asarray(residuals, float)
+
+    def certify(self, tol: float = 0.05) -> "Cloud":
+        """The sub-cloud of Ritz values with relative residual ≤ tol — the
+        Arnoldi ghosts (numerical-range values that are not converged
+        eigen-pairs) dropped, at zero extra matvecs.  See the class note for
+        what the certificate does and does not prove."""
+        if self.residuals is None:
+            raise ValueError("this Cloud carries no Arnoldi residuals (build it with cloud())")
+        keep = self.residuals <= tol
+        return Cloud(self.nodes[keep], self.matvec, self.N,
+                     probe_sizes=None, residuals=self.residuals[keep])
 
     def radius(self) -> float:
         """max |cloud| — between the spectral radius ρ(A) and the numerical
@@ -97,9 +128,11 @@ def cloud(matvec, N: int | None = None, k: int = 48, probes: int = 4,
     from .spectral import _as_operator
     matvec, N = _as_operator(matvec, N)
     rng = np.random.default_rng(seed)
-    nodes, sizes = [], []
+    nodes, res, sizes = [], [], []
     for _ in range(probes):
-        th = _arnoldi_ritz(matvec, rng.standard_normal(N), k)
+        th, r = _arnoldi_ritz(matvec, rng.standard_normal(N), k)
         nodes.append(th)
+        res.append(r)
         sizes.append(len(th))
-    return Cloud(np.concatenate(nodes), matvec, N, probe_sizes=sizes)
+    return Cloud(np.concatenate(nodes), matvec, N, probe_sizes=sizes,
+                 residuals=np.concatenate(res))

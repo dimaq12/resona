@@ -45,6 +45,15 @@ giving `∂λ` and its curvature `κ_W` for the bottom/top-k modes in `O(N·k)`
 `O(N³)` survives only when you genuinely want **all N** eigenvectors; the
 conjugate pair is matrix-free on both sides for any fixed mode budget.
 
+**Second order, where W vanishes (4.0).** At a band extremum or the apex of an
+avoided crossing `W = ∂λ/∂k = 0` and the first-order read is blind. The next
+term is the Rayleigh–Schrödinger curvature
+`∂²λ_i/∂k_j∂k_l = 2 Re Σ_{p≠i} ⟨v_i|B_j|v_p⟩⟨v_p|B_l|v_i⟩/(λ_i − λ_p)` —
+the same eigenbasis, one product `VᴴB_jV` per knob, no new eigensolve
+(`wkernel.hessian`; at a two-level apex of gap Δ it is exactly `∓1/Δ`,
+verified to 7e-15). It needs λ_i simple: degenerate perturbation theory is a
+different object.
+
 ## 3. Free probability (the algebra underneath)
 
 The response algebra **is** Voiculescu free probability.
@@ -65,6 +74,15 @@ The response algebra **is** Voiculescu free probability.
 - **Structured disorder.** Heterogeneous disorder needs the **operator-valued /
   matrix Dyson** subordination `g_i=[(zI−A−diag(σ²g))^{-1}]_{ii}` (verified `4.7×`
   closer to truth than scalar).
+- **Order beyond the spectrum (4.0).** For a word in non-commuting generators,
+  `∏_t exp(h A_{x_t})`, the Magnus/BCH expansion is `Ω₁ = h Σ n_a A_a` (order
+  blind) plus `Ω₂ = (h²/2) Σ_{a<b} K_ab [A_a, A_b]` with
+  `K_ab = #{b before a} − #{a before b}` — the whole second-order content of
+  the ORDER (`free.order_matrix`, one pass). Under a random shuffle of fixed
+  letters `K` is a centred Mann–Whitney statistic with exact variance
+  `n_a n_b (n_a+n_b+1)/3`. `K ≡ 0` kills the commutator term: a Thue–Morse
+  schedule has `K = 0` and a 3034× smaller Trotter error than ABAB at equal
+  gate count (verified on (iX, iZ)).
 
 ## 4. The flow — and why the defect is a shock
 
@@ -91,6 +109,22 @@ DEFECT  =  Burgers shock  =  spectral edge  =  edge of chaos of the fixed point
 
 Five names, one place — and it is literally a PDE shock, closing the loop to
 numerical-analysis defect calculus.
+
+**The exact closing time (4.0).** On an atomic measure the characteristics are
+`x_t(u) = u + t·G₀(u)`, `G₀(u) = Σ wᵢ/(u − λᵢ)`. In a gap `(λ_r, λ_{r+1})`,
+`x_t''(u) = 2t Σ wᵢ/(u − λᵢ)³` is strictly decreasing from `+∞` to `−∞`, so it
+has one root `u*` (independent of t); the gap closes when the inflection
+becomes stationary, `x_t'(u*) = 0`:
+
+```
+Σ wᵢ/(u* − λᵢ)³ = 0,     t_c = 1 / Σ wᵢ/(u* − λᵢ)²        (Biane)
+```
+
+For two atoms at distance D with weights w₁, w₂: `t_c = D²/(w₁^⅓ + w₂^⅓)³`
+(= 1 for ½δ₋₁ + ½δ₊₁). `flow.shock_time(caustic=True)` solves it directly —
+no grid, no broadening, no midpoint assumption; verified against the closed
+form to the last digit and against the flowed density (gap open at 0.98·t_c,
+closed at 1.02·t_c).
 
 ## 5. The Extraction Law
 
@@ -146,6 +180,15 @@ Hermitian (`u_i = v_i`, denominator `=1`). The denominator `u_i* v_i → 0`
 precisely at an **exceptional point** — where left and right eigenvectors
 become parallel — so the biorthogonal `W` *is* the EP locator: the divergence
 is the read, not a failure.
+
+**A free certificate for the Ritz cloud (4.0).** Arnoldi's own relation
+`A Q_m = Q_m H_m + h_{m+1,m} q_{m+1} e_mᵀ` gives every Ritz pair's full residual
+for free: `‖(A − θ_j)u_j‖ = |h_{m+1,m}|·|e_mᵀ y_j|/‖y_j‖`. It certifies
+`θ_j ∈ Λ_ε(A)` with ε that residual — the ε-pseudospectrum, not proximity to
+an eigenvalue (on a strongly non-normal A those differ by the ε^{1/q} bloom).
+`Cloud.certify(tol)` keeps the Ritz values with small relative residual:
+numerical-range ghosts drop out at zero extra matvecs (Grcar ⊕ 5 planted
+modes: 96 → 44 values, all 5 modes kept to 1e-14).
 
 ## 7. Verification scripts ([`theory/`](theory/))
 

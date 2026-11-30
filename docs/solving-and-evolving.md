@@ -12,7 +12,7 @@ resona.apply(matvec, f, v, k=48, hermitian=True)
 |----------|-----|---------|
 | solve `A x = b` | `lambda l: 1/l` | `A⁻¹·b` (A SPD) |
 | evolve `u_t = A u` to time `t` | `lambda l: np.exp(t*l)` | `exp(tA)·u₀` |
-| quantum / wave `ψ_t = -iHψ` | `lambda l: np.exp(-1j*t*l)` | `exp(-iHt)·ψ` (needs `hermitian=False`) |
+| quantum / wave `ψ_t = -iHψ` | `lambda l: np.exp(-1j*t*l)` | `exp(-iHt)·ψ` (H Hermitian: default path; complex `f` is kept) |
 | diffuse / low-pass a signal | `lambda l: np.exp(-t*l)` | heat-kernel smoothing on a graph Laplacian |
 | Tikhonov / ridge solve | `lambda l: 1/(l+α)` | `(A+αI)⁻¹·b` |
 | whiten / sample a Gaussian | `np.sqrt` | `√A·v` |
@@ -28,7 +28,7 @@ x = resona.apply(A_matvec, lambda l: 1/l, b, k=80)
 u_t = resona.apply(A_matvec, lambda l: np.exp(t*l), u0)
 
 # 3) quantum dynamics  ψ(t) = e^{-iHt} ψ0   (unitary, norm-preserving)
-psi_t = resona.apply(H_matvec, lambda l: np.exp(-1j*t*l), psi0, hermitian=False)
+psi_t = resona.apply(H_matvec, lambda l: np.exp(-1j*t*l), psi0)   # H Hermitian → Lanczos
 
 # 4) denoise a signal living on a graph/grid Laplacian L (heat-kernel low-pass)
 clean = resona.apply(L_matvec, lambda l: np.exp(-tau*l), noisy)
@@ -43,10 +43,22 @@ the matrix-function counterpart of `of`: same Krylov machinery, different readou
 
 ## hermitian = True vs False
 
-- **`hermitian=True`** (default): self-adjoint A, real `f` — cheapest (Lanczos).
-- **`hermitian=False`**: non-symmetric A **or** complex `f` (e.g. `e^{-iHt}`) —
-  Arnoldi; returns complex when `f` or A is complex (quantum dynamics is unitary,
-  norm preserved to ~1e-15).
+- **`hermitian=True`** (default): self-adjoint A, real **or complex** `f` —
+  cheapest (Lanczos).  Since 3.2.0 the complex `f(θ)` is kept, so `e^{-iHt}ψ` on a
+  Hermitian H belongs here: measured 4.4e-16 vs `scipy.linalg.expm`; with a real
+  start vector ~10× faster than Arnoldi, with a complex one about the same speed.
+- **`hermitian=False`**: **non-symmetric** A — Arnoldi; returns complex when `f`
+  or A is complex.  Choose it for the operator, not for `f`.
+
+## 4.0
+
+- **Blocks:** `apply(A, f, V)` with an (N, p) block `V` runs one block Krylov
+  chain — 3.5× vs a loop over columns (6e-15 apart).
+- **`thermal.correlator`** builds one Lanczos basis per vector for the whole time
+  grid, but only if the a-posteriori Krylov error is < 1e-12 at every t; otherwise
+  it steps as before.  L = 8, t ≤ 5 (51 points): 10.9 → 0.16 s, 8e-15 apart.
+  Honest: at t ≤ 20 the k = 64 basis fails the check and the stepping path runs
+  (no speedup there).
 
 ## Nonlinear PDEs
 

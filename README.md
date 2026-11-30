@@ -1,12 +1,16 @@
-# resona — the FFT of operators
+# resona — matrix-free operator spectroscopy
 
-<p align="center"><img src="https://raw.githubusercontent.com/dimaq12/resona/main/docs/assets/hero.png" alt="resona — the FFT of operators: probe, compose, read" width="820"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/dimaq12/resona/main/docs/assets/hero.png" alt="resona — matrix-free operator spectroscopy: probe, compose, read" width="820"></p>
 
-> `fft(x)` takes a **signal** to the basis where convolution becomes pointwise
-> multiply. `resona.of(A)` takes an **operator** (anything that can multiply a
-> vector) to the representation where composition becomes addition — and from
-> which every spectral question is answered. No matrix is ever formed; `eig` is
-> never called.
+> **Matrix-free operator spectroscopy, free resolvent calculus, and defect
+> geometry.** `resona.of(A)` needs only the action `v ↦ Av` and returns the
+> spectral measure μ_A from O(k) matvecs per probe — no matrix is formed, `eig`
+> is never called. Why a Fourier analogy holds, precisely: the Fourier transform
+> turns convolution of *independent* variables into addition of cumulants; for
+> *free* operators (Voiculescu) the R- and S-transforms do the same —
+> `R_{A⊞B} = R_A + R_B`, `S_{A⊠B} = S_A·S_B`, solved via Biane–Pastur
+> subordination — so A+B and A·B are read without forming them (freeness is
+> the hypothesis, and `free.freeness_defect` measures it).
 
 **In plain words:** you have a *thing that transforms vectors* — a matrix too
 big to write down, a graph, a physics simulation, a neural network's Hessian, a
@@ -78,7 +82,7 @@ each entry verified in `tests/` and `examples/` against dense ground truth:
 | `of(engine="kpm")` | Chebyshev/Jackson harvest, no reorthogonalization | 2.7× at k=256, same object out |
 | `cloud(mv, N)` | non-Hermitian Arnoldi cloud; abscissa = NUMERICAL abscissa (transient growth) | Markov gap to 1e-3; ω−α gap measured |
 | `lift.koopman(X)` | data → the DMD/Koopman propagator's action (one thin SVD) | rotation eigenvalues to 1e-6 |
-| `thermal.correlator` | typicality: ⟨O(t)O⟩_β with two Krylov evolutions per point | vs dense to 0.014 (200 probes) |
+| `thermal.correlator` | typicality: ⟨O(t)O⟩_β — one Lanczos basis per vector for the whole t-grid (4.0, if the a-posteriori Krylov error < 1e-12; else stepping) | vs dense to 0.014 (200 probes); L=8, t≤5: 10.9 → 0.16 s |
 | `defect.generator_read` | the solver's defect IS the Koopman generator (BE: (t²/4n)·A²e^{−tA}u₀) | O(n⁻²) exact, incl. defective Grcar κ=∞ |
 | `defect.defect_barycentres` | per-band barycentre of the defect power (BDS) — blind-zone-free | 35/35 PDEs; stable at 5% noise where the ratio dies at 1e-5 |
 | `wkernel.track` | the spectral-flow line integral, crossing-safe by eigenvector continuation | 8.9e-15 vs 3.3 (sorted) at a crossing |
@@ -91,13 +95,25 @@ each entry verified in `tests/` and `examples/` against dense ground truth:
 | `brown.brown_measure` | the BROWN MEASURE: stable eigenvalue density in the plane via hermitization | circular law 0.322 vs 1/π=0.318, mass 1.01 |
 | `brown.brown_boxplus` | the Brown measure of a *-free sum A+B (non-Hermitian ⊞) in the plane | Belinschi–Bercovici subordination, no matrix |
 | `cloud_flow.cloud_wkernel` / `exceptional_point` | non-Hermitian (biorthogonal) ∂λ=(u*Bv)/(u*v) + EP locator | EP to 2e-6; blow-up matches 1/(2√k) to <1e-4 |
+| **4.0** `Cloud.certify(tol)` | free Arnoldi residual ‖(A−θ)u‖ = \|h_{m+1,m}\|·\|e_mᵀy\| — proves ε-pseudospectral membership | identity to 2e-15; Grcar+5: 96→44 nodes, all 5 modes |
+| **4.0** `flow.shock_time(caustic=True)` | Biane's gap-closing time t_c = 1/Σwᵢ/(u*−λᵢ)², u*: Σwᵢ/(u−λᵢ)³=0 | unequal weights: exact closed form to the last digit |
+| **4.0** `lift.shadow_rom` | Fourier modulus–phase lift: translation becomes linear (beats the Kolmogorov n-width) | soliton rank 2: 5e-15 vs POD 87% |
+| **4.0** `lift.koopman(affine=True)` | DMD on increments: the offset w* cancels; predict(∞) = fixed point | GD fixed point 1e-5; plain DMD's spurious \|λ\|>1 gone |
+| **4.0** `cost.weyl_exponent` | 4-point quantile cross-ratio → 2+2cosh(α ln k), PGL(2)-invariant | α through a shifted resolvent to 1e-15 |
+| **4.0** `cost.mp_rank` | sketch rank + participation ratio from U-statistics (no Marchenko–Pastur bias) | 1.5% at p=128 vs naive 56% |
+| **4.0** `free.order_matrix` | K_ab — the Magnus/BCH commutator coefficient of a word; Mann–Whitney null | Thue–Morse K≡0: Trotter error 3000× below ABAB |
+| **4.0** `free.rie_clean(loo=True)` | leave-one-out, scale-covariant RIE: spikes are not self-shrunk | top spike 4.5% vs 69% off |
+| **4.0** `defect.defect_phase` | λ = √((4n/t²)·D̂ₙ/P̂₂ₙ): damping AND signed dispersion from solver error | advection–diffusion modes to 4e-6 (Richardson) |
+| **4.0** `wkernel.hessian` | Rayleigh–Schrödinger ∂²λ/∂k∂k from the eigenbasis, zero extra eigensolves | ±1/Δ at an avoided crossing (W=0) |
+| **4.0** `from_measure(ref_measure=)` | Weyl-shifted tail completion of a truncated Jacobi measure | inverse Sturm–Liouville from 12/40 modes: 17× vs naive |
+| **4.0** `local_density(V, typical=True)` | block LDOS; geometric mean = Anderson's typical DOS | ρ_typ/ρ_mean 0.88 → 0.02 across W_c |
 
 🔧 **Have a task right now?** The **[cookbook](https://github.com/dimaq12/resona/blob/main/docs/README.md)**: find your task
 in the "I want to…" table, copy the recipe.
 
 ## What it solves (matrix-free, one primitive)
 
-Verified against dense ground truth in [`examples/`](examples/) — 44 gallery
+Verified against dense ground truth in [`examples/`](examples/) — 65 gallery
 scripts, every metric printed by the script itself:
 
 | task | what | metric |
@@ -120,7 +136,7 @@ scripts, every metric printed by the script itself:
 | **Anderson localization** | metal→insulator from disorder, matrix-free | Λ: 0.97→0.15 in 3.4s |
 | **Tracy–Widom edge** | the universal fluctuation law of `extreme()` | std·N^⅔→1.27, measured exp −0.65 (theory −⅔) |
 | **JWST image analysis** | structure map, source detection, denoising — straight from PyPI | corr 0.97 vs dense; front found |
-| **Covariance cleaning (RIE)** | free deconvolution of Marchenko–Pastur noise | 1.81× closer to truth, 95% of oracle |
+| **Covariance cleaning (RIE)** | free deconvolution of Marchenko–Pastur noise | 1.84× closer to truth, 96% of oracle |
 | **The zeta-zero operator** | Hilbert–Pólya computationally: built, verified, interrogated | eig = zeros to 2.8e-13; β-rigidity > GUE |
 
 More broadly: density of states, `Tr f(A)` (log-det, `Tr A⁻¹`, partition
@@ -142,20 +158,25 @@ Three verbs on one object, everything else reads off the same hub:
   s.cumulants()                    │        s.condition()
                                    │
   the flow:  s.flow(t, xs)  s.shock_time()      the closure:  s.levels(N)
+             flow.shock_time(s, caustic=True)  exact band-merger time (4.0)
 
   APPLY      resona.apply(matvec, f, v)  →  f(A)·v   (solve / evolve / filter)
   INVERSE    resona.from_measure / from_eigenbasis   (measure → operator: SYNTHESIS)
   PRECISION  resona.solve.rayleigh_polish / catastrophe_solve  (digits, only where needed)
+  LINEARIZE  lift.koopman(X, affine=True) → predict(np.inf)   lift.shadow_rom(U, rank)  (4.0)
+  MOVE       wkernel.hessian(λ, V, Bs)   ∂²λ from the eigenbasis you have  (4.0)
+  TRUST      defect.hard_points(..., E=None | "auto")   the transition, energy not given  (4.0)
 
   NON-HERMITIAN corner (same five verbs, the plane instead of the line):
   brown.brown_measure / brown_boxplus      eigenvalue DENSITY in C, *-free sum
   cloud_flow ∂λ=(u*Bv)/(u*v) / exceptional_point     biorthogonal MOVE + EP
   defect.normality ‖[A,A*]‖²_F             is the spectrum the whole story?
+  cloud(...).certify(tol)                  drop Ritz ghosts, zero matvecs (proves Λ_ε, 4.0)
 ```
 
 When the matvec also maps blocks (`A @ X`), probing rides one BLAS-3
-block-Lanczos automatically — 2–4× faster, bit-compatible (verified, then
-enabled; never assumed).
+block-Lanczos automatically (N ≥ 120) — 1.4–2.9× faster at N = 120…1000,
+3–8× at N = 2000, agreeing to ~1e-14 (verified, then enabled; never assumed).
 
 The deeper machinery is in plain modules — `wkernel` (spectral Jacobian
 ∂λ/∂k + design + matrix-free `modes=k` selected flow), `lift` (R/S transforms,
@@ -178,8 +199,8 @@ selected-mode spectral flow is `eigsh`-cheap (820× over dense at N=4000).
 The underlying algorithms (SLQ, Lanczos, free probability, Carleman,
 Golub–Welsch) are **classical** and credited in [`NOVELTY.md`](NOVELTY.md).
 `resona`'s contribution is the **single primitive + matrix-free composition
-algebra + the built-in cost law** as one object — the way FFT organizes signal
-processing. The unifying claims (the Extraction Law, Φ₁-as-boundary) are
+algebra + the built-in cost law** as one object — organized around the free
+R/S-transforms the way Fourier analysis organizes signal processing. The unifying claims (the Extraction Law, Φ₁-as-boundary) are
 research hypotheses, labelled as such; the computations are verified. Every
 estimate states its honest limit in its docstring: `condition()` is a lower
 bound, `boxplus` needs freeness, `from_measure` is ill-conditioned for atomic

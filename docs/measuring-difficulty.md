@@ -70,8 +70,32 @@ O(N log N).  **Resolve symmetry sectors first**: levels from different sectors
 don't repel, and an unprojected chaotic H fakes Poisson (shown live in
 [`examples/quantum/integrability_detector.py`](../examples/quantum/integrability_detector.py)).
 
+## 4.0 — rank under noise, and a Weyl exponent through a Möbius map
+
+```python
+sketch_rank, eff_rank = resona.cost.mp_rank(A, probes=128)   # A: matvec or matrix, any symmetry
+alpha, cr = resona.cost.weyl_exponent(levels, k=2)           # levels in index order
+```
+
+`mp_rank` sketches with `p` Gaussian probes: the sketch rank is exact when the
+rank is < p (it saturates at p otherwise), and the participation ratio of `AAᵀ`
+comes from U-statistics over distinct probe pairs — the naive `‖Y‖⁴/‖YᵀY‖²` is
+inflated by the probes' self-contractions.  Verified (`examples/v4_showcase.py`,
+act 9; N = 1000, rank 60, truth 42.8): **42.2 (1.5%) at p = 128**, 50.0 (17%) at
+p = 32; naive sketch PR 56% off.  Honest: unbiased, but its scatter shrinks
+only with probes — at p = 32 expect ~17%.
+
+`weyl_exponent` reads α of λ_n ~ n^α from a 4-point quantile cross-ratio,
+`CR_k → 2 + 2cosh(α ln k)`, invariant under every Möbius map — an unknown energy
+shift or a resolvent view leaves it unchanged.  Verified (act 4): n^1.5 seen
+through `+1000` and a resolvent → **α = 1.500000000** (6.7e-16); the log-ratio
+read gives −1.49 on the resolvent and 1.490 on the shift alone.  Honest:
+asymptotic — on a 2D lattice Weyl law at N = 4096 it reads 0.956 (log-ratio
+0.993); the sub-leading boundary term biases it.
+
 ## Worked examples
 
 - **The Φ₁ dial, dequantization, the Shor wall** — [`examples/quantum/dequantize.py`](../examples/quantum/dequantize.py), [`examples/quantum/shor_wall.py`](../examples/quantum/shor_wall.py)
 - **Extractable vs genuine wall + the cost-law fit** — [`examples/spectral_phenomena/extraction_law.py`](../examples/spectral_phenomena/extraction_law.py)
+- **mp_rank / weyl_exponent head-to-heads** — [`examples/v4_showcase.py`](../examples/v4_showcase.py) (acts 4, 9)
 - **Hardness exponents `b_q = 1−1/q`** — [`theory/hardness_exponents.py`](../theory/hardness_exponents.py)
