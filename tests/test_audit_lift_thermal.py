@@ -6,6 +6,8 @@ against "looks reasonable".
 """
 import numpy as np
 import pytest
+import pytest
+pytest.importorskip("scipy")
 from scipy.linalg import expm
 
 import resona

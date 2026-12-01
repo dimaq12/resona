@@ -3,6 +3,8 @@ LinearOperator/sparse/dense interop shim, generator_read_converged."""
 import numpy as np
 import pytest
 import resona
+import pytest
+pytest.importorskip("scipy")
 from scipy import sparse as sp
 from scipy.sparse.linalg import LinearOperator, aslinearoperator
 

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "resona"
-version = "4.0.1"
+version = "5.0.0"
 description = "Matrix-free operator spectroscopy, free resolvent calculus, and defect geometry — probe, compose, linearize, and certify black-box operators."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -23,10 +23,10 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Topic :: Scientific/Engineering :: Mathematics",
 ]
-dependencies = ["numpy>=1.20", "scipy>=1.7"]
+dependencies = ["numpy>=1.20"]
 
 [project.optional-dependencies]
-test = ["pytest>=7"]
+test = ["pytest>=7", "scipy>=1.7"]   # scipy: reference values in tests only
 exact = ["mpmath>=1.2"]   # resona.solve.catastrophe_solve (extended-precision roots)
 
 [project.urls]

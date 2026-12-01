@@ -48,7 +48,7 @@ def _match(V, Vm):
     """Bijective mode matching old → new by maximal total squared overlap
     (Hungarian).  Row-wise argmax can send two old modes to the SAME new
     vector near a crossing and lose a branch for good; this cannot."""
-    from scipy.optimize import linear_sum_assignment
+    from ._krylov import linear_sum_assignment
     _, perm = linear_sum_assignment(-np.abs(V.conj().T @ Vm) ** 2)
     return perm
 
@@ -108,38 +108,9 @@ def hessian(eigvals, eigvecs, perturbations: Sequence, modes=None,
     return 2.0 * np.real(np.einsum('jip,lip,ip->ijl', Mj, Mj.conj(), inv))
 
 
-def _minres_herm(op, b, tol, maxit):
-    """MINRES (Paige–Saunders) for a Hermitian, possibly indefinite operator, with
-    CONJUGATED inner products — complex right-hand sides are exact (no preconditioner)."""
-    n = len(b); x = np.zeros(n, complex if np.iscomplexobj(b) else float)
-    beta1 = np.linalg.norm(b)
-    if beta1 == 0:
-        return x
-    v_old = np.zeros_like(x); v = b / beta1; beta = beta1
-    w_old = np.zeros_like(x); w = np.zeros_like(x)
-    c_old = c = 1.0; s_old = s = 0.0; eta = beta1
-    for _ in range(maxit):
-        Av = op(v); alpha = float(np.real(np.vdot(v, Av)))
-        u = Av - alpha * v - beta * v_old
-        beta_new = np.linalg.norm(u)
-        d0 = c * alpha - c_old * s * beta                     # previous rotations applied to the new column
-        d1 = np.hypot(d0, beta_new)
-        d2 = s * alpha + c_old * c * beta
-        d3 = s_old * beta
-        c_new, s_new = (d0 / d1, beta_new / d1) if d1 != 0 else (1.0, 0.0)
-        w_new = (v - d3 * w_old - d2 * w) / d1 if d1 != 0 else np.zeros_like(x)
-        x = x + c_new * eta * w_new
-        eta = -s_new * eta
-        if abs(eta) <= tol * beta1:
-            break
-        v_old, v = v, (u / beta_new if beta_new != 0 else u)
-        beta = beta_new; w_old, w = w, w_new
-        c_old, c = c, c_new; s_old, s = s, s_new
-    return x
-
-
 def _hessian_sternheimer(lam, V, Bs, modes, gap_tol, A0, tol):
     """Second-order Jacobian from m < N eigenpairs: Dalgarno–Lewis / Sternheimer."""
+    from ._krylov import minres
     n, m = V.shape
     idx = (np.arange(m) if modes is None else
            np.arange(min(int(modes), m)) if np.ndim(modes) == 0 else np.asarray(modes, int))
@@ -151,7 +122,7 @@ def _hessian_sternheimer(lam, V, Bs, modes, gap_tol, A0, tol):
         proj = lambda x: x - Q @ (Q.conj().T @ x)
         op = lambda x: proj(np.asarray(A(proj(x))) - lam[i] * proj(x))
         BV = [np.asarray(Bl(V[:, i])) for Bl in Bmv]
-        dv = [proj(_minres_herm(op, -proj(bv), tol, 10 * n)) for bv in BV]
+        dv = [proj(minres(op, -proj(bv), rtol=tol, maxiter=10 * n)[0]) for bv in BV]
         for j in range(len(Bs)):
             for l in range(len(Bs)):
                 H[r, j, l] = 2.0 * np.real(np.vdot(BV[j], dv[l]))   # ⟨v_i|B_j|δv_l⟩ (B_j Hermitian)
@@ -209,7 +180,6 @@ def track(A0, perturbations: Sequence, path, steps: int = 1,
     than frozen-W per eigh, 44–302× fewer eigh than finite-difference); frozen-W
     error grows as C_H·‖dk‖² between refreshes (Theorem E) — `kappa_w` is that dial.
     """
-    import scipy.sparse as sp
     path = np.asarray(path, float)
     Bs = list(perturbations)
 
@@ -240,9 +210,9 @@ def track(A0, perturbations: Sequence, path, steps: int = 1,
 
     # ── MATRIX-FREE selected-block path ──────────────────────────────────────
     import warnings
-    from scipy.sparse.linalg import eigsh
+    from ._krylov import eigsh
     m = abs(int(modes)); which = "SA" if modes > 0 else "LA"
-    sparse_in = sp.issparse(A0)
+    sparse_in = hasattr(A0, 'tocsr') and hasattr(A0, 'toarray')
     N = A0.shape[0]
     Mp = path.shape[1]
     kg = m + 1 if guard else m
@@ -263,12 +233,12 @@ def track(A0, perturbations: Sequence, path, steps: int = 1,
         dense eigh when kg >= N (eigsh requires k < N) — same selected block."""
         mat = build(k)
         if kg >= N:                                  # eigsh needs k<N → dense fallback
-            dense = mat.toarray() if sp.issparse(mat) else np.asarray(mat, float)
+            dense = mat.toarray() if hasattr(mat, 'toarray') else np.asarray(mat, float)
             w, Vf = np.linalg.eigh(dense)
             sel = np.arange(kg) if which == "SA" else np.arange(N - kg, N)
             return w[sel], Vf[:, sel]
         try:
-            return eigsh(mat, k=kg, which=which, v0=hint[0])
+            return eigsh(lambda x: mat @ x, N, k=kg, which=which, v0=hint[0])
         except Exception as e:                       # non-convergence → a clear error
             raise RuntimeError(
                 f"track: eigsh failed to converge for the bottom/top-{kg} block "
@@ -314,8 +284,7 @@ def _selected_W(A0, perturbations: Sequence, k, modes) -> np.ndarray:
     For the selected block this needs only matvecs (sparse A0/B → genuinely
     matrix-free, O(N·k) ≪ O(N³)).  Returns W = (m, M).
     """
-    import scipy.sparse as sp
-    from scipy.sparse.linalg import eigsh
+    from ._krylov import eigsh
     Bs = list(perturbations)
     M = len(k)
     if modes == "all":
@@ -324,12 +293,12 @@ def _selected_W(A0, perturbations: Sequence, k, modes) -> np.ndarray:
         _, V = np.linalg.eigh(A0d + np.tensordot(k, Bstack, axes=1))
         return np.einsum('ni,mni->im', V, Bstack @ V)
     m = abs(int(modes)); which = "SA" if modes > 0 else "LA"
-    if sp.issparse(A0):
+    if hasattr(A0, 'tocsr') and hasattr(A0, 'toarray'):
         A = (A0 + sum(float(k[j]) * Bs[j] for j in range(M))).tocsc()
     else:
         A = np.asarray(A0, float) + sum(float(k[j]) * np.asarray(Bs[j], float)
                                         for j in range(M))
-    _, V = eigsh(A, k=m, which=which)
+    _, V = eigsh(lambda x: A @ x, A.shape[0], k=m, which=which)
     def Bmv(j, v):
         B = Bs[j]; return B(v) if callable(B) else (B @ v)
     return np.array([[float(V[:, i] @ Bmv(j, V[:, i])) for j in range(M)]

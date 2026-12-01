@@ -45,7 +45,7 @@ def _caustic_time(spectral, t_max):
     if it is wider than 3× the median per-probe node spacing AND every probe sees
     it (its own spanning gap ≤ 2× the merged one; band-edge Ritz values coincide
     across probes, interior ones interleave).  A gapless band returns None."""
-    from scipy.optimize import brentq
+    from ._krylov import brentq
     lam, w = _sub._nw(spectral)
     lam = np.asarray(lam, float); w = np.asarray(w, float)
     o = np.argsort(lam); lam, w = lam[o], w[o]

@@ -125,14 +125,14 @@ def rayleigh_polish(A, sigma: float, N: int | None = None, iters: int = 6,
             except np.linalg.LinAlgError:
                 break                                       # exactly singular: converged
         else:
-            from scipy.sparse.linalg import LinearOperator, minres, lgmres
-            op = LinearOperator((N, N), matvec=lambda x: mv(x) - lam * x)
+            from ._krylov import minres, gmres
+            op = lambda x: mv(x) - lam * x
             if symmetric:
                 v_new, solve_info = minres(op, v, rtol=1e-12, maxiter=4 * N)
             else:
                 # MINRES is symmetric-only; a non-symmetric shifted operator
                 # needs a general (non-symmetric) Krylov solver.
-                v_new, solve_info = lgmres(op, v, rtol=1e-12, maxiter=4 * N)
+                v_new, solve_info = gmres(op, v, rtol=1e-12, maxiter=4 * N)
             # inverse iteration tolerates a rough solve (only the DIRECTION matters),
             # so solve_info>0 (maxiter) is fine — but a breakdown (solve_info<0) or a
             # null / non-finite vector is garbage: stop and keep the last good lam.

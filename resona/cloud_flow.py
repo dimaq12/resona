@@ -56,10 +56,9 @@ __all__ = [
 def _build(A0, Bs, k):
     """Assemble A(k) = A0 + Σ k_j B_j as a dense complex array (for ground
     truth / small problems) — Bs are dense or sparse matrices."""
-    import scipy.sparse as sp
-    A = np.array(A0, dtype=complex) if not sp.issparse(A0) else A0.toarray().astype(complex)
+    A = A0.toarray().astype(complex) if hasattr(A0, 'toarray') else np.array(A0, dtype=complex)
     for kj, B in zip(k, Bs):
-        Bd = B.toarray() if sp.issparse(B) else np.asarray(B)
+        Bd = B.toarray() if hasattr(B, 'toarray') else np.asarray(B)
         A = A + kj * Bd
     return A
 
@@ -101,7 +100,6 @@ def biorthogonal_eigs(A0, Bs, targets, k=None, matrix_free: bool = False,
         res_r (m,)        ‖A v_i − λ_i v_i‖   (right residual)
         res_l (m,)        ‖u_i^H A − λ_i u_i^H‖ (left residual)
     """
-    import scipy.sparse as sp
     targets = np.atleast_1d(np.asarray(targets, complex))
     m = len(targets)
     if k is None:
@@ -129,21 +127,32 @@ def biorthogonal_eigs(A0, Bs, targets, k=None, matrix_free: bool = False,
         L = U[:, idxL]
         A_for_res = A
     else:
-        from scipy.sparse.linalg import eigs, LinearOperator
+        from ._krylov import eigs_shift_invert
         if sigma is None:
             sigma = complex(np.mean(targets))
         kv = np.zeros(len(Bs)) if k is None else np.asarray(k)
-        As = sp.csc_matrix(A0, dtype=complex)  # sparse assembly — never densified
-        for kj, B in zip(kv, Bs):
+        As = A0.astype(complex) if hasattr(A0, 'astype') else np.asarray(A0, complex)
+        for kj, B in zip(kv, Bs):                     # sparse inputs stay sparse — never densified
             if kj != 0:
-                As = As + kj * sp.csc_matrix(B, dtype=complex)
-        As = As.tocsc()
+                As = As + kj * B
+        n_ = As.shape[0]
         # number of eigenpairs to request around the shift
         nev = max(m + 2, 6)
-        nev = min(nev, As.shape[0] - 2)
-        valsR, R_all = eigs(As, k=nev, sigma=sigma, tol=tol)
-        valsL, L_all = eigs(As.conj().T.tocsc(), k=nev, sigma=np.conj(sigma),
-                            tol=tol)
+        nev = min(nev, n_ - 2)
+
+        def si(M, s_):                               # (M − s I)⁻¹: sparse LU if the input is a scipy
+            if hasattr(M, 'tocsc'):                  # sparse matrix (scipy is then installed), else dense
+                from scipy.sparse.linalg import splu
+                from scipy.sparse import identity
+                lu = splu((M - s_ * identity(n_, dtype=complex, format='csc')).tocsc())
+                return lu.solve
+            inv = np.linalg.inv(np.asarray(M, complex) - s_ * np.eye(n_))
+            return lambda x: inv @ x
+        AH = As.conj().T
+        valsR, R_all = eigs_shift_invert(si(As, sigma), lambda x: As @ x, n_, sigma, nev,
+                                         tol=max(tol, 1e-12) if tol else 1e-12)
+        valsL, L_all = eigs_shift_invert(si(AH, np.conj(sigma)), lambda x: AH @ x, n_, np.conj(sigma), nev,
+                                         tol=max(tol, 1e-12) if tol else 1e-12)
         idxR = _match_targets(valsR, targets)
         vals = valsR[idxR]
         R = R_all[:, idxR]
@@ -192,7 +201,6 @@ def cloud_wkernel(A0, Bs, targets, k=None, matrix_free: bool = False,
 
     Returns W of shape (m, M)  (complex), or (W, info) if return_pairs.
     """
-    import scipy.sparse as sp
     info = biorthogonal_eigs(A0, Bs, targets, k=k, matrix_free=matrix_free,
                              sigma=sigma)
     R, L, denom, vals = info["R"], info["L"], info["denom"], info["vals"]
@@ -200,7 +208,7 @@ def cloud_wkernel(A0, Bs, targets, k=None, matrix_free: bool = False,
     M = len(Bs)
     W = np.empty((m, M), complex)
     for j, B in enumerate(Bs):
-        Bd = B if not sp.issparse(B) else B
+        Bd = B
         for i in range(m):
             v = R[:, i]
             u = L[:, i]

@@ -12,11 +12,92 @@ O(N), one and two factors of N below dense eig (O(N²)) and diagonalization
 """
 from __future__ import annotations
 
+import math
+
 import numpy as np
-from scipy.stats import beta as _beta
 
 __all__ = ["beta_spectrum", "beta_from"]
 
+
+# ── Beta quantile, numpy only (continued fraction + Halley; matches scipy to ~4e-13) ──
+
+def _betacf(x, a, b, itmax=300, eps=4 * np.finfo(float).eps):
+    """Continued fraction for I_x(a, b) (modified Lentz), vectorised over x."""
+    tiny = 1e-300
+    qab, qap, qam = a + b, a + 1.0, a - 1.0
+    c = np.ones_like(x); d = 1.0 - qab * x / qap
+    d = np.where(np.abs(d) < tiny, tiny, d); d = 1.0 / d; h = d.copy()
+    for m in range(1, itmax + 1):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d; d = np.where(np.abs(d) < tiny, tiny, d)
+        c = 1.0 + aa / c; c = np.where(np.abs(c) < tiny, tiny, c)
+        d = 1.0 / d; h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d; d = np.where(np.abs(d) < tiny, tiny, d)
+        c = 1.0 + aa / c; c = np.where(np.abs(c) < tiny, tiny, c)
+        d = 1.0 / d; de = d * c; h *= de
+        if np.all(np.abs(de - 1.0) < eps):
+            break
+    return h
+
+
+def betainc(x, a, b):
+    """Regularized incomplete beta I_x(a, b), vectorised over x (a, b scalars)."""
+    x = np.asarray(x, float)
+    lbeta = math.lgamma(a) + math.lgamma(b) - math.lgamma(a + b)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        bt = np.exp(a * np.log(x) + b * np.log1p(-x) - lbeta)
+    sw = x >= (a + 1.0) / (a + b + 2.0)
+    out = np.empty_like(x)
+    xs = np.where(sw, 1.0 - x, x)
+    cf = np.where(sw, _betacf(np.where(sw, xs, 0.5), b, a), _betacf(np.where(sw, 0.5, xs), a, b))
+    out = np.where(sw, 1.0 - bt * cf / b, bt * cf / a)
+    out = np.where(x <= 0, 0.0, np.where(x >= 1, 1.0, out))
+    return out
+
+
+def _beta_ppf(p, a: float, b: float):
+    """Inverse of the regularized incomplete beta (quantile of Beta(a, b)),
+    vectorised over p.  Initial guess as in Numerical Recipes `invbetai`,
+    then Halley steps on I_x(a,b) − p with the analytic derivative
+    x^{a−1}(1−x)^{b−1}/B(a,b)."""
+    p = np.asarray(p, float)
+    a1, b1 = a - 1.0, b - 1.0
+    lbeta = math.lgamma(a) + math.lgamma(b) - math.lgamma(a + b)
+    x = np.empty_like(p)
+    if a >= 1.0 and b >= 1.0:
+        pp = np.where(p < 0.5, p, 1.0 - p)
+        t = np.sqrt(-2.0 * np.log(np.maximum(pp, 1e-300)))
+        xg = (2.30753 + t * 0.27061) / (1.0 + t * (0.99229 + t * 0.04481)) - t
+        xg = np.where(p < 0.5, -xg, xg)
+        al = (xg * xg - 3.0) / 6.0
+        h = 2.0 / (1.0 / (2.0 * a - 1.0) + 1.0 / (2.0 * b - 1.0))
+        w = (xg * np.sqrt(al + h) / h - (1.0 / (2.0 * b - 1) - 1.0 / (2.0 * a - 1.0)) * (al + 5.0 / 6.0 - 2.0 / (3.0 * h)))
+        x = a / (a + b * np.exp(2.0 * w))
+    else:
+        lna, lnb = math.log(a / (a + b)), math.log(b / (a + b))
+        t = math.exp(a * lna) / a; u = math.exp(b * lnb) / b; w = t + u
+        x = np.where(p < t / w, (a * w * p) ** (1.0 / a), 1.0 - (b * w * (1.0 - p)) ** (1.0 / b))
+    x = np.clip(x, 1e-300, 1.0 - 1e-16)
+    afac = -lbeta
+    act = np.nonzero((p > 0) & (p < 1))[0]                  # Halley only on unconverged points
+    for _ in range(60):
+        if act.size == 0:
+            break
+        xa = x[act]
+        err = betainc(xa, a, b) - p[act]
+        with np.errstate(divide='ignore', invalid='ignore', over='ignore'):
+            tt = np.exp(a1 * np.log(xa) + b1 * np.log1p(-xa) + afac)
+            u = err / tt
+            step = u / (1.0 - 0.5 * np.minimum(1.0, u * (a1 / xa - b1 / (1.0 - xa))))
+        step = np.where(np.isfinite(step), step, 0.0)
+        xn = xa - step
+        xn = np.where(xn <= 0.0, 0.5 * xa, xn)
+        xn = np.where(xn >= 1.0, 0.5 * (xa + 1.0), xn)
+        x[act] = xn
+        act = act[np.abs(xn - xa) > 1e-15 * np.maximum(xn, 1e-300)]
+    return np.where(p <= 0, 0.0, np.where(p >= 1, 1.0, x))
 
 def _ref_residual(ref, N):
     """The Beta closure's shape residual C(q) = (λ_ref − Beta_ref)/span_ref of
@@ -63,8 +144,8 @@ def _pair_residual(ref, N):
     a2, b2, x2 = _ab_of(r2)
     q1, q2 = (np.arange(D1) + 0.5) / D1, (np.arange(D2) + 0.5) / D2
     qN = (np.arange(N) + 0.5) / N
-    res1 = np.interp(qN, q1, x1 - _beta.ppf(q1, a1, b1))
-    res2 = np.interp(qN, q2, x2 - _beta.ppf(q2, a2, b2))
+    res1 = np.interp(qN, q1, x1 - _beta_ppf(q1, a1, b1))
+    res2 = np.interp(qN, q2, x2 - _beta_ppf(q2, a2, b2))
     ratio = float(np.clip(np.linalg.norm(res2) / max(np.linalg.norm(res1), 1e-30), 0.0, 1.0))
     expo = np.log(max(N, D2 + 1) / D2) / max(np.log(D2 / D1), 1e-12)
     drift = (abs(a2 - a1) + abs(b2 - b1)) / max(a2 + b2, 1e-12)
@@ -116,7 +197,7 @@ def beta_spectrum(E0: float, Emax: float, mu1, mu2, N: int,
         res, ab = _pair_residual(ref, int(N))
         if mu1 is None and mu2 is None:
             levels = E0 + (Emax - E0) * np.clip(
-                np.sort(_beta.ppf((np.arange(N) + 0.5) / N, *ab) + res), 0.0, 1.0)
+                np.sort(_beta_ppf((np.arange(N) + 0.5) / N, *ab) + res), 0.0, 1.0)
             return (levels, ab) if return_params else levels
         if mu1 is None or mu2 is None:
             raise ValueError("pass both mu1 and mu2, or neither")
@@ -147,7 +228,7 @@ def beta_spectrum(E0: float, Emax: float, mu1, mu2, N: int,
     var = min(max(m2 - m1 ** 2, 1e-12), max(bernoulli, 1e-12))
     c = m1 * (1 - m1) / var - 1                              # Beta concentration
     a, b = max(m1 * c, 1e-3), max((1 - m1) * c, 1e-3)
-    levels = E0 + span * _beta.ppf((np.arange(N) + 0.5) / N, a, b)
+    levels = E0 + span * _beta_ppf((np.arange(N) + 0.5) / N, a, b)
     if ref is not None:
         levels = np.clip(np.sort(levels + span * _ref_residual(ref, N)), E0, Emax)
     return (levels, (a, b)) if return_params else levels

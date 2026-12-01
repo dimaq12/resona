@@ -207,11 +207,15 @@ def _hessenberg_logabsdet(M, zs, chunk: int = 4096):
     pivoting only ever compares two adjacent rows, so the N−1 steps are O(N) each
     and vectorise over all z: O(N²) per point instead of an O(N³) SVD.
     """
-    from scipy.linalg import hessenberg
+    from ._krylov import hessenberg
+    from .spectral import _ACCEL
     H = hessenberg(np.asarray(M, complex))
     n = H.shape[0]
     zs = np.asarray(zs, complex).ravel()
     out = np.empty(len(zs))
+    if _ACCEL is not None:                       # C99: same pivoting, one z at a time without the GIL
+        _ACCEL.hessenberg_logabsdet(np.ascontiguousarray(H), np.ascontiguousarray(zs), out)
+        return out
     for s0 in range(0, len(zs), chunk):
         z = zs[s0:s0 + chunk][:, None]
         r = np.broadcast_to(H[0], (len(z), n)).copy(); r[:, 0] -= z[:, 0]

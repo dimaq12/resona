@@ -151,7 +151,7 @@ def normality(A, N: int | None = None, rmatvec: Callable | None = None,
 def _omega2_curvature(family, ks, N, probes, seed):
     """E=None branch of `hard_points`: |d²Ω₂/dk²| from one block matvec and
     the two spectral edges per k — no resolvent, no CG, no energy."""
-    from scipy.sparse.linalg import LinearOperator, eigsh
+    from ._krylov import eigsh
     if len(ks) < 11:
         raise ValueError("hard_points(E=None) needs ≥ 11 scan points (curvature + smoothing)")
     Z = None
@@ -164,13 +164,14 @@ def _omega2_curvature(family, ks, N, probes, seed):
             raise ValueError("hard_points(family→matvec, ...) needs N")
         if Z is None:
             Z = np.random.default_rng(seed).choice([-1.0, 1.0], size=(n, probes))
-        op = (LinearOperator((n, n), matvec=Hk, dtype=float) if callable(Hk) else Hk)
+        op = Hk if callable(Hk) else (lambda x, M=Hk: M @ x)
         if n <= 64:
-            ev = np.linalg.eigvalsh(np.asarray(op @ np.eye(n)) if callable(Hk) else Hk)
+            ev = np.linalg.eigvalsh(np.column_stack([np.asarray(Hk(c)) for c in np.eye(n)]) if callable(Hk)
+                                    else (Hk.toarray() if hasattr(Hk, 'toarray') else Hk))
             e0, em = float(ev[0]), float(ev[-1])
         else:
-            e0, w0 = eigsh(op, k=1, which="SA", tol=1e-8, v0=v0)
-            em = eigsh(op, k=1, which="LA", tol=1e-8, return_eigenvectors=False)
+            e0, w0 = eigsh(op, n, k=1, which="SA", tol=1e-8, v0=v0)
+            em, _ = eigsh(op, n, k=1, which="LA", tol=1e-8)
             e0, em, v0 = float(e0[0]), float(em[0]), w0[:, 0]
         HZ = (np.column_stack([np.asarray(Hk(Z[:, j])) for j in range(probes)])
               if callable(Hk) else np.asarray(Hk @ Z))
@@ -249,7 +250,7 @@ def hard_points(family: Callable, ks, B, N: int | None = None, E: float | str | 
             HZ = np.column_stack([np.asarray(Hm(Zr[:, j])) for j in range(Zr.shape[1])])
             E = float(np.sum(Zr * HZ)) / Zr.size
     import warnings
-    from scipy.sparse.linalg import LinearOperator, cg
+    from ._krylov import block_cg
     rng = np.random.default_rng(seed)
     ks = np.atleast_1d(np.asarray(ks, float))
     Bmv = B if callable(B) else (lambda v: B @ v)
@@ -271,15 +272,12 @@ def hard_points(family: Callable, ks, B, N: int | None = None, E: float | str | 
             w = np.asarray(Hmv(v)) - E * v
             return np.asarray(Hmv(w)) - E * w + eta ** 2 * v
 
-        Aop = LinearOperator((n, n), matvec=AzA)
 
         def R(z, key):
             x0 = warm.get(key)
             if x0 is not None and len(x0) != n:
                 x0 = None
-            def cb(_):
-                iters[0] += 1
-            y, info = cg(Aop, z, x0=x0, rtol=cg_tol, maxiter=2000, callback=cb)
+            y, info = block_cg(AzA, z, X0=x0, rtol=cg_tol, maxiter=2000)
             if info != 0:                               # capture & check the CG flag
                 unconverged[0] += 1
             else:

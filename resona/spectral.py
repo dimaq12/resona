@@ -37,14 +37,16 @@ __all__ = ["Spectral", "apply", "quadform", "grad_trace", "local_spectrum", "loc
 
 
 
+try:                                   # optional C99 kernels (setup.py builds them when a compiler exists)
+    from . import _accel as _ACCEL
+except ImportError:                    # pure-numpy fallback: same results
+    _ACCEL = None
+
+
 def _eigh_tridiag(al, be, vectors: bool = True):
     """Eigen-decomposition of the Jacobi matrix tridiag(β, α, β) (β = be[:m-1]).
-    Dense LAPACK below m = 64 (faster there, measured); LAPACK stemr
-    (`eigh_tridiagonal`, O(m²)) above — same values to the last bit on test data."""
+    numpy LAPACK on the dense m×m matrix (m is the Krylov depth, small)."""
     al = np.asarray(al, float); m = len(al); be = np.asarray(be, float)[:m - 1]
-    if m >= 64:
-        from scipy.linalg import eigh_tridiagonal
-        return eigh_tridiagonal(al, be, eigvals_only=not vectors)
     T = np.diag(al) + np.diag(be, 1) + np.diag(be, -1)
     return np.linalg.eigh(T) if vectors else np.linalg.eigvalsh(T)
 
@@ -113,6 +115,16 @@ def _gauss_rules(tridiags):
     diagonalized in ONE batched LAPACK call; ragged lengths fall back to the
     per-probe loop.  Returns a list of (theta, w0) pairs."""
     lens = [len(t[0]) for t in tridiags]
+    if _ACCEL is not None and lens and min(lens) > 0:          # C99 Golub–Welsch: first row only, O(k²)
+        p, m = len(lens), max(lens)
+        A = np.zeros((p, m)); B = np.zeros((p, max(m - 1, 1)))
+        for r, t in enumerate(tridiags):
+            A[r, :lens[r]] = t[0]
+            if lens[r] > 1:
+                B[r, :lens[r] - 1] = np.asarray(t[1], float)[:lens[r] - 1]
+        th = np.empty((p, m)); w0 = np.empty((p, m))
+        _ACCEL.golub_welsch(A, B, np.asarray(lens, np.int64), th, w0)
+        return [(th[r, :lens[r]].copy(), w0[r, :lens[r]].copy()) for r in range(p)]
     if len(lens) > 1 and lens[0] > 0 and all(L == lens[0] for L in lens):
         p, m = len(lens), lens[0]
         T = np.zeros((p, m, m)); i = np.arange(m)

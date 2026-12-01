@@ -238,7 +238,6 @@ def conserved_charge(H: np.ndarray, basis: Sequence[np.ndarray],
     HONEST LIMIT: needs the user-supplied basis and forms the commutators —
     O(|basis|·dim²) memory/time; resolve symmetry sectors for spectral use.
     """
-    from scipy.linalg import eigh as _geigh
     H = np.asarray(H)
     B = [np.asarray(O) for O in basis]
     C = np.stack([(H @ O - O @ H).ravel() for O in B])      # rows = [H, O_a]
@@ -246,7 +245,10 @@ def conserved_charge(H: np.ndarray, basis: Sequence[np.ndarray],
     G = (C.conj() @ C.T)                                    # Tr([H,O_a]†[H,O_b])
     S = (M.conj() @ M.T)                                    # Tr(O_a†O_b)
     G = (G + G.conj().T) / 2; S = (S + S.conj().T) / 2
-    mu, U = _geigh(G, S + 1e-12 * np.eye(len(B)))
+    L = np.linalg.cholesky(S + 1e-12 * np.eye(len(B)))   # G u = μ S u  →  L⁻¹ G L⁻ᴴ y = μ y
+    Li = np.linalg.inv(L)
+    mu, Y = np.linalg.eigh(Li @ G @ Li.conj().T)
+    U = Li.conj().T @ Y
     comm_norms = np.sqrt(np.clip(mu.real, 0.0, None))       # ‖[H,Q]‖/‖Q‖ per optimal Q
     charges = []
     for j in range(len(B)):

@@ -22,7 +22,6 @@ from __future__ import annotations
 from typing import Sequence
 
 import numpy as np
-from scipy.linalg import hankel as _hankel, svdvals as _svdvals
 
 __all__ = ["lift_rank", "is_extractable", "level_spacing_ratio", "rmt_class", "weyl_exponent",
            "mp_rank", "extraction_cost", "fit_law"]
@@ -40,8 +39,8 @@ def lift_rank(signal: Sequence, k: int = 60) -> float:
         raise ValueError(f"lift_rank needs len(signal) >= 2*k-1 = {2 * k - 1} "
                          f"for window k={k}, got {len(s)}")
     s = (s - s.mean()) / (s.std() + 1e-12)
-    H = _hankel(s[:k], s[k - 1:2 * k - 1])
-    s2 = _svdvals(H) ** 2
+    H = np.lib.stride_tricks.sliding_window_view(s[:2 * k - 1], k)   # Hankel view, no copy
+    s2 = np.linalg.svd(H, compute_uv=False) ** 2
     if (s2 ** 2).sum() < 1e-30:                      # constant/zero signal → no chart
         return float("nan")
     return float(s2.sum() ** 2 / (s2 ** 2).sum())

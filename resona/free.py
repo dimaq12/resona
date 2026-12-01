@@ -30,6 +30,8 @@ __all__ = ["free_cumulants", "moments_from_cumulants", "freeness_defect", "cross
            "order_matrix", "rie_clean", "rie_clean_additive"]
 
 
+from .spectral import _ACCEL        # optional C99 kernels (None → numpy path)
+
 def free_cumulants(moments: Sequence[float]) -> list[float]:
     """Free cumulants κ_1..κ_N from moments m_1..m_N.
 
@@ -39,6 +41,9 @@ def free_cumulants(moments: Sequence[float]) -> list[float]:
     N = len(moments)
     if N == 0:
         return []
+    if _ACCEL is not None:
+        out = np.empty(N); _ACCEL.free_cumulants(np.ascontiguousarray(moments, float), out)
+        return out.tolist()
     m = np.concatenate([[1.0], np.asarray(moments, float)])
     P = np.zeros((N + 1, N + 1)); P[0, 0] = 1.0           # P[n] = M(z)ⁿ mod z^{N+1}
     for n in range(1, N + 1):
@@ -59,6 +64,9 @@ def moments_from_cumulants(kappa: Sequence[float]) -> list[float]:
     kap = np.asarray(kappa, float); N = len(kap)
     if N == 0:
         return []
+    if _ACCEL is not None:
+        out = np.empty(N); _ACCEL.free_cumulants(np.ascontiguousarray(kap), out, True)
+        return out.tolist()
     m = np.zeros(N + 1); m[0] = 1.0
     P = np.zeros((N + 1, N + 1)); P[0, 0] = 1.0           # P[n][d] = [z^d] M(z)ⁿ
     for j in range(1, N + 1):
