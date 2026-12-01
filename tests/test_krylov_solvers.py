@@ -61,3 +61,18 @@ def test_beta_ppf_matches_scipy():
     q = (np.arange(400) + 0.5) / 400
     for a, b in ((1e-3, 2.5), (0.5, 0.5), (2.5, 3.5), (100, 300), (1e4, 1.0)):
         assert np.abs(_beta_ppf(q, a, b) - SB.ppf(q, a, b)).max() < 1e-12
+
+
+def test_eigsh_small_n_and_oversized_ncv():
+    w, _ = K.eigsh(lambda v: np.arange(10.0) * v, 10, k=3, ncv=25)
+    assert np.allclose(w, [0, 1, 2], atol=1e-12)
+    A = np.diag([3.0, 1.0, 2.0])
+    assert np.allclose(K.eigsh(lambda v: A @ v, 3, k=2)[0], [1, 2])
+
+
+def test_beta_ppf_accepts_scalars_and_any_shape():
+    from scipy.stats import beta as SB
+    from resona.beta import _beta_ppf
+    assert isinstance(_beta_ppf(0.3, 2.5, 3.5), float)
+    P = np.array([[0.1, 0.5], [0.9, 0.99]])
+    assert np.allclose(_beta_ppf(P, 2.5, 3.5), SB.ppf(P, 2.5, 3.5), atol=1e-12)

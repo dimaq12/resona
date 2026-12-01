@@ -41,3 +41,24 @@ def test_hessenberg_logabsdet_c_matches_slogdet():
     out = np.empty(3); _accel.hessenberg_logabsdet(H, Z, out)
     ref = [np.linalg.slogdet(M - z * np.eye(n))[1] for z in Z]
     assert np.allclose(out, ref, atol=1e-10)
+
+
+def test_failed_buffer_acquisition_releases_earlier_buffers():
+    """A bad second argument must not pin the first array (Py_buffer released on error)."""
+    import sys
+    a = np.zeros((2, 4)); before = sys.getrefcount(a)
+    for _ in range(200):
+        with pytest.raises(TypeError):
+            _accel.golub_welsch(a, "not a buffer", np.zeros(2, np.int64), np.zeros((2, 4)), np.zeros((2, 4)))
+    assert sys.getrefcount(a) == before
+    th = np.zeros((1, 3)); w = np.zeros((1, 3))
+    _accel.golub_welsch(np.zeros((1, 3)), np.zeros((1, 2)), np.array([0], np.int64), th, w)   # empty matrix: no-op
+    out = np.ones(2); _accel.hessenberg_logabsdet(np.zeros((0, 0), complex), np.zeros(2, complex), out)
+    assert np.all(out == 0)
+
+
+def test_beta_ppf_c_matches_numpy_path():
+    from resona.beta import _beta_ppf, _beta_ppf_np
+    q = (np.arange(300) + 0.5) / 300
+    for a, b in ((1e-3, 2.5), (0.5, 0.5), (2.5, 3.5), (100, 300)):
+        assert np.abs(_beta_ppf(q, a, b) - _beta_ppf_np(q, a, b)).max() < 5e-13

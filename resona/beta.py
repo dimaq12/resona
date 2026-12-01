@@ -42,7 +42,7 @@ def _betacf(x, a, b, itmax=300, eps=4 * np.finfo(float).eps):
     return h
 
 
-def betainc(x, a, b):
+def _betainc(x, a, b):
     """Regularized incomplete beta I_x(a, b), vectorised over x (a, b scalars)."""
     x = np.asarray(x, float)
     lbeta = math.lgamma(a) + math.lgamma(b) - math.lgamma(a + b)
@@ -58,10 +58,30 @@ def betainc(x, a, b):
 
 
 def _beta_ppf(p, a: float, b: float):
-    """Inverse of the regularized incomplete beta (quantile of Beta(a, b)),
-    vectorised over p.  Initial guess as in Numerical Recipes `invbetai`,
-    then Halley steps on I_x(a,b) − p with the analytic derivative
-    x^{a−1}(1−x)^{b−1}/B(a,b)."""
+    """Inverse of the regularized incomplete beta (quantile of Beta(a, b)); p may be a
+    scalar or an array of any shape.  The C99 kernel (resona._accel) is used when built;
+    the numpy path evaluates large arrays exactly on a logit-spaced grid, interpolates,
+    and polishes every point with Halley steps."""
+    from .spectral import _ACCEL
+    arr = np.asarray(p, float); shape = arr.shape; flat = np.ascontiguousarray(arr.ravel())
+    if _ACCEL is not None:
+        out = np.empty_like(flat); _ACCEL.beta_ppf(flat, float(a), float(b), out)
+    elif flat.size >= 4096:
+        g = 1.0 / (1.0 + np.exp(-np.linspace(-37.0, 37.0, 1025)))           # logit grid in p
+        xg = _beta_ppf_np(g, a, b)
+        lg = np.log(g) - np.log1p(-g)
+        with np.errstate(divide='ignore'):
+            lx = np.log(np.clip(xg, 1e-300, None)) - np.log1p(-np.clip(xg, None, 1 - 1e-16))
+            lp = np.log(np.clip(flat, 1e-300, None)) - np.log1p(-np.clip(flat, None, 1 - 1e-16))
+        x0 = 1.0 / (1.0 + np.exp(-np.interp(lp, lg, lx)))
+        out = _beta_ppf_np(flat, a, b, x0=x0)
+    else:
+        out = _beta_ppf_np(flat, a, b)
+    return float(out[0]) if shape == () else out.reshape(shape)
+
+
+def _beta_ppf_np(p, a: float, b: float, x0=None):
+    """numpy Beta quantile on a flat array: Numerical Recipes start (or x0), Halley."""
     p = np.asarray(p, float)
     a1, b1 = a - 1.0, b - 1.0
     lbeta = math.lgamma(a) + math.lgamma(b) - math.lgamma(a + b)
@@ -79,6 +99,8 @@ def _beta_ppf(p, a: float, b: float):
         lna, lnb = math.log(a / (a + b)), math.log(b / (a + b))
         t = math.exp(a * lna) / a; u = math.exp(b * lnb) / b; w = t + u
         x = np.where(p < t / w, (a * w * p) ** (1.0 / a), 1.0 - (b * w * (1.0 - p)) ** (1.0 / b))
+    if x0 is not None:
+        x = np.asarray(x0, float).copy()
     x = np.clip(x, 1e-300, 1.0 - 1e-16)
     afac = -lbeta
     act = np.nonzero((p > 0) & (p < 1))[0]                  # Halley only on unconverged points
@@ -86,7 +108,7 @@ def _beta_ppf(p, a: float, b: float):
         if act.size == 0:
             break
         xa = x[act]
-        err = betainc(xa, a, b) - p[act]
+        err = _betainc(xa, a, b) - p[act]
         with np.errstate(divide='ignore', invalid='ignore', over='ignore'):
             tt = np.exp(a1 * np.log(xa) + b1 * np.log1p(-xa) + afac)
             u = err / tt

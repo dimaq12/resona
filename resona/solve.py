@@ -73,8 +73,11 @@ def catastrophe_solve(coeffs_exact: Sequence, target_digits: int = 15,
     old = mp.mp.dps
     try:
         mp.mp.dps = dps
-        roots = mp.polyroots([mp.mpf(c.numerator) / mp.mpf(c.denominator)
-                              for c in coeffs_exact], maxsteps=500, extraprec=2 * dps)
+        cs = [mp.mpf(c.numerator) / mp.mpf(c.denominator) for c in coeffs_exact]
+        try:                                                # mpmath ≥ 1.4: ascending order
+            roots = mp.polyroots(cs[::-1], maxsteps=500, extraprec=2 * dps, asc=True)
+        except TypeError:                                   # older mpmath: descending only
+            roots = mp.polyroots(cs, maxsteps=500, extraprec=2 * dps)
         return np.array([complex(r) for r in roots]), q, dps, naive
     finally:
         mp.mp.dps = old

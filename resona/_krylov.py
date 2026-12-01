@@ -224,9 +224,11 @@ def eigsh(op, N: int, k: int = 1, which: str = "SA", v0=None, tol: float = 1e-10
     restart the k + 4 wanted Ritz vectors (and their images) are kept and the
     Krylov expansion continues from the last residual — thick restart in the
     Wu–Simon sense, deterministic, no ARPACK.  Returns (vals, vecs), ascending."""
-    k = int(k); m = int(ncv or min(N, max(2 * k + 16, 36)))
+    k = int(k)
     if k >= N:
         raise ValueError("eigsh needs k < N")
+    m = min(N, int(ncv)) if ncv is not None else min(N, max(2 * k + 16, 36))
+    m = max(m, min(N, k + 2))
     rng = np.random.default_rng(0)
     q = np.asarray(v0, complex if (v0 is not None and np.iscomplexobj(v0)) else float) if v0 is not None \
         else rng.standard_normal(N)
@@ -235,7 +237,7 @@ def eigsh(op, N: int, k: int = 1, which: str = "SA", v0=None, tol: float = 1e-10
     q = q.astype(dt) / np.linalg.norm(q)
     V = np.zeros((N, 0), dt); AV = np.zeros((N, 0), dt)
     sign = 1.0 if which == "SA" else -1.0
-    keep = min(k + 4, m - 2)
+    keep = max(k, min(k + 4, m - 2))
     th = None
     for outer in range(maxiter):
         while V.shape[1] < m:
@@ -257,7 +259,7 @@ def eigsh(op, N: int, k: int = 1, which: str = "SA", v0=None, tol: float = 1e-10
         X = V @ Y[:, :k]; AX = AV @ Y[:, :k]
         res = np.linalg.norm(AX - X * th[:k], axis=0)
         scale = max(1.0, float(np.abs(th).max()))
-        if np.all(res <= tol * scale):
+        if np.all(res <= tol * scale) or V.shape[1] >= N:          # m = N: the projection is exact
             o2 = np.argsort(th[:k])
             return th[:k][o2], X[:, o2]
         V = V @ Y[:, :keep]; AV = AV @ Y[:, :keep]                # thick restart: keep wanted Ritz pairs
@@ -273,39 +275,44 @@ def eigs_shift_invert(solve, matvec, N: int, sigma: complex, nev: int, tol: floa
     """nev eigenpairs of a general A nearest σ.  `solve(x)` applies (A − σI)⁻¹,
     `matvec(x)` applies A (for residuals).  Arnoldi on the shift-invert operator
     with explicit Rayleigh–Ritz restarts on a kept subspace.  Returns (vals, vecs)."""
-    m = int(ncv or min(N, max(2 * nev + 20, 40)))
+    m = min(N, int(ncv)) if ncv is not None else min(N, max(2 * nev + 20, 40))
+    m = max(m, min(N, nev + 2))
     rng = np.random.default_rng(0)
     q = (np.asarray(v0, complex) if v0 is not None else rng.standard_normal(N) + 0j)
     q = q / np.linalg.norm(q)
-    V = np.zeros((N, 0), complex); SV = np.zeros((N, 0), complex)
-    keep = min(nev + 6, m - 2)
-    lam = None
+    V = np.zeros((N, m), complex); SV = np.zeros((N, m), complex); j0 = 0
+    keep = max(nev, min(nev + 6, m - 2))
+    lam = X = None
     for _ in range(maxiter):
-        while V.shape[1] < m:
+        for j in range(j0, m):
             for _ in range(2):
-                q = q - V @ (V.conj().T @ q)
+                q = q - V[:, :j] @ (V[:, :j].conj().T @ q)
             nq = np.linalg.norm(q)
             if nq < 1e-13:
                 q = rng.standard_normal(N) + 0j
                 for _ in range(2):
-                    q = q - V @ (V.conj().T @ q)
+                    q = q - V[:, :j] @ (V[:, :j].conj().T @ q)
                 nq = np.linalg.norm(q)
             q = q / nq
-            Sq = np.asarray(solve(q), complex)
-            V = np.column_stack([V, q]); SV = np.column_stack([SV, Sq])
-            q = Sq
+            V[:, j] = q; SV[:, j] = np.asarray(solve(q), complex)
+            q = SV[:, j]
         Hm = V.conj().T @ SV
         mu, Y = np.linalg.eig(Hm)
         o = np.argsort(-np.abs(mu)); mu, Y = mu[o], Y[:, o]
+        mu_safe = np.where(np.abs(mu) > 1e-300, mu, 1e-300)
         X = V @ Y[:, :nev]; X = X / np.linalg.norm(X, axis=0)
-        lam = sigma + 1.0 / mu[:nev]
+        lam = sigma + 1.0 / mu_safe[:nev]
         AX = np.column_stack([np.asarray(matvec(X[:, i])) for i in range(nev)])
         res = np.linalg.norm(AX - X * lam, axis=0)
-        if np.all(res <= tol * max(1.0, float(np.abs(lam).max()))):
+        if np.all(res <= tol * max(1.0, float(np.abs(lam).max()))) or m >= N:
             return lam, X
-        Qk, _ = np.linalg.qr(V @ Y[:, :keep])                    # restart on the wanted Ritz block
-        V = Qk; SV = np.column_stack([np.asarray(solve(V[:, i]), complex) for i in range(V.shape[1])])
-        r = SV[:, 0] - V @ (V.conj().T @ SV[:, 0]); q = r if np.linalg.norm(r) > 1e-14 else rng.standard_normal(N) + 0j
+        # restart on the wanted Ritz block: V Y_keep = Q R  ⇒  S Q = (S V Y_keep) R⁻¹ — no new solves
+        Qk, Rk = np.linalg.qr(V @ Y[:, :keep])
+        SQ = np.linalg.solve(Rk.T, (SV @ Y[:, :keep]).T).T
+        V[:, :keep] = Qk; SV[:, :keep] = SQ; V[:, keep:] = 0; SV[:, keep:] = 0; j0 = keep
+        q = SQ[:, 0] - Qk @ (Qk.conj().T @ SQ[:, 0])
+        if np.linalg.norm(q) < 1e-14:
+            q = rng.standard_normal(N) + 0j
     return lam, X
 
 
