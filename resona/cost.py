@@ -189,7 +189,7 @@ def weyl_exponent(eigenvalues: Sequence, k: float = 2.0,
 
 
 def mp_rank(A, N: int | None = None, probes: int = 32, rtol: float = 1e-8,
-            seed: int = 0, gram: bool = False) -> tuple[float, float]:
+            seed: int = 0, gram: bool = False, center: bool = False) -> tuple[float, float]:
     """Rank of an operator — or of a DATA matrix — from `probes` sketch
     products: a Gaussian sketch Y = A·G (G ∈ R^{n×p}), two reads.
 
@@ -213,6 +213,10 @@ def mp_rank(A, N: int | None = None, probes: int = 32, rtol: float = 1e-8,
         — the read is (Tr C)²/Tr C² via the quadratic forms gᵢᵀCgⱼ, NOT the
         participation ratio of C² that the default (operator) reading gives.
         ``mp_rank(X)`` and ``mp_rank(XᴴX, gram=True)`` read the same quantity.
+      * ``center=True`` (data matrices only): the rank of the CENTRED covariance
+        (X − 1x̄)ᴴ(X − 1x̄) — the column mean is removed inside the sketch
+        (one line, X is never copied; sparse stays sparse).  Without it a
+        non-zero mean adds a rank-one spike that drags the read toward 1.
 
     Returns (sketch_rank, effective_rank).
 
@@ -225,6 +229,8 @@ def mp_rank(A, N: int | None = None, probes: int = 32, rtol: float = 1e-8,
     p = int(probes)
     if p < 2:
         raise ValueError("mp_rank needs probes ≥ 2 (the U-statistic uses distinct pairs)")
+    if center and gram:
+        raise ValueError("center=True applies to a data matrix X (rows = samples), not to a Gram matrix")
     rng = np.random.default_rng(seed)
     shape = getattr(A, "shape", None)
     rect = shape is not None and len(shape) == 2 and shape[0] != shape[1] and not callable(A)
@@ -235,8 +241,13 @@ def mp_rank(A, N: int | None = None, probes: int = 32, rtol: float = 1e-8,
         X = A if hasattr(A, "tocsr") else np.asarray(A)
         if n <= m:                                   # sketch the column side: B = XᴴX
             Y = np.asarray(X @ rng.standard_normal((n, p)))
+            if center:                               # (I − 11ᵀ/m) X G  =  Y − mean₀(Y)
+                Y = Y - Y.mean(axis=0, keepdims=True)
         else:                                        # sketch the row side: X Xᴴ, same spectrum
-            Y = np.asarray(X.conj().T @ rng.standard_normal((m, p)))
+            G = rng.standard_normal((m, p))
+            if center:                               # Xᴴ (I − 11ᵀ/m) G  =  Xᴴ (G − mean₀(G))
+                G = G - G.mean(axis=0, keepdims=True)
+            Y = np.asarray(X.conj().T @ G)
         dim = min(m, n)
         Gm = Y.conj().T @ Y
     else:
@@ -245,6 +256,8 @@ def mp_rank(A, N: int | None = None, probes: int = 32, rtol: float = 1e-8,
         explicit = isinstance(A, np.ndarray) or hasattr(A, "tocsr")    # matrices always take a block
         Y = (np.asarray(matvec(G)) if explicit or _supports_block(matvec, dim)
              else np.column_stack([np.asarray(matvec(G[:, j])) for j in range(p)]))
+        if center:                                   # square data matrix: centre its rows
+            Y = Y - Y.mean(axis=0, keepdims=True)
         Gm = (G.T @ Y) if gram else (Y.conj().T @ Y)  # (gᵢᵀ C gⱼ)  vs  (gᵢᵀ AᴴA gⱼ)
     sv = np.linalg.svd(Y, compute_uv=False)
     if sv.size == 0 or sv[0] == 0.0:

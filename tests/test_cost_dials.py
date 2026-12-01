@@ -116,3 +116,22 @@ def test_mp_rank_rank_one_and_zero_edge_cases():
         cost.mp_rank(rng.standard_normal((50, 30)), probes=1)
     sk, eff = cost.mp_rank(rng.standard_normal((100, 40)), probes=2)  # minimum probes: valid range only
     assert sk == 2 and 1.0 <= eff <= 40
+
+
+def test_mp_rank_center_removes_the_mean_spike():
+    """A rank-8 signal with a large column mean: the uncentred read collapses toward 1,
+    center=True matches the read of an explicitly centred copy (and the exact PR)."""
+    import numpy as np, scipy.sparse as sp
+    from resona import cost
+    rng = np.random.default_rng(0); m, n = 5000, 64
+    L = rng.standard_normal((n, 8))
+    X = rng.standard_normal((m, 8)) @ L.T + 0.1 * rng.standard_normal((m, n)) + 3.0
+    Xc = X - X.mean(0); ev = np.linalg.eigvalsh(Xc.T @ Xc); exact = ev.sum() ** 2 / (ev ** 2).sum()
+    assert cost.mp_rank(X, probes=64)[1] < 0.6 * exact
+    assert cost.mp_rank(X, probes=64, center=True)[1] == pytest.approx(cost.mp_rank(Xc, probes=64)[1], rel=1e-12)
+    assert abs(cost.mp_rank(X, probes=64, center=True)[1] - exact) < 0.1 * exact
+    S = sp.csr_matrix(np.where(rng.random((3000, 40)) < 0.1, rng.standard_normal((3000, 40)) + 2, 0))
+    Sd = S.toarray(); Sc = Sd - Sd.mean(0); e = np.linalg.eigvalsh(Sc.T @ Sc)
+    assert abs(cost.mp_rank(S, probes=64, center=True)[1] - e.sum() ** 2 / (e ** 2).sum()) < 0.05 * e.sum() ** 2 / (e ** 2).sum()
+    with pytest.raises(ValueError):
+        cost.mp_rank(np.eye(4), gram=True, center=True)
