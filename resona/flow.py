@@ -67,7 +67,8 @@ def _caustic_time(spectral, t_max):
         scale = max(1.0, float(np.abs(nodes).max()))
         atomic = all(q.size == per[0].size and np.allclose(q, per[0], rtol=0, atol=1e-8 * scale) for q in per)
         if not atomic:
-            med = float(np.median(np.concatenate([np.diff(q) for q in per if q.size > 1])))
+            diffs = [np.diff(q) for q in per if q.size > 1]
+            med = float(np.median(np.concatenate(diffs))) if diffs else 0.0   # all probes broke down on
 
             def genuine(a, b):
                 if b - a <= 3.0 * med:

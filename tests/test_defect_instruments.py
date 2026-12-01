@@ -112,9 +112,9 @@ def test_sigma_min_matrix_free_complex_operator_matches_dense():
         assert abs(mf - dense) < 1e-8 * max(1.0, dense)
 
 
-def test_pseudospectrum_schur_path_matches_dense_svd_decision():
-    """Dense pseudospectrum goes through one Schur form + triangular inverse iteration;
-    the mask must equal the per-point SVD decision σ_min(A − z) < ε."""
+def test_pseudospectrum_matches_per_point_svd_decision():
+    """The dense pseudospectrum mask must equal the per-point decision σ_min(A − z) < ε
+    (a Schur + inverse-iteration fast path was measured and rejected in 4.1)."""
     import numpy as np
     from resona import defect
     N = 120
@@ -126,3 +126,17 @@ def test_pseudospectrum_schur_path_matches_dense_svd_decision():
         mask = defect.pseudospectrum(G, Z, eps)
         ref = np.array([np.linalg.svd(G - z * np.eye(N), compute_uv=False)[-1] < eps for z in Z.ravel()]).reshape(Z.shape)
         assert np.array_equal(mask, ref)
+
+
+def test_pseudospectrum_no_false_negative_on_hidden_small_singular_mode():
+    """σ_min = 0.9ε hidden behind σ_2 = 1.6ε: any iterative shortcut that stops early
+    on the dominant mode would wrongly report 'outside'."""
+    import numpy as np
+    from resona import defect
+    rng = np.random.default_rng(3); N = 60; eps = 1e-3; z0 = 0.2 + 0.1j
+    s = np.r_[0.9 * eps, 1.6 * eps, np.linspace(0.05, 2.0, N - 2)]
+    U, _ = np.linalg.qr(rng.standard_normal((N, N)) + 1j * rng.standard_normal((N, N)))
+    W, _ = np.linalg.qr(rng.standard_normal((N, N)) + 1j * rng.standard_normal((N, N)))
+    A = U @ np.diag(s) @ W.conj().T + z0 * np.eye(N)
+    assert defect.pseudospectrum(A, np.array([z0]), eps)[0]
+    assert not defect.pseudospectrum(A, np.array([z0]), 0.8 * eps)[0]

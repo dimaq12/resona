@@ -340,51 +340,18 @@ def pseudospectrum(A, zs, eps: float, N: int | None = None,
     """Boolean mask of the ε-pseudospectrum  Λ_ε = { z : σ_min(A − zI) < eps }
     over an array of complex grid points zs."""
     zs = np.asarray(zs)
-    if not callable(A):                 # dense: one Schur form, O(N²) per grid point
-        return _pseudospectrum_schur(np.asarray(A, complex), zs.ravel().astype(complex), eps).reshape(zs.shape)
+    if not callable(A):                 # dense: batched LAPACK over the grid
+        M = np.asarray(A, complex); n = len(M); I = np.eye(n)
+        zf = zs.ravel().astype(complex); out = np.empty(len(zf), bool)
+        batch = max(1, min(len(zf), (1 << 28) // max(1, 16 * n * n)))
+        for s0 in range(0, len(zf), batch):
+            zb = zf[s0:s0 + batch]
+            sig = np.linalg.svd(M[None] - zb[:, None, None] * I[None],
+                                compute_uv=False)
+            out[s0:s0 + batch] = sig[:, -1] < eps
+        return out.reshape(zs.shape)
     return np.array([sigma_min(A, z, N=N, rmatvec=rmatvec, k=k) < eps
                      for z in zs.ravel()]).reshape(zs.shape)
-
-
-def _pseudospectrum_schur(M, zf, eps, maxit: int = 40, band: float = 1.5):
-    """ε-pseudospectrum mask on a dense matrix.
-
-    M = Q T Q^* (complex Schur, once) gives σ_min(M − z) = σ_min(T − z).  Inverse
-    iteration on (T − z)^{-1}(T − z)^{-*} with two triangular solves per step
-    (O(N²)) returns an UPPER bound σ̂ ≥ σ_min that converges from above: σ̂ < ε
-    certifies z ∈ Λ_ε; points with ε ≤ σ̂ < band·ε fall back to the exact SVD,
-    so the mask matches the dense SVD decision.
-    """
-    from scipy.linalg import schur, solve_triangular
-    T, _ = schur(M, output="complex")
-    n = T.shape[0]; d = np.diag(T).copy(); idx = np.arange(n)
-    v0 = np.random.default_rng(0).standard_normal(n) + 0j
-    out = np.zeros(len(zf), bool); unsure = []
-    for i, z in enumerate(zf):
-        Tz = T.copy(); Tz[idx, idx] = d - z
-        if np.any(Tz[idx, idx] == 0):
-            out[i] = True; continue
-        v = v0 / np.linalg.norm(v0); s_old = np.inf
-        for _ in range(maxit):
-            u = solve_triangular(Tz, solve_triangular(Tz, v, trans="C", check_finite=False), check_finite=False)
-            lam = float(np.real(np.vdot(v, u)))            # Rayleigh quotient of (T−z)^{-1}(T−z)^{-*} ≤ 1/σ_min²
-            s_hat = 1.0 / np.sqrt(lam) if lam > 0 else np.inf
-            if s_hat < eps:
-                out[i] = True; break
-            if abs(s_old - s_hat) <= 1e-6 * s_hat:
-                break
-            s_old = s_hat; v = u / np.linalg.norm(u)
-        else:
-            pass
-        if not out[i] and s_hat < band * eps:
-            unsure.append(i)
-    if unsure:
-        I = np.eye(n)
-        for s0 in range(0, len(unsure), 64):
-            b = np.array(unsure[s0:s0 + 64])
-            sig = np.linalg.svd(T[None] - zf[b][:, None, None] * I[None], compute_uv=False)
-            out[b] = sig[:, -1] < eps
-    return out
 
 
 def defect_jump(D_n, J, n: int) -> np.ndarray:
