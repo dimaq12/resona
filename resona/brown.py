@@ -172,6 +172,9 @@ def log_potential(A, z, N: int | None = None, rmatvec=None, k: int = 64,
             raise ValueError("log_potential(exact=True) needs a dense array A")
         M = np.asarray(A, complex)
         n = M.shape[0]
+        if eta2 == 0.0:                          # S(z) = (1/N) log|det(M − z)|, O(N²) per z
+            out = _hessenberg_logabsdet(M, zs) / n
+            return float(out[0]) if scalar else out
         I = np.eye(n)
         out = np.empty(len(zs))
         # batched LAPACK: chunks of shifted copies (≤ ~256 MB per chunk)
@@ -194,6 +197,37 @@ def log_potential(A, z, N: int | None = None, rmatvec=None, k: int = 64,
         out[i] = trlog / (4.0 * n)
     return float(out[0]) if scalar else out
 
+
+
+def _hessenberg_logabsdet(M, zs, chunk: int = 4096):
+    """log|det(M − z I)| for many z at once.
+
+    One unitary reduction H = Q^* M Q (O(N³), once) preserves every |det(M − z)|
+    exactly; on the upper-Hessenberg H − z I Gaussian elimination with partial
+    pivoting only ever compares two adjacent rows, so the N−1 steps are O(N) each
+    and vectorise over all z: O(N²) per point instead of an O(N³) SVD.
+    """
+    from scipy.linalg import hessenberg
+    H = hessenberg(np.asarray(M, complex))
+    n = H.shape[0]
+    zs = np.asarray(zs, complex).ravel()
+    out = np.empty(len(zs))
+    for s0 in range(0, len(zs), chunk):
+        z = zs[s0:s0 + chunk][:, None]
+        r = np.broadcast_to(H[0], (len(z), n)).copy(); r[:, 0] -= z[:, 0]
+        acc = np.zeros(len(z))
+        for j in range(n - 1):
+            nxt = np.broadcast_to(H[j + 1], (len(z), n)).copy(); nxt[:, j + 1] -= z[:, 0]
+            a, b = r[:, j], nxt[:, j]
+            sw = np.abs(b) > np.abs(a)
+            piv = np.where(sw[:, None], nxt, r); oth = np.where(sw[:, None], r, nxt)
+            pj = piv[:, j]
+            acc += np.log(np.abs(pj))
+            f = np.divide(oth[:, j], pj, out=np.zeros_like(pj), where=pj != 0)
+            r = oth - f[:, None] * piv
+        acc += np.log(np.abs(r[:, n - 1]))
+        out[s0:s0 + len(z)] = acc
+    return out
 
 def _grid(grid):
     """Normalize the `grid` argument → (X, Y, Z, hx, hy) on a regular mesh.

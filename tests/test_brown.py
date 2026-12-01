@@ -128,3 +128,15 @@ def test_free_add_dos_even_and_frozen_points():
     half = brown._free_add_dos(tA, wA, tB, wB, xs[40:], 1e-2)
     assert np.allclose(full, full[::-1], atol=1e-13)
     assert np.allclose(full[40:], half, atol=1e-13)
+
+
+def test_brown_log_potential_hessenberg_matches_svd():
+    """η = 0 exact log-potential via one Hessenberg form + O(N²) log|det| per z."""
+    import numpy as np
+    from resona import brown
+    rng = np.random.default_rng(0); N = 80
+    M = (rng.standard_normal((N, N)) + 1j * rng.standard_normal((N, N))) / np.sqrt(2 * N)
+    Z = np.array([0.0, 0.3 + 0.4j, -1.2 + 0.1j, 2.0])
+    S = brown.log_potential(M, Z, exact=True)
+    ref = [np.mean(np.log(np.linalg.svd(M - z * np.eye(N), compute_uv=False))) for z in Z]
+    assert np.allclose(S, ref, atol=1e-12, rtol=0)

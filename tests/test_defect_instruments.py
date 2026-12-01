@@ -110,3 +110,19 @@ def test_sigma_min_matrix_free_complex_operator_matches_dense():
         dense = defect.sigma_min(M, z)
         mf = defect.sigma_min(lambda x: M @ x, z, N=N, rmatvec=lambda x: M.conj().T @ x, k=60)
         assert abs(mf - dense) < 1e-8 * max(1.0, dense)
+
+
+def test_pseudospectrum_schur_path_matches_dense_svd_decision():
+    """Dense pseudospectrum goes through one Schur form + triangular inverse iteration;
+    the mask must equal the per-point SVD decision σ_min(A − z) < ε."""
+    import numpy as np
+    from resona import defect
+    N = 120
+    G = np.eye(N) - np.diag(np.ones(N - 1), -1)
+    for j in range(1, 4):
+        G += np.diag(np.ones(N - j), j)                     # Grcar: strongly non-normal
+    xs = np.linspace(-3.0, 3.0, 25); Z = xs[None, :] + 1j * xs[:, None]
+    for eps in (1e-1, 1e-3):
+        mask = defect.pseudospectrum(G, Z, eps)
+        ref = np.array([np.linalg.svd(G - z * np.eye(N), compute_uv=False)[-1] < eps for z in Z.ravel()]).reshape(Z.shape)
+        assert np.array_equal(mask, ref)
