@@ -469,7 +469,7 @@ def _lanczos_block_xp(matvec, V0, k, xp):
     m = np.full(p, k); active = np.ones(p, bool)
     for j in range(k):
         W = matvec(Q) - xp.asarray(b, like=V0) * Qprev
-        a_j = xp.colsum(Q * W)
+        a_j = xp.colsum(Q.conj() * W).real if batched else xp.colsum(Q * W)   # ⟨q, w⟩ conjugated
         al[:, j] = np.where(active, a_j, al[:, j])
         W = W - xp.asarray(a_j, like=V0) * Q
         if batched:                              # reorth against each probe's OWN basis:

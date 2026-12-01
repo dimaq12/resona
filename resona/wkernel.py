@@ -96,11 +96,11 @@ def hessian(eigvals, eigvecs, perturbations: Sequence, modes=None,
            np.arange(min(int(modes), N)) if np.ndim(modes) == 0 else np.asarray(modes, int))
     Bs = list(perturbations)
     Vi = V[:, idx].conj().T                                   # (m, N)
-    cplx = np.iscomplexobj(V)
+    BVs = [np.column_stack([np.asarray(B(V[:, p])) for p in range(N)]) if callable(B) else np.asarray(B @ V)
+           for B in Bs]
+    cplx = np.iscomplexobj(V) or any(np.iscomplexobj(BV) for BV in BVs)   # real V + imaginary B (a flux)
     Mj = np.empty((len(Bs), len(idx), N), complex if cplx else float)
-    for j, B in enumerate(Bs):
-        BV = (np.column_stack([np.asarray(B(V[:, p])) for p in range(N)])
-              if callable(B) else B @ V)
+    for j, BV in enumerate(BVs):
         Mj[j] = Vi @ BV                                       # ⟨v_i|B_j|v_p⟩
     d = lam[idx][:, None] - lam[None, :]
     inv = np.zeros_like(d)
@@ -108,32 +108,54 @@ def hessian(eigvals, eigvecs, perturbations: Sequence, modes=None,
     return 2.0 * np.real(np.einsum('jip,lip,ip->ijl', Mj, Mj.conj(), inv))
 
 
+def _minres_herm(op, b, tol, maxit):
+    """MINRES (Paige–Saunders) for a Hermitian, possibly indefinite operator, with
+    CONJUGATED inner products — complex right-hand sides are exact (no preconditioner)."""
+    n = len(b); x = np.zeros(n, complex if np.iscomplexobj(b) else float)
+    beta1 = np.linalg.norm(b)
+    if beta1 == 0:
+        return x
+    v_old = np.zeros_like(x); v = b / beta1; beta = beta1
+    w_old = np.zeros_like(x); w = np.zeros_like(x)
+    c_old = c = 1.0; s_old = s = 0.0; eta = beta1
+    for _ in range(maxit):
+        Av = op(v); alpha = float(np.real(np.vdot(v, Av)))
+        u = Av - alpha * v - beta * v_old
+        beta_new = np.linalg.norm(u)
+        d0 = c * alpha - c_old * s * beta                     # previous rotations applied to the new column
+        d1 = np.hypot(d0, beta_new)
+        d2 = s * alpha + c_old * c * beta
+        d3 = s_old * beta
+        c_new, s_new = (d0 / d1, beta_new / d1) if d1 != 0 else (1.0, 0.0)
+        w_new = (v - d3 * w_old - d2 * w) / d1 if d1 != 0 else np.zeros_like(x)
+        x = x + c_new * eta * w_new
+        eta = -s_new * eta
+        if abs(eta) <= tol * beta1:
+            break
+        v_old, v = v, (u / beta_new if beta_new != 0 else u)
+        beta = beta_new; w_old, w = w, w_new
+        c_old, c = c, c_new; s_old, s = s, s_new
+    return x
+
+
 def _hessian_sternheimer(lam, V, Bs, modes, gap_tol, A0, tol):
     """Second-order Jacobian from m < N eigenpairs: Dalgarno–Lewis / Sternheimer."""
-    from scipy.sparse.linalg import LinearOperator, minres
     n, m = V.shape
     idx = (np.arange(m) if modes is None else
            np.arange(min(int(modes), m)) if np.ndim(modes) == 0 else np.asarray(modes, int))
     A = A0 if callable(A0) and not hasattr(A0, "shape") else (lambda x, M=A0: M @ x)
     Bmv = [B if callable(B) and not hasattr(B, "shape") else (lambda x, M=B: M @ x) for B in Bs]
-    cplx = np.iscomplexobj(V)
     H = np.empty((len(idx), len(Bs), len(Bs)))
     for r, i in enumerate(idx):
-        Q = V[:, np.abs(lam - lam[i]) <= max(gap_tol, 0.0) + 0.0]       # P_i: the (near-)degenerate block
+        Q = V[:, np.abs(lam - lam[i]) <= gap_tol]                    # P_i: the (near-)degenerate block
         proj = lambda x: x - Q @ (Q.conj().T @ x)
-        op = LinearOperator((n, n), dtype=complex if cplx else float,
-                            matvec=lambda x: proj(np.asarray(A(proj(x))) - lam[i] * proj(x)))
-        vi = V[:, i]
-        BV = [np.asarray(Bl(vi)) for Bl in Bmv]
-        dv = []
-        for l in range(len(Bs)):
-            x, info = minres(op, -proj(BV[l]), rtol=tol, maxiter=10 * n)
-            dv.append(proj(x))
+        op = lambda x: proj(np.asarray(A(proj(x))) - lam[i] * proj(x))
+        BV = [np.asarray(Bl(V[:, i])) for Bl in Bmv]
+        dv = [proj(_minres_herm(op, -proj(bv), tol, 10 * n)) for bv in BV]
         for j in range(len(Bs)):
             for l in range(len(Bs)):
                 H[r, j, l] = 2.0 * np.real(np.vdot(BV[j], dv[l]))   # ⟨v_i|B_j|δv_l⟩ (B_j Hermitian)
     return H
-
 
 def design(W, target_shift, reg: float = 0.0, rcond: float | None = None) -> np.ndarray:
     """Parameter step dk so that W·dk ≈ target_shift (λ_target − λ_0).

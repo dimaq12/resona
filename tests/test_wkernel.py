@@ -76,3 +76,20 @@ def test_hessian_sternheimer_partial_basis_matches_dense():
     lm, Vm = eigsh(A0, k=2, which="SA"); o = np.argsort(lm)
     Hs = wkernel.hessian(lm[o], Vm[:, o], Bs, A0=A0)
     assert np.abs(Hd - Hs).max() <= 1e-9 * np.abs(Hd).max()
+
+
+def test_hessian_complex_hermitian_flux_on_real_basis():
+    """Real symmetric A0 (real V) + imaginary Hermitian B = i(C − Cᵀ): first order vanishes,
+    the second order is all there is.  Dense and Sternheimer paths vs finite differences
+    (4.1-dev returned 0 on the dense path and crashed in scipy minres on the partial one)."""
+    import numpy as np
+    from resona import wkernel
+    rng = np.random.default_rng(0); N = 60
+    A0 = rng.standard_normal((N, N)); A0 = (A0 + A0.T) / 2
+    C = rng.standard_normal((N, N)); B = 1j * (C - C.T) / 4
+    lam, V = np.linalg.eigh(A0); eps = 1e-4
+    fd = (np.linalg.eigvalsh(A0 + eps * B) - 2 * lam + np.linalg.eigvalsh(A0 - eps * B)) / eps ** 2
+    Hd = wkernel.hessian(lam, V, [B], modes=3)[:, 0, 0]
+    Hs = wkernel.hessian(lam[:3], V[:, :3], [B], A0=A0)[:, 0, 0]
+    assert np.allclose(Hd, fd[:3], rtol=1e-5, atol=1e-6)
+    assert np.allclose(Hs, Hd, rtol=1e-8, atol=1e-10)
