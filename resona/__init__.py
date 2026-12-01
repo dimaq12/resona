@@ -21,7 +21,7 @@ measures how far a pair is from it.
     s.trace(f) ; s.density(x) ; s.extreme() ; s.moment(p)   # READ
     s.boxplus(t) ; s.cauchy(z) ; s.r(w) ; s.s(w)   # free convolution & lifted coords
     s.flow(t, xs) ; s.shock_time(caustic=True)     # free heat flow; exact band merger
-    s.effective_rank() ; s.condition()             # the honest cost dials (Φ₁, κ)
+    s.effective_rank() ; s.condition()             # the cost and conditioning dials (Φ₁, κ)
 
     resona.apply(matvec, f, V)     # APPLY   — f(A)·v or a block f(A)·V
     resona.cloud(matvec, N)        # non-Hermitian Ritz CLOUD; .certify() keeps

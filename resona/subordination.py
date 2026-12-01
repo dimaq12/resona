@@ -104,7 +104,7 @@ def contraction(spectral, xs, sigma2: float, eta: float = 1e-9):
     Note this is a SOLVER-STABILITY diagnostic (of the fixed-point iteration
     itself), not a property of the spectral measure.
 
-    HONEST LIMIT (measured, FA/revise_stress): the critical window where
+    Note (measured): the critical window where
     |T′| visibly rises is NOT universal — it narrows with σ² and the edge's
     curvature (a soft edge at σ²=0.1 reads only ~0.3 at distance 1e-3).
     The observable is exact regardless; the window is physics.

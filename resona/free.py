@@ -223,7 +223,7 @@ def rie_clean(eigenvalues: Sequence[float], q: float, eta: float | None = None,
     → cleaned eigenvalues ξ (same order); rebuild  Ξ = U·diag(ξ)·Uᵀ  with E's
     eigenvectors U.
 
-    HONEST LIMIT: optimal *given E's eigenvectors* — it cannot repair the
+    Note: optimal *given E's eigenvectors* — it cannot repair the
     eigenbasis itself; for q → 0 it converges to no-op (E is already good).
     """
     lam = np.asarray(eigenvalues, float)
@@ -266,7 +266,7 @@ def rie_clean_additive(eigenvalues: Sequence[float], sigma: float,
 
     i.e. subtract the semicircle ⊞-component at the eigenvalue level (the
     additive counterpart of `rie_clean`; measured: reaches the oracle).
-    Same honest limit: E's eigenvectors are kept.
+    Same limit: E's eigenvectors are kept.
     """
     lam = np.asarray(eigenvalues, float)
     if eta is None:

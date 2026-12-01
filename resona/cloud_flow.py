@@ -29,7 +29,7 @@ distance ε to the EP).  That blow-up is not a bug: it is the defining feature
 of a defective spectrum, and `phase_rigidity` / `exceptional_point` locate it
 matrix-free.
 
-HONEST LIMITS (read `resona.cloud` first).  Arnoldi Ritz vectors for a
+Limits (read `resona.cloud` first).  Arnoldi Ritz vectors for a
 non-normal operator are NOT reliable far from convergence — the cloud sits in
 the numerical range, not on the spectrum.  For TARGETED interior eigenvalues
 we therefore use shift-invert Arnoldi (`scipy.sparse.linalg.eigs(sigma=...)`)
@@ -241,7 +241,7 @@ def cloud_track(A0, Bs, path, modes, matrix_free: bool = False, sigma=None,
     Returns lams (T, m)  — the tracked complex eigenvalues; or (lams, rig)
     with rig (T, m) = |u_i^* v_i| at each point if return_rigidity.
 
-    HONEST: continuation assumes the step is small enough that nearest-value
+    Note: continuation assumes the step is small enough that nearest-value
     matching is unambiguous — near an EP, where two eigenvalues coalesce, the
     labelling and the sensitivity both legitimately break down (use the
     phase-rigidity read to detect it).

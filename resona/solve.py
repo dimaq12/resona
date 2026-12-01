@@ -18,11 +18,11 @@ The effort-allocation principle (measured ~1100× in `theory`-side experiments):
 detect the q-core cheaply, pay the expensive resource (precision / inverse
 iterations) only on the defect's minimal support — never on the whole problem.
 
-HONEST LIMIT (catastrophe_solve): it recovers digits the float64 *algorithm*
+Note (catastrophe_solve): it recovers digits the float64 *algorithm*
 lost on an *exact* problem.  If the coefficients are themselves only known to
 float64, the cluster's conditioning a^{-(q-1)} has already destroyed the
 information — no method recovers it; the result is then capped by the data
-(returned honestly, compare against `naive`).  It does not beat Abel–Ruffini.
+(returned; compare against `naive`).  It does not beat Abel–Ruffini.
 """
 from __future__ import annotations
 
@@ -63,7 +63,7 @@ def catastrophe_solve(coeffs_exact: Sequence, target_digits: int = 15,
         roots : complex ndarray, full-precision roots (cast to complex128)
         q     : detected cluster order (the A_{q-1} stratum)
         dps   : decimal digits spent (the budget)
-        naive : the float64 np.roots solve, for honest comparison.
+        naive : the float64 np.roots solve, for comparison.
     """
     import mpmath as mp
     coeffs_exact = [Fraction(c) for c in coeffs_exact]

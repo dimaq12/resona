@@ -48,7 +48,7 @@ The lift-rank test is `Φ₁` of the trajectory operator (Kronecker/Prony: a sum
 `r` modes has Hankel rank `r`).  The Extraction Law ties extraction cost to the
 analytic geometry of the resolvent's singularities.
 
-## Gotchas (honest)
+## Caveats
 
 - **`Φ₁` / `lift_rank` are SOFT ranks** (participation ratio) — monotone in the
   number of modes but **not** an exact counter. The binary extractable/wall split
@@ -82,14 +82,14 @@ rank is < p (it saturates at p otherwise), and the participation ratio of `AAᵀ
 comes from U-statistics over distinct probe pairs — the naive `‖Y‖⁴/‖YᵀY‖²` is
 inflated by the probes' self-contractions.  Verified (`examples/v4_showcase.py`,
 act 9; N = 1000, rank 60, truth 42.8): **42.2 (1.5%) at p = 128**, 50.0 (17%) at
-p = 32; naive sketch PR 56% off.  Honest: unbiased, but its scatter shrinks
+p = 32; naive sketch PR 56% off.  Note: unbiased, but its scatter shrinks
 only with probes — at p = 32 expect ~17%.
 
 `weyl_exponent` reads α of λ_n ~ n^α from a 4-point quantile cross-ratio,
 `CR_k → 2 + 2cosh(α ln k)`, invariant under every Möbius map — an unknown energy
 shift or a resolvent view leaves it unchanged.  Verified (act 4): n^1.5 seen
 through `+1000` and a resolvent → **α = 1.500000000** (6.7e-16); the log-ratio
-read gives −1.49 on the resolvent and 1.490 on the shift alone.  Honest:
+read gives −1.49 on the resolvent and 1.490 on the shift alone.  Note:
 asymptotic — on a 2D lattice Weyl law at N = 4096 it reads 0.956 (log-ratio
 0.993); the sub-leading boundary term biases it.
 

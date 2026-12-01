@@ -1,0 +1,9 @@
+cff-version: 1.2.0
+message: "If you use resona in research, please cite this software."
+title: "resona: matrix-free operator spectroscopy"
+type: software
+authors:
+  - family-names: Sierikov
+    given-names: Dmitry
+license: MIT
+repository-code: "https://github.com/dimaq12/resona"

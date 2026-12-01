@@ -1,10 +1,8 @@
 # resona — the frontier (what building it revealed)
 
-A research log, in the same calibrated-honesty spirit as [`NOVELTY.md`](NOVELTY.md):
-what emerged from *implementing* the whole theory as one library, the open
-conjectures, and — including the failures — what is actually verified. Nothing
-here is new mathematics; the candidates are **cross-field syntheses**, each
-labelled with its honest status.
+A research log: what emerged from implementing the whole theory as one library,
+the open conjectures, and what is verified — failures included.  Each candidate
+is a cross-field synthesis, labelled with its status.
 
 ---
 
@@ -63,7 +61,7 @@ We were tempted to claim `lift_rank` reads the **exact** linear dimension (a
 13.3). It is the participation ratio `(Σσ²)²/Σσ⁴` — a **soft** rank that
 under-weights small/clustered modes. What *is* razor-sharp is the **binary**
 split (saturates ⇒ extractable; grows ⇒ wall: periodic/3-tone vs aˣ mod N/noise).
-*Status:* honest correction — soft dial + sharp classifier, **not** an exact counter.
+*Status:* correction — soft dial + sharp classifier, **not** an exact counter.
 
 *4.0 addendum — the dial from a sketch.* The participation ratio can be read
 from `p` matvecs of a sketch `Y = AG`, but the naive `‖Y‖⁴/‖YᵀY‖²` is biased by
@@ -109,7 +107,7 @@ realization; the operator-valued level is the genuinely richer, less-exploited o
 
 ## 2. Experimental log (including what failed)
 
-Calibrated honesty means recording the negative results too.
+Negative results are recorded too.
 
 - **`lift_rank` exactness — REFUTED.** See ①②. Soft rank, not exact dimension.
 - **Edge critical exponent — first attempt FAILED, second SUCCEEDED**
@@ -123,7 +121,7 @@ Calibrated honesty means recording the negative results too.
   - *Hermitian continuum edge*: actual Lanczos iterations to resolve an eigenvalue
     a gap `g` above a dense bulk scale as `g^{-0.43} ≈ g^{-1/2}` — the q=2 /
     square-root-edge class, by a different mechanism (Krylov, not conditioning).
-  *Honest:* both exponents are CLASSICAL (Vishik–Lyusternik/Lidskii EP perturbation;
+  *Note:* both exponents are CLASSICAL (Vishik–Lyusternik/Lidskii EP perturbation;
   Kaniel–Paige–Saad). What the experiment supports is the **unification** — one
   cost exponent set by the singularity type.
 - **Catastrophe STRATIFICATION — DEMONSTRATED** (`theory/catastrophe_hardness.py`).
@@ -133,7 +131,7 @@ Calibrated honesty means recording the negative results too.
   point — so `b` is an invariant of the catastrophe STRATUM, not the path. And the
   Arnold A-series ladder (companion of `λ^q+s`) realizes the full ladder
   `b = 1−1/q`: fold ½, cusp ⅔ (0.665), swallowtail ¾ (0.745), butterfly ⅘ (0.791).
-  **Computational hardness inherits the Arnold A-series.** *Honest:* the per-stratum
+  **Computational hardness inherits the Arnold A-series.** *Note:* the per-stratum
   exponents are Lidskii, the stratification is Arnold — the *unified law* (hardness
   = catastrophe-stratum invariant) is the claim; still open: a rigorous
   algorithm-independent lower-bound theorem, the D/E series, large (non-companion)
@@ -186,7 +184,7 @@ rigorous algorithm-independent lower-bound theorem, the D/E series, large
 
 These two — *"tractable = a lift-rank"* and *"cost = criticality at Σ*"* — are the
 only candidates here that could become a genuine paper, and only if the
-universality experiment is carried out honestly.
+universality experiment is carried out.
 
 ## 4. Beyond catastrophe — the spectral monodromy, and a second hardness axis
 
@@ -208,7 +206,7 @@ of hardness.  Demonstrated in `theory/monodromy_galois.py`:
 So spectral monodromy gives **two orthogonal axes of hardness**: SENSITIVITY (local
 catastrophe / conditioning) and EXPRESSIBILITY (global Galois / solvability).
 
-*Honest:* every ingredient is classical and deep (the braid-group monodromy of the
+*Note:* every ingredient is classical and deep (the braid-group monodromy of the
 discriminant complement; the Galois group of the characteristic polynomial;
 Abel–Ruffini).  The contribution is the *framing* — the spectral monodromy as the
 single object behind both the catastrophe-hardness law and a solvability axis.  A
@@ -244,7 +242,7 @@ on Odlyzko's published tables — first 100k zeros, zeros #10^12+…, #10^21+…
   (ratio 0.904 ± 0.030) — a continuous band through the lowest historic
   point, same criterion, same constant: the law is a line, not three dots.
 
-*Honest:* all three are numerical observations with controls and error bars on
+*Note:* all three are numerical observations with controls and error bars on
 classical objects (Berry 1988; Odlyzko 1987; Montgomery–Odlyzko) — the
 contribution is making them *executable* against the library's dials, plus one
 negative sub-result recorded in `theory/zeta_saturation.py`: the small-window

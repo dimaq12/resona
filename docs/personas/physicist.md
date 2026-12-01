@@ -18,7 +18,7 @@ New in 4.0:
 
 | task | call |
 |---|---|
-| locate a phase transition without knowing its energy | `resona.defect.hard_points(lambda s: H0 + np.exp(s)*X, np.log(gs), None, E=None)` — periodic TFIM L = 10: scan in ln g → g* = 1.02, scan in g → 0.90 (finite-size drift; scan the scale parameter in ln g); a no-transition control peaks 4.3× lower. Honest: Ω₂ is global — it sees many-body reshaping, barely a single gap closing |
+| locate a phase transition without knowing its energy | `resona.defect.hard_points(lambda s: H0 + np.exp(s)*X, np.log(gs), None, E=None)` — periodic TFIM L = 10: scan in ln g → g* = 1.02, scan in g → 0.90 (finite-size drift; scan the scale parameter in ln g); a no-transition control peaks 4.3× lower. Note: Ω₂ is global — it sees many-body reshaping, barely a single gap closing |
 | Anderson's typical LDOS (localization order parameter) | `resona.local_density(Hmv, np.eye(N)[:, sites], xs, eta=0.01, typical=True)` — ρ_typ/ρ_mean 0.88 → 0.12 → 0.02 at W = 0.5, 16.5, 30 (3D, L = 8) |
 | a large spectrum from two small ones | `resona.beta.beta_spectrum(E0, Emax, μ1, μ2, N, ref=(λ_D1, λ_D2))` — TFIM 0.542 → 0.328% of span at N = 1024; γ's constant 2.5 was tuned on 4 systems (held out: 9 wins, 1 tie, 0 losses) |
 

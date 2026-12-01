@@ -217,7 +217,7 @@ def hard_points(family: Callable, ks, B, N: int | None = None, E: float | str | 
     peak.  A SCALE parameter (Kramers–Wannier g ↔ 1/g) is better scanned in
     its log: ``family=lambda s: H(np.exp(s))`` over ``ks=np.log(g)`` puts the
     peak at g = 1.00 for L = 8, 10, 12 — at the price of a lower control
-    contrast (~2.5–3×).  HONEST: the read is a global-moment one — it sees
+    contrast (~2.5–3×).  Note: the read is a global-moment one — it sees
     many-body reshaping of the whole spectrum; a single gap closing inside
     one band barely moves it (use E="auto" or a known E there).  An open
     chain (L−1 bonds, L fields) drifts further: g ≈ 0.72–0.80.
@@ -226,7 +226,7 @@ def hard_points(family: Callable, ks, B, N: int | None = None, E: float | str | 
     Ê = Tr H(k_mid)/N, read by Hutchinson (Rademacher probes) at the middle
     of the scan: for a family whose gap closes at the band centre under an
     unknown shift (chiral / particle-hole-symmetric bands + μ·I) this finds
-    the energy without being told.  HONEST: it assumes the closing happens
+    the energy without being told.  Note: it assumes the closing happens
     at the barycentre — a ground-state gap at the spectral EDGE is not found
     this way.  Ê is exact for an explicit matrix (mean of the diagonal);
     for a matvec it is a Hutchinson estimate with noise ~‖H‖_F/(N√probes),
@@ -315,7 +315,7 @@ def pseudospectrum_radius(A, eps: float, z0: complex = 0.0, N: int | None = None
     Read q ≈ ln eps / ln radius.
 
     Bisection in log-r on the monotone growth of σ_min away from the bloom
-    (`iters` halvings).  HONEST LIMIT: with a matvec, σ_min is itself a Lanczos
+    (`iters` halvings).  Note: with a matvec, σ_min is itself a Lanczos
     estimate; near a deep defect it is ill-conditioned — that IS the phenomenon.
     Report the resolution, never a headline.
     """
@@ -377,11 +377,11 @@ def generator_read(P_n, P_2n, t: float, n: int, solver: str = "be") -> np.ndarra
     Family: defect.py owns D_n = P_n − P_2n; this is D_n's leading
     coefficient under the solver's defect expansion.
 
-    Verified (FA/revise_stress): absolute error O(n⁻²) exactly, on families
+    Verified: absolute error O(n⁻²) exactly, on families
     far beyond the original suite (graph Laplacians, complex Hermitian,
     stiff κ=1e6, defective Jordan bands; the original: slopes −2.3…−2.0).
 
-    HONEST LIMITS: the constant is SOLVER-SPECIFIC — this formula is for
+    Notes: the constant is SOLVER-SPECIFIC — this formula is for
     backward Euler ("be"); Crank–Nicolson deviates O(1) (measured rel. dev.
     ≈ 1.0) and is refused rather than approximated.  float32 snapshots sit
     at the noise floor (slope ≈ 0): use float64 runs.  The order check
@@ -392,7 +392,7 @@ def generator_read(P_n, P_2n, t: float, n: int, solver: str = "be") -> np.ndarra
         raise ValueError(
             f"solver={solver!r}: the defect constant is solver-specific; this "
             "read is verified for backward Euler only (Crank–Nicolson deviates "
-            "O(1), measured rel. dev. ~1.0 — FA/revise_stress)")
+            "O(1), measured rel. dev. ~1.0)")
     if t == 0:
         raise ValueError("generator_read needs t>0")
     D = np.asarray(P_n) - np.asarray(P_2n)
@@ -473,7 +473,7 @@ def defect_barycentres(power, bands, coords=None) -> tuple[np.ndarray, np.ndarra
     estimators die.
 
     (Named `spectroscopy` before 2.0 — that name promised a spectrum it
-    does not deliver; see MIGRATION.md.)
+    does not deliver; see CHANGELOG.md, 2.0.0.)
 
     `power`  : |D̂|² — the defect's energy in the caller's diagonalizing
                basis (resona does NOT choose your basis: you transform).
@@ -487,9 +487,9 @@ def defect_barycentres(power, bands, coords=None) -> tuple[np.ndarray, np.ndarra
     Family: the defect's power spectrum is a measure; this is its per-band
     barycentre — a read on D_n.
 
-    Verified (FA/revise_stress + method8_35): 35/35 PDE suite; the
+    Verified: 35/35 PDE suite; the
     barycentre stays stable under 5% snapshot noise where the norm-RATIO
-    estimator collapses at 1e-5.  HONEST LIMITS: integer rounding of ⟨k⟩
+    estimator collapses at 1e-5.  Notes: integer rounding of ⟨k⟩
     costs ±1 bin when a band's energy splits between modes (λ error
     ~2Δk/k); ~5× the matvec cost of the ratio method; verified on
     band-decomposable (e.g. Fourier-diagonal) discretizations.

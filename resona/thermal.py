@@ -14,7 +14,7 @@ C(t)'s Fourier transform is the spectral function S(ω) — the bread of
 condensed-matter response theory, matrix-free at sizes where dense
 diagonalization is dead.
 
-HONEST LIMITS.  Typicality error decays with the EFFECTIVE thermal dimension,
+Limits.  Typicality error decays with the EFFECTIVE thermal dimension,
 not raw 2^L — at very low temperature (β large, few occupied states) the
 estimator degrades toward a ground-state projector and needs more probes (the
 stderr reports this).  Krylov imaginary/real-time steps inherit `apply`'s k
@@ -50,7 +50,7 @@ def expect(Hmv: Callable, Omv: Callable, beta: float, N: int, probes: int = 8,
            k: int = 64, seed: int = 0) -> tuple[float, float]:
     """⟨O⟩_β = Tr[O e^{−βH}]/Z by typicality, probe-averaged.
 
-    Returns (value, stderr) — the honest pair, like `trace(with_err=True)`."""
+    Returns (value, stderr) — the (value, error) pair, like `trace(with_err=True)`."""
     if probes < 1:
         raise ValueError("probes must be >= 1")
     vals, wts = [], []

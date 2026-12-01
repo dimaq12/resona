@@ -8,3 +8,4 @@ dist/
 *.so
 .audit/
 examples/science/data/
+.claude/

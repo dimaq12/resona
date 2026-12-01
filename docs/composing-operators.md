@@ -59,7 +59,7 @@ resona.flow.shock_time(sA, caustic=True)   # (4.0) EXACT time, Biane's criterion
 gap and returns t_c = 1/Σ wᵢ/(u* − λᵢ)² — a 1-D root solve, ~0.2 ms.  Verified
 (`examples/v4_showcase.py`, act 5): weights 0.2/0.8 at ±1 →
 **1.1546191188149937** = (Δλ)²/(w₁^⅓ + w₂^⅓)³ exactly; the default fill scan
-reads 0.415 there (64% off) and 0.876 for equal weights (exact 1).  Honest:
+reads 0.415 there (64% off) and 0.876 for equal weights (exact 1).  Note:
 it reads the measure as given — an SLQ `of(A)` carries weights not exactly ½/½
 (1.0002 instead of 1).
 
@@ -74,7 +74,7 @@ xi = resona.free.rie_clean(eigs, q=N/T)          # 4.0 default: leave-one-out
   non-commuting generators (`Ω₂ = (h²/2) Σ_{a<b} K_ab [A_a, A_b]`), in O(L·m);
   `whiten=True` (the default) divides by the exact Mann–Whitney null.  Verified
   (act 6): ABAB… has K₀₁ = −2048, Thue–Morse K ≡ 0 → Trotter error on (iX, iZ)
-  **1.1e-7 vs 3.4e-4 — 3034× smaller** at the same 4096 gates.  Honest: the
+  **1.1e-7 vs 3.4e-4 — 3034× smaller** at the same 4096 gates.  Note: the
   whitened Z tests ORDER, not size — ABAB reads Z = −0.03 (shuffle-typical)
   while its raw K sizes the commutator term.
 - **`rie_clean`** (4.0 default, `loo=True`) is the leave-one-out, scale-covariant
@@ -91,7 +91,7 @@ operators are free — the spectrum itself does *not* compose (Horn's problem).
 `sA + sB` sidesteps this by re-probing the true composite; `free_convolution`
 uses the free-probability theorem on the measures.  See [`THEORY.md`](../THEORY.md).
 
-## Gotchas (honest)
+## Caveats
 
 - **`free_convolution` needs the parts to be free** — `freeness_defect` tells you.
   High orders are sensitive to noisy input moments; keep `order ≲ 4` with SLQ input.

@@ -111,7 +111,7 @@ levels = beta.beta_from(s, robust=True)               # N reconstructed eigenval
 Verified (`examples/wild/two_numbers_whole_spectrum.py`): reconstruction
 **< 2% of span**; Tr(A) **6000.37 ± 10.97** vs dense **6000.00** (within 3σ);
 runs at **N = 10,000,000 in ~90 s** matrix-free (no dense check possible there).
-Honest limit: the Beta law needs ONE smooth band — a spiked spectrum fails at
+Note: the Beta law needs ONE smooth band — a spiked spectrum fails at
 50.6% of span (documented, not hidden).
 
 ### Rank and spikes under Marchenko–Pastur noise (4.0)
@@ -153,7 +153,7 @@ alpha, cr = cost.weyl_exponent(1.0 / (-5.0 - (levels + 1000.0)))   # levels in i
 
 Verified: n^1.5 seen through `+1000` and a resolvent → **α = 1.500000000**
 (6.7e-16); the log-ratio read gives −1.49 on the resolvent and 1.490 on the
-shift alone. Honest: asymptotic — on a 2D lattice Weyl law at N = 4096 it reads
+shift alone. Note: asymptotic — on a 2D lattice Weyl law at N = 4096 it reads
 0.956 (log-ratio 0.993), the sub-leading boundary term biases it.
 
 ### Typical LDOS — Anderson localization's order parameter (4.0)
@@ -171,7 +171,7 @@ ratio = (resona.local_density(H, V, xs, k=150, eta=0.01, typical=True).sum()
 
 Verified (3D Anderson, L = 8, 32 sites, η = 0.01): ρ_typ/ρ_mean **0.88 → 0.45
 → 0.12 → 0.02** at W = 0.5, 8, 16.5 (≈ W_c), 30; block vs per-site 9e-16.
-Honest: η is a floor — resolve below the local level spacing.
+Note: η is a floor — resolve below the local level spacing.
 
 ### Cross-size transfer: two small spectra inform a large one (4.0)
 
@@ -232,7 +232,7 @@ good = c.certify(0.02)          # good.nodes, good.residuals
 
 Verified (act 3, Grcar(200) ⊕ 5 planted modes): **96 → 44** Ritz values, all 5
 planted modes inside to **8.9e-15**; residual identity vs explicit
-`‖(A−θ)u‖` to 2e-15. Honest: a small residual proves θ ∈ Λ_ε(A), not closeness
+`‖(A−θ)u‖` to 2e-15. Note: a small residual proves θ ∈ Λ_ε(A), not closeness
 to an eigenvalue — on a strongly non-normal A certified points can sit 0.8 away.
 
 ### Complex dispersion from a solver's error (4.0)
@@ -248,7 +248,7 @@ lam = defect.defect_phase(P_n, P_2n, t, n, P_4n=P_4n)   # FFT-mode amplitudes of
 
 Verified (act 7, advection–diffusion `u_t = ν u_xx − c u_x`, n = 2048): modes
 |k| ≤ 8 to **3.6e-6**, signed dispersion (k = ±3 → 0.45 ± 2.40i). Orders
-O(1/n) and O(1/n²) with Richardson measured. Honest: asymptotic in |tλ|²/n.
+O(1/n) and O(1/n²) with Richardson measured. Note: asymptotic in |tλ|²/n.
 
 ---
 
@@ -376,7 +376,7 @@ ln g (a scale parameter, Kramers–Wannier) → **g* = 1.00** at L = 8, 10, 12
 (the showcase's coarser 0.04 grid reads 0.90 / 1.02 at L = 10); a
 no-transition control (h_z = 1.5) has a 4.3× lower peak. SSH shifted by an
 unknown μ = 3.7: E = 0 → k* = −0.60 (blind), **E = "auto" → k* = 0.00**
-(contrast 340), E = None → k* = −0.02 with contrast 1.2. Honest: Ω₂ is global —
+(contrast 340), E = None → k* = −0.02 with contrast 1.2. Note: Ω₂ is global —
 it sees many-body reshaping, barely one gap closing; "auto" assumes the closing
 is at the band centre.
 
@@ -402,7 +402,7 @@ future = predict_at(n_times + 30)
 ```
 
 Verified (act 1, travelling sech², 256 × 120): rank 2 **4.8e-15**, forecast
-+30 steps **9.7e-15**; POD rank 2: **87%**. Honest: built for transport — on a
++30 steps **9.7e-15**; POD rank 2: **87%**. Note: built for transport — on a
 diffusing field it ties POD (5.8% vs 5.9%).
 
 ### Affine Koopman: fixed point without gradients (4.0)
@@ -425,7 +425,7 @@ Verified (act 2, gradient descent on a d = 40 quadratic, κ = 20): w* to
 
 Verified (act 5): weights 0.2/0.8 at ±1 → **1.1546191188149937** = (2)²/(w₁^⅓ +
 w₂^⅓)³ exactly, 0.2 ms; the default 2%-fill scan reads 0.415 (64% off) there
-and 0.876 for equal weights. Honest: reads the measure as given — an SLQ
+and 0.876 for equal weights. Note: reads the measure as given — an SLQ
 `of(A)` carries weights not exactly ½/½ (1.0002).
 
 ### The order matrix of a schedule (4.0)

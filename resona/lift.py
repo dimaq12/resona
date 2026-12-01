@@ -227,7 +227,7 @@ def conserved_charge(H: np.ndarray, basis: Sequence[np.ndarray],
     has its near-zero eigenvalues exactly at the conserved charges — found with
     NO prior knowledge of what they are.  For an integrable H the search FINDS
     the charges (energy, total spin, free-fermion bilinears…); for a chaotic H
-    it honestly reports none beyond H itself.
+    it reports none beyond H itself.
 
     H     : dense/sparse square matrix (the Hamiltonian).
     basis : list of candidate operators {O_a} (e.g. k-local Pauli strings).
@@ -235,7 +235,7 @@ def conserved_charge(H: np.ndarray, basis: Sequence[np.ndarray],
     Frobenius norm) sorted by comm_norms[j] = ‖[H,Q_j]‖/‖Q_j‖ ascending;
     comm_norms[j] < tol marks a genuine conserved charge.
 
-    HONEST LIMIT: needs the user-supplied basis and forms the commutators —
+    Note: needs the user-supplied basis and forms the commutators —
     O(|basis|·dim²) memory/time; resolve symmetry sectors for spectral use.
     """
     H = np.asarray(H)
@@ -325,7 +325,7 @@ def koopman(snapshots: np.ndarray, rank: int | None = None,
         x_{T+s} = x_T + U Σ_{j=1..s} K̃ʲ (Uᵀ ΔX_{T−1})
     (steps=np.inf → the fixed point x* = x_T + U K̃(I−K̃)⁻¹ Uᵀ ΔX_{T−1}).
 
-    HONEST LIMITS: the rank cutoff (singular values below rtol·σ₁ dropped) is
+    Notes: the rank cutoff (singular values below rtol·σ₁ dropped) is
     REPORTED via r — a hard low-rank truncation, not a free lunch; short or
     noisy data make K̃ a least-squares fit, not the true propagator; continuous
     frequencies follow as log(λ)/Δt with the usual aliasing caveats.
@@ -381,7 +381,7 @@ def shadow_rom(snapshots: np.ndarray, rank: int = 2) -> tuple:
     modes extended by their least-squares LINEAR trend, A's held at the
     nearest sample — exact for pure translation).
 
-    HONEST LIMITS: the lift is made for transport (fronts, solitons, waves of
+    Notes: the lift is made for transport (fronts, solitons, waves of
     slowly varying shape).  The time-unwrap of the phase needs |k·c·Δt| < π
     per step for every mode carrying energy; modes with near-zero modulus
     carry meaningless phase — Φ is truncated in the modulus-weighted norm so

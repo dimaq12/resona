@@ -173,7 +173,7 @@ def beta_spectrum(E0: float, Emax: float, mu1, mu2, N: int,
     2-moment Beta misses a deterministic, class-specific edge profile; it is
     read once off the reference, C = (λ_ref − Beta_ref)/span_ref, and added
     back, λ̂ = Beta + span·C.  Default None: unchanged.
-    HONEST: a calibration, not a law — it helps exactly as much as the
+    Note: a calibration, not a law — it helps exactly as much as the
     reference shares the target's spectral class; an unrelated ref can hurt.
 
     ``ref=(lam_D1, lam_D2)`` — two EXACT spectra of the same model at smaller
@@ -189,7 +189,7 @@ def beta_spectrum(E0: float, Emax: float, mu1, mu2, N: int,
     β=1e4 0.012 → 0.002%, β=1e5 0.115 → 0.074% (the 2.5 in γ was set on
     these four); held out — 10 further systems/sizes (TFIM 7,9→11 and
     periodic, TB2D 12,24→48, other oscillators, 1D Anderson, random-regular
-    graph, an XXZ-type chain): 9 wins, 1 tie, no loss.  HONEST: a
+    graph, an XXZ-type chain): 9 wins, 1 tie, no loss.  Note: a
     finite-size heuristic, not a theorem — check it once on a size you can
     diagonalize.
     """

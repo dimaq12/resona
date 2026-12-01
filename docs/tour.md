@@ -90,7 +90,7 @@ U = rng.standard_normal((2000, 8))
 low  = resona.of(lambda v: U @ (U.T @ v), 2000)   # secretly rank-8
 print(low.effective_rank())           # ≈ 8   → cheap
 print(s.effective_rank())             # ≈ 1000 → genuinely full
-print(s.condition())                  # κ = λmax/λmin (honest LOWER bound)
+print(s.condition())                  # κ = λmax/λmin (a LOWER bound)
 ```
 
 🎓 Φ₁ = (Σλ)²/Σλ² — the participation ratio, the dial of the Extraction Law
@@ -120,7 +120,7 @@ m = s.boxplus(t2, order=4)            # measure-level: no joint matvec at all
 `κₙ(A⊞B)=κₙ(A)+κₙ(B)` (Voiculescu/Speicher). Exact iff A, B are *free* —
 test it: `free.freeness_defect` (≈0 free, O(1) correlated). The R-transform
 `s.r(w)` linearizes ⊞ the way log linearizes convolution — "the Cole–Hopf of
-free probability" (this library's framing; calibrated in `NOVELTY.md`).
+free probability".
 `examples/spectral_phenomena/free_probability.py`.
 
 ---
@@ -188,7 +188,7 @@ print(resona.of(mv_synth, 300).extreme())                       # plays as order
 🎓 The inverse spectral problem (Stieltjes): measure → Jacobi operator;
 eigenvalues match the order to ~1e-14 (`examples/spectral_phenomena/operator_synthesis.py`,
 which also closes the gap live with the free-heat knob `s.flow`/`s.shock_time`).
-Honest limit: you get the tridiagonal *representative* — a measure does not fix
+Note: you get the tridiagonal *representative* — a measure does not fix
 the eigenbasis (Horn: cross-moments are discarded information).
 
 ---
@@ -213,7 +213,7 @@ print(q, dps, r)   # r ≈ ε^{1/3} = 0.01 — FOUR orders above ε: the spectru
 
 🎓 ε^{1/q} bloom of an order-q Jordan block (exact, tested q=2…5); the Arnold
 A_{q−1} catastrophe costs 16/q digits and `dps = q·target` recovers them on
-exact data — and *nothing* recovers them on rounded data (stated honestly).
+exact data — and *nothing* recovers them on rounded data (stated in its docstring).
 GMRES follows the pseudospectrum, not the spectrum:
 `examples/spectral_phenomena/nonnormal_convergence.py` — same spectrum, 14
 iterations vs a stall. Guide: [precision-and-defects](precision-and-defects.md).
@@ -257,7 +257,7 @@ regimes you are in — and the fourth is a wall no trick removes.
 | defect-bound | bloom ≫ ε / cluster q > 1 | pay precision ONLY on the q-core |
 | genuine wall | Φ₁ ~ N, rank grows, no charges | no shortcut exists — and you know it *now* |
 
-🎓 `examples/quantum/shor_wall.py` is the honest exhibit: `aˣ mod N` has no
+🎓 `examples/quantum/shor_wall.py` is the exhibit: `aˣ mod N` has no
 lift-rank saturation — the dial reads "wall", which is *why* factoring needs
 Shor. The library never claims to break it; it claims to *price* it.
 
@@ -267,7 +267,7 @@ Shor. The library never claims to break it; it claims to *price* it.
 
 - **[Cookbook](README.md)** — "I want to…" recipes, one line each.
 - **[What's new in 4.0](../COOKBOOK.md)** — the 4.0 instruments, each with a
-  measured number and its honest limit: `Cloud.certify` (drop Arnoldi ghosts,
+  measured number and its limit: `Cloud.certify` (drop Arnoldi ghosts,
   zero matvecs), `shock_time(caustic=True)`, `hard_points(E=None | "auto")`,
   `lift.shadow_rom` / `koopman(affine=True)`, `wkernel.hessian`, `cost.mp_rank`,
   `cost.weyl_exponent`, `free.order_matrix`, `defect.defect_phase`.  All twelve

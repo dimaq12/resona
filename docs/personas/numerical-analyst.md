@@ -19,7 +19,7 @@ New in 4.0:
 
 | task | call |
 |---|---|
-| certify Arnoldi Ritz values from the Arnoldi relation | `resona.cloud(A, k=48, probes=2).certify(0.02)` — Grcar ⊕ 5 planted modes: 96 → 44 values, all 5 inside to 8.9e-15. Honest: proves θ ∈ Λ_ε(A), not eigenvalue proximity (certified points can sit 0.8 away) |
+| certify Arnoldi Ritz values from the Arnoldi relation | `resona.cloud(A, k=48, probes=2).certify(0.02)` — Grcar ⊕ 5 planted modes: 96 → 44 values, all 5 inside to 8.9e-15. Note: proves θ ∈ Λ_ε(A), not eigenvalue proximity (certified points can sit 0.8 away) |
 | complex dispersion (damping AND sign) from the BE defect | `resona.defect.defect_phase(P_n, P_2n, t, n, P_4n=P_4n)` — advection–diffusion modes \|k\| ≤ 8 to 3.6e-6; asymptotic in \|tλ\|²/n |
 | the second-order (commutator) coordinate of a splitting schedule | `resona.free.order_matrix(seq, whiten=False)` — Thue–Morse K ≡ 0: Trotter error 1.1e-7 vs ABAB 3.4e-4 at 4096 gates |
 

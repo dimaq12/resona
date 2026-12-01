@@ -13,7 +13,7 @@ mapped to five calls:
 
 Task-oriented guides: **find your task in the table, copy the recipe, follow the
 guide, read the full example.**  The root **[`COOKBOOK.md`](../COOKBOOK.md)**
-has the task → primitive → snippet recipes with measured numbers and honest
+has the task → primitive → snippet recipes with measured numbers and
 limits, including one per 4.0 instrument.  Every recipe is matrix-free unless noted — you
 supply a `matvec` (a function `v → A·v`), never a matrix.
 
@@ -126,7 +126,7 @@ Plus the **theory modules** (`wkernel`, `lift`, `beta`, `defect`, `free`,
   A complex `f` on a Hermitian H — quantum `e^{-iHt}` — stays on the default
   Lanczos path (since 3.2.0 it keeps complex `f(θ)`; measured 4.4e-16 vs `scipy` `expm`),
   which is the cheapest: ~10× faster than Arnoldi for a real start vector.
-- **Honest limits** are stated in each guide (conditioning, regularization,
+- **Limits** are stated in each guide (conditioning, regularization,
   approximation order) — resona reports the real number, never a headline.
 
 The references for full, runnable, *verified* implementations are the

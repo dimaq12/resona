@@ -111,9 +111,9 @@ python3 examples/<dir>/<name>.py
 fit a primitive (Lorenz's parameter-nonlinear Jacobian; Rayleigh-polish vs
 Richardson), the script says so instead of forcing it.
 
-**Honesty.** The underlying algorithms (SLQ, Lanczos, Arnoldi, Hutchinson,
+**Scope.** The underlying algorithms (SLQ, Lanczos, Arnoldi, Hutchinson,
 free probability, Carleman lift, length-squared sampling, Tarjan/k-core) are
-**classical** and credited in [`NOVELTY.md`](../NOVELTY.md). Several demos are
+**classical** (see [`THEORY.md`](../THEORY.md#references)). Several demos are
 physically *suggestive* rather than proofs (Maxwell, Riemann, dark matter,
 sacred constants) — each says so in its docstring and reports the **real**
 measured number, not a headline. Where a port's measured result fell short of the

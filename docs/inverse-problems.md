@@ -62,7 +62,7 @@ H = resona.wkernel.hessian(lam, V, [B1, B2])      # (N, 2, 2): ∂²λ_i/∂k_j�
 shifted by the Weyl mean B̂ of the observed upper half and rescaled to the missing
 mass.  Verified (`examples/v4_showcase.py`, act 8, discrete Sturm–Liouville
 N = 40, 12 observed modes): potential error **13.6%** vs 236% for an unshifted
-tail (17×); full rank restored.  Honest: the reference must carry more atoms than
+tail (17×); full rank restored.  Note: the reference must carry more atoms than
 the observed prefix, and the tail is only as good as its Weyl-shift model.
 
 `wkernel.hessian` is the Rayleigh–Schrödinger curvature
@@ -70,7 +70,7 @@ the observed prefix, and the tail is only as good as its Weyl-shift model.
 eigenbasis you already have — zero extra eigensolves.  Verified (act 10): at an
 avoided-crossing apex (gap Δ = 0.05) W = 0 and **H = ∓20 = ∓1/Δ** (7e-15);
 random 30×30 vs finite differences — the mixed term converges as h² (1e-3 →
-1e-5), complex Hermitian 3.6e-8.  Honest: needs simple λ_i and the FULL (N, N)
+1e-5), complex Hermitian 3.6e-8.  Note: needs simple λ_i and the FULL (N, N)
 eigenbasis.
 
 ## How it works
@@ -82,7 +82,7 @@ full eigenbasis the band of `VΛVᵀ` is read off directly (`from_eigenbasis`). 
 only eigenvalues the problem is under-determined and needs regularization
 (`wkernel.design`).
 
-## Gotchas (honest)
+## Caveats
 
 - **`from_measure` is genuinely ill-conditioned for sharp operators** — not a bug,
   the inverse spectral problem's intrinsic difficulty. Use `from_eigenbasis` if you

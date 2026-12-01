@@ -19,7 +19,7 @@ Everything else is read off the same object:
     s.cauchy(z) ; s.r(w) ; s.s(w) ; s.cumulants()   # the lifted coordinates
     s.flow(t, xs) ; s.shock_time()                  # free heat flow / disorder average
     s.levels(N)                    # whole spectrum from 4 numbers (Beta closure)
-    s.effective_rank() ; s.condition()              # the honest cost dials
+    s.effective_rank() ; s.condition()              # the cost and conditioning dials
 """
 from __future__ import annotations
 import warnings
@@ -843,7 +843,7 @@ class Spectral:
         the usual host-side Spectral (so `trace(certified=)` works as usual).
         DEVICE COVERAGE TODAY: this default path (engine="lanczos", deflate=0)
         and `apply`; `engine="kpm"` / `deflate` raise on device operators, and
-        `zoom` / `quadform` are host-only for now.  HONEST PRECISION NOTE:
+        `zoom` / `quadform` are host-only for now.  Precision note:
         float32-default backends (torch's default dtype) give SLQ only ~2–3
         significant digits; build the operator on float64 tensors for the
         usual accuracy (measured: a float64 torch matvec agrees with the numpy
@@ -960,7 +960,7 @@ class Spectral:
         m_1..m_order; with ``as_spectral=True``, the Gauss-quadrature `Spectral`
         those moments determine (Golub–Welsch: an ⌊order/2⌋-point measure that
         reproduces m_1..m_{order-1} exactly, the top moment entering only the
-        construction — the honest content of the data; its `extreme()` are
+        construction — the content the data supports; its `extreme()` are
         inner quadrature nodes, which UNDERSHOOT the true support edges).
         For the matvec-level composition use
         ``s + t`` (re-probes the actual sum — exact regardless of freeness)."""
@@ -981,7 +981,7 @@ class Spectral:
 
         ``with_err=True`` → (value, stderr): the standard error of the
         stochastic estimate, read from the scatter of the independent probes
-        (free — no extra matvecs).  The honest number, with its honest ±.
+        (free — no extra matvecs).  The estimate with its ±.
         For the PROVABLE k-truncation bracket see `trace_certified` (2.0:
         the old ``trace(certified=True)`` spelling is removed — one name
         per return shape).
@@ -1190,7 +1190,7 @@ class Spectral:
         EIGENVALUE COUNT in the window.  Polish individual nodes with
         `solve.rayleigh_polish` for machine precision.
 
-        HONEST LIMIT: the filter has a transition band of width
+        Note: the filter has a transition band of width
         ~(λmax−λmin)·π/degree around each edge — eigenvalues there enter with
         partial weight; raise `degree` to sharpen.
         """
@@ -1333,7 +1333,7 @@ def _gauss_from_moments(moments):
 
     Hankel Cholesky → three-term recurrence (α, β) → Jacobi eigh.  If the
     Hankel matrix is not numerically PD (noisy moments), the point count is
-    reduced until it is — the honest resolution the data supports.
+    reduced until it is — the resolution the data supports.
     """
     m = [1.0] + [float(x) for x in moments]
     n = len(moments) // 2
@@ -1502,7 +1502,7 @@ def grad_trace(matvec: Operator, dmatvecs: Any,
     gradient to the optimizer (wrap in torch.autograd.Function for autograd;
     the estimator itself is framework-agnostic).
 
-    HONEST NOTE: stochastic like any trace read — the SAME probes are reused
+    Note: stochastic like any trace read — the SAME probes are reused
     across parameters, so component errors are correlated (a common scale,
     harmless for descent directions); raise `probes` to tighten.
     """
@@ -1566,7 +1566,7 @@ def local_density(matvec: Operator, v: ArrayLike, xs: ArrayLike, k: int = 48,
         ρ_typ(x) = exp( mean_s ln ρ_s(x) ),
     the typical LDOS, Anderson localization's order parameter: it tracks the
     mean in an extended phase and collapses where states localize (the
-    ratio ∫ρ_typ/∫ρ_mean is the dial).  HONEST: η sets a floor — ρ_typ cannot
+    ratio ∫ρ_typ/∫ρ_mean is the dial).  Note: η sets a floor — ρ_typ cannot
     fall below the Lorentzian tails, so resolve the localized phase with η
     below the local level spacing (and k large enough to resolve it).
     """
@@ -1622,7 +1622,7 @@ def from_measure(nodes: ArrayLike, weights: ArrayLike, k: Optional[int] = None,
     the reference tail weights rescaled to the missing mass 1 − Σw.  Without
     it the recursion breaks down after M steps (rank M); an unshifted tail
     leaves an O(B) step at mode M.
-    HONEST: the completion assumes the high modes differ from H₀ by a
+    Note: the completion assumes the high modes differ from H₀ by a
     constant shift (the leading Weyl correction) — exact for the mean of q,
     blind to its higher Fourier content beyond the observed window.
     """

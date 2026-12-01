@@ -63,7 +63,7 @@ each entry verified in `tests/` and `examples/` against dense ground truth:
 | `resona.of(mv, N)` | stochastic Lanczos quadrature = Gauss quadrature of the spectral measure | moments vs dense, 35-operator suite |
 | `s + t`, `s @ t` | exact closure `(A+B)x = Ax+Bx`; at the measure level: free convolution ⊞/⊠ (Voiculescu) | extreme eig of A+B to 1e-9 |
 | `s.boxplus(t)` | `κₙ(A⊞B) = κₙ(A)+κₙ(B)` (Speicher, non-crossing partitions); `as_spectral=True` → Golub–Welsch | semicircle ⊞ semicircle exact |
-| `s.r(w)` / `s.s(w)` | R-transform (linearizes ⊞ — "its Cole–Hopf", our framing, see NOVELTY) / S-transform (⊠) | additivity to 0.5% |
+| `s.r(w)` / `s.s(w)` | R-transform (linearizes ⊞ — "its Cole–Hopf") / S-transform (⊠) | additivity to 0.5% |
 | `s.flow(t, xs)` | free heat flow = inviscid complex Burgers; `shock_time` = band merger | t_c ≈ 1 for atoms ±1 |
 | `subordination.pastur_grid` | the Pastur subordination fixed point `g = G_A(z−σ²g)` | m₂ vs Monte-Carlo |
 | `s.extreme()` | BBP transition & Tracy–Widom fluctuations live here | λ=θ+1/θ above θ_c; measured exp −0.65 (theory −⅔) |
@@ -194,19 +194,12 @@ locator) complete the self-adjoint line into the non-normal plane. With
 `wkernel.kappa_w(modes=k)` the last O(N³) on the Hermitian side is gone:
 selected-mode spectral flow is `eigsh`-cheap (820× over dense at N=4000).
 
-## Honesty
+## Numerical notes
 
-The underlying algorithms (SLQ, Lanczos, free probability, Carleman,
-Golub–Welsch) are **classical** and credited in [`NOVELTY.md`](https://github.com/dimaq12/resona/blob/main/NOVELTY.md).
-`resona`'s contribution is the **single primitive + matrix-free composition
-algebra + the built-in cost law** as one object — organized around the free
-R/S-transforms the way Fourier analysis organizes signal processing. The unifying claims (the Extraction Law, Φ₁-as-boundary) are
-research hypotheses, labelled as such; the computations are verified. Every
-estimate states its honest limit in its docstring: `condition()` is a lower
-bound, `boxplus` needs freeness, `from_measure` is ill-conditioned for atomic
-measures, `catastrophe_solve` cannot recover information float64 already
-destroyed. Stochastic reads give ~2–4 digits; machine precision is bought,
-where it matters, with `rayleigh_polish` — paying only on the defect's support.
+- `condition()` is a lower bound read from the Krylov nodes.
+- `boxplus` assumes freeness — check it with `free.freeness_defect`.
+- Stochastic reads carry an error bar (`with_err=True`), typically 2–4 digits;
+  `rayleigh_polish` refines individual eigenvalues to machine precision.
 
 ## Theory
 
@@ -214,11 +207,10 @@ The unified picture — the response measure as a conjugate pair, free
 probability (closure, the freeness boundary, the semicircle attractor), the
 defect = shock = edge identity, and the Extraction Law — is in
 [`THEORY.md`](https://github.com/dimaq12/resona/blob/main/THEORY.md), with reproducible scripts in [`theory/`](https://github.com/dimaq12/resona/tree/main/theory/).
-The claims are calibrated in [`NOVELTY.md`](https://github.com/dimaq12/resona/blob/main/NOVELTY.md); open conjectures and
-the research log **including the failures** are in [`FRONTIER.md`](https://github.com/dimaq12/resona/blob/main/FRONTIER.md).
+Open conjectures and the research log, including the failures, are in
+[`FRONTIER.md`](https://github.com/dimaq12/resona/blob/main/FRONTIER.md).
 The cost of every method is in [`COMPLEXITY.md`](https://github.com/dimaq12/resona/blob/main/COMPLEXITY.md).
 
 ## License
 
-MIT © 2026 Dmitry Sierikov. Attribution requested for the research
-contributions in `NOVELTY.md`.
+MIT © 2026 Dmitry Sierikov.  To cite resona, see [`CITATION.cff`](https://github.com/dimaq12/resona/blob/main/CITATION.cff).

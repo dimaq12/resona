@@ -1,10 +1,9 @@
 # resona — the theory
 
-Condensed companion research behind the library. The classical foundations are
-credited in [`NOVELTY.md`](NOVELTY.md); here is the unified picture, with the
-numbers from the verification scripts in [`theory/`](theory/). The unifying
-claims are **research hypotheses**, labelled as such; the computations are
-verified against ground truth.
+Condensed companion research behind the library: the unified picture, with the
+numbers from the verification scripts in [`theory/`](theory/).  The unifying
+claims are research hypotheses and are labelled as such; the computations are
+verified against ground truth.  Classical sources are listed under References.
 
 ---
 
@@ -153,7 +152,7 @@ the lift's effective rank *saturate* (apparent wall, extractable) or *grow*
 problem: low ⇒ structured / cheap / dequantizable; high ⇒ genuine frontier,
 including the classical↔quantum boundary. Demonstrated: low-rank quantum speedup
 dequantizes by sampling (dimension-independent); `aˣ mod N` reads as structureless
-(`Φ₁` high) — Shor's wall, marked honestly by our own dial.
+(`Φ₁` high) — Shor's wall, marked by the same dial.
 
 ## 6. The non-Hermitian extension (by hermitization)
 
@@ -210,9 +209,14 @@ cd theory && python3 free_prob_bridge.py   # etc.
 
 ---
 
-*The classical theorems are the field's (Voiculescu, Speicher, Biane; Golub–
-Meurant, Ubaru–Saad; Tang; Haagerup–Larsen for the Brown measure; biorthogonal /
-non-Hermitian perturbation theory for `∂λ`). The cross-field synthesis — the
-response measure as a conjugate pair, the defect=shock=edge identity, the
-Extraction Law, and Φ₁ as the dial — is the research contribution, offered openly.
-See `NOVELTY.md`.*
+## References
+
+- D. Voiculescu, "Addition of certain non-commuting random variables", *J. Funct. Anal.* 66 (1986); "Multiplication of certain non-commuting random variables", *J. Operator Theory* 18 (1987).
+- R. Speicher, "Multiplicative functions on the lattice of non-crossing partitions and free convolution", *Math. Ann.* 298 (1994).
+- P. Biane, "On the free convolution with a semi-circular distribution", *Indiana Univ. Math. J.* 46 (1997); "Processes with free increments", *Math. Z.* 227 (1998).
+- G. H. Golub and G. Meurant, *Matrices, Moments and Quadrature with Applications*, Princeton (2009).
+- S. Ubaru, J. Chen and Y. Saad, "Fast estimation of tr(f(A)) via stochastic Lanczos quadrature", *SIAM J. Matrix Anal. Appl.* 38 (2017).
+- U. Haagerup and F. Larsen, "Brown's spectral distribution measure for R-diagonal elements in finite von Neumann algebras", *J. Funct. Anal.* 176 (2000).
+- S. T. Belinschi and H. Bercovici, "A new approach to subordination results in free probability", *J. Anal. Math.* 101 (2007).
+- O. Ledoit and S. Péché, "Eigenvectors of some large sample covariance matrix ensembles", *Probab. Theory Relat. Fields* 151 (2011).
+- J. Bun, J.-P. Bouchaud and M. Potters, "Cleaning large correlation matrices: tools from random matrix theory", *Phys. Rep.* 666 (2017).

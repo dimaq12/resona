@@ -41,8 +41,8 @@ structure, so there is no classical harvest — and our own dial says so.
 ## Honesty
 
 - These are **classical** algorithms (stochastic Lanczos quadrature, Hutchinson,
-  CG, Gottesman–Knill stabilizer simulation, length-squared sampling) — all
-  classical, credited in the repo's [`NOVELTY.md`](../../NOVELTY.md). The
+  CG, Gottesman–Knill stabilizer simulation, length-squared sampling); sources
+  are listed in [`THEORY.md`](../../THEORY.md#references). The
   contribution is the **unifying lens**: that Φ₁ decides redundant-vs-genuine, and
   that resona measures it.
 - We beat **exactly the low-Φ₁ class** (low-rank linear algebra, Clifford

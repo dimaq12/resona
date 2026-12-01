@@ -115,7 +115,7 @@ def rmt_class(eigenvalues: Sequence, deg: int = 8) -> tuple[str, float]:
 
     Unfolds internally (smooth empirical CDF → the local density flattened).
 
-    HONEST CAVEATS.  (1) needs an UNFOLDABLE spectrum — a single smooth density;
+    Caveats.  (1) needs an UNFOLDABLE spectrum — a single smooth density;
     a multi-band / multi-sector spectrum must be split first (the same trap as
     `level_spacing_ratio` — resolve symmetry sectors).  (2) R4 is a POSITIVELY-BIASED
     rigidity proxy, not a β-on-the-nose readout — trust the class, not the decimals.
@@ -160,7 +160,7 @@ def weyl_exponent(eigenvalues: Sequence, k: float = 2.0,
                   the index).  Fractional indices N/k^j are linearly interpolated.
     Returns (alpha, invariant): α and the raw CR_k (or the ratio λ_{N/k}/λ_N).
 
-    HONEST: an ASYMPTOTIC read — sub-leading Weyl terms (c₁ n^β, β < α) bias it
+    Note: an ASYMPTOTIC read — sub-leading Weyl terms (c₁ n^β, β < α) bias it
     at finite N as (N/k³)^{β−α}; use the largest k³ ≪ N the data allow.
     """
     lam = np.asarray(eigenvalues, float)
@@ -219,7 +219,7 @@ def mp_rank(A, N: int | None = None, probes: int = 32, rtol: float = 1e-8,
 
     Returns (sketch_rank, effective_rank).
 
-    HONEST: the effective rank is a PARTICIPATION ratio — it equals the true
+    Note: the effective rank is a PARTICIPATION ratio — it equals the true
     rank only for a flat nonzero spectrum; decaying spectra read lower (that
     is what it measures).  It is a ratio of noisy estimates: raise `probes`
     for a tighter read.

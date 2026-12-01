@@ -68,7 +68,7 @@ future = predict_at(n_times + 30)
 ```
 
 Verified (`examples/v4_showcase.py`, act 1, travelling sech², 256 × 120): rank 2
-**4.8e-15**, forecast +30 steps **9.7e-15**; POD rank 2: **87%**.  Honest: built
+**4.8e-15**, forecast +30 steps **9.7e-15**; POD rank 2: **87%**.  Note: built
 for transport — on a diffusing field it ties POD (5.8% vs 5.9%).
 
 **Affine iteration → fixed point (`koopman(affine=True)`).**  DMD on increments:
@@ -92,7 +92,7 @@ monomials**: Cole–Hopf (analysis), Carleman/Koopman (dynamics), R/S-transform
 when an associated rank saturates — see
 [measuring-difficulty](measuring-difficulty.md).
 
-## Gotchas (honest)
+## Caveats
 
 - **Carleman is a truncation** for general polynomial ODEs — use it as a
   small-step integrator (re-lift each step); valid for bounded trajectories.
@@ -110,7 +110,7 @@ charges, comm_norms = resona.lift.conserved_charge(H, basis)
 
 A lift exists ⟺ enough conserved charges.  The commutator-Gram search FINDS
 them with no prior knowledge (energy, total Z, free-fermion bilinears for an
-integrable chain) and honestly returns none beyond H for a chaotic one.
+integrable chain) and returns none beyond H for a chaotic one.
 Heavy tool: it forms `[H, O_a]` — `O(|basis|·dim²)`; see
 [`examples/quantum/integrability_detector.py`](../examples/quantum/integrability_detector.py).
 

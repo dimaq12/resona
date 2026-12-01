@@ -77,7 +77,7 @@ def hessian(eigvals, eigvecs, perturbations: Sequence, modes=None,
                        or a sequence of indices.
     Returns (m, M, M), symmetric in (j, l).
 
-    HONEST: second-order theory needs λ_i SIMPLE; pairs closer than
+    Note: second-order theory needs λ_i SIMPLE; pairs closer than
     `gap_tol` are dropped from the sum (degenerate perturbation theory is a
     different object), so H is meaningless for a degenerate λ_i.
     """
@@ -176,7 +176,7 @@ def track(A0, perturbations: Sequence, path, steps: int = 1,
     Returns (lams, V): lams[(T, m)] — eigenvalues along the path in CONSISTENT
     order (m = N for 'all', else |modes|); V — eigenvectors at the final point.
 
-    HONEST LIMITS: 'all' is dense (one eigh per midpoint — ~100× more accurate
+    Notes: 'all' is dense (one eigh per midpoint — ~100× more accurate
     than frozen-W per eigh, 44–302× fewer eigh than finite-difference); frozen-W
     error grows as C_H·‖dk‖² between refreshes (Theorem E) — `kappa_w` is that dial.
     """
@@ -328,7 +328,7 @@ def kappa_w(A0, perturbations: Sequence, k0, eps: float = 1e-5, probes: int = 8,
                (only matvecs — for SPARSE A0/B this is O(N·k), measured 9×→1913×
                vs dense at N=1k→8k with rel.err ~1e-9 on the same block);
         k<0  → the TOP-|k| modes.
-    HONEST: modes=k reads κ_W of the SELECTED block — the right scope when you
+    Note: modes=k reads κ_W of the SELECTED block — the right scope when you
     design/track only those modes — NOT the full-spectrum κ_W (a different number).
     The matrix-free win is real only for sparse/structured A0,B (cheap matvec);
     on a dense A0 `eigsh` still avoids the full spectrum but pays a denser solve.

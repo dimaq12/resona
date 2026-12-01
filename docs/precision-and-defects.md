@@ -30,7 +30,7 @@ predictor — see
 same spectrum `[1,2]`, normal converges in 14 iterations, non-normal stalls for
 thousands.
 
-**Honest limit.** With a matvec, `σ_min` is itself a Lanczos estimate; near a
+**Note.** With a matvec, `σ_min` is itself a Lanczos estimate; near a
 deep defect it is ill-conditioned — that *is* the phenomenon.  Report the
 resolution, never a headline.
 
@@ -47,7 +47,7 @@ roots, q, dps, naive = resona.solve.catastrophe_solve(coeffs)
 # q=3 detected → 60 dps spent → 16 digits where np.roots returns ~5
 ```
 
-**Honest limit.** This fixes **algorithm** loss on an **exact** problem.  If the
+**Note.** This fixes **algorithm** loss on an **exact** problem.  If the
 coefficients are only known to float64, the cluster's conditioning `a^{-(q-1)}`
 has already destroyed the information — *no method* recovers it (the tool then
 returns a partial result; compare against `naive`).  It does not beat
@@ -92,14 +92,14 @@ s_star, prof = resona.defect.hard_points(lambda s: H0 + np.exp(s) * X, np.log(gs
   `|h_{m+1,m}|·|e_mᵀy|/(‖y‖‖H_m‖_F)` (the Arnoldi relation — no matvecs) is below
   `tol`.  Verified (act 3, Grcar(200) ⊕ 5 planted modes): **96 → 44** values, all
   5 planted modes inside to **8.9e-15**; residual identity vs explicit
-  `‖(A−θ)u‖` to 2e-15.  Honest: a small residual proves θ ∈ Λ_ε(A), **not**
+  `‖(A−θ)u‖` to 2e-15.  Note: a small residual proves θ ∈ Λ_ε(A), **not**
   closeness to an eigenvalue — on a strongly non-normal A certified points can
   sit 0.8 away.
 - **`defect_phase`** reads the full complex mode eigenvalue from backward-Euler
   amplitudes, `(P̂_n − P̂_2n)/P̂_2n = (t²/4n) λ² + O(n⁻²)` — damping AND signed
   dispersion, where `generator_read`'s |D_n| is blind to the sign.  Verified
   (act 7, advection–diffusion, n = 2048): modes |k| ≤ 8 to **3.6e-6**
-  (k = ±3 → 0.45 ± 2.40i).  Honest: asymptotic in |tλ|²/n.
+  (k = ±3 → 0.45 ± 2.40i).  Note: asymptotic in |tλ|²/n.
 - **`hard_points(E=None | "auto")`** — when you do not know the energy.
   `E="auto"` runs the resolvent scan at the barycentre Tr H/N (exact for a
   matrix, a Hutchinson estimate for a matvec); `E=None` is the blind read — per
@@ -107,6 +107,6 @@ s_star, prof = resona.defect.hard_points(lambda s: H0 + np.exp(s) * X, np.log(gs
   Verified (act 12): SSH shifted by an unknown μ = 3.7 — E = 0 → k* = −0.60,
   **E = "auto" → k* = 0.00** (contrast 340), E = None → k* = −0.02 with contrast
   1.2; periodic TFIM L = 10, E = None: scan in ln g → g* = 1.02, in g → 0.90
-  (finite-size drift), no-transition control 4.3× lower.  Honest: Ω₂ is global —
+  (finite-size drift), no-transition control 4.3× lower.  Note: Ω₂ is global —
   it reads many-body reshaping, barely a single gap closing; "auto" assumes the
   closing is at the band centre.

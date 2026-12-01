@@ -1,5 +1,5 @@
 """
-resona.cloud — the non-Hermitian probe: a complex Ritz CLOUD, honestly.
+resona.cloud — the non-Hermitian probe: a complex Ritz CLOUD.
 
 THE WARNING COMES FIRST.  For a non-normal operator, Ritz values are NOT
 eigenvalue estimates in the Hermitian sense: they live in the numerical range
@@ -76,7 +76,7 @@ class Cloud:
     `residuals` (when built by `cloud`) are the exact relative Ritz residuals
     ‖(A − θ_j I) u_j‖ / ‖H_m‖_F, free from the Arnoldi relation.  A residual r
     PROVES θ_j ∈ Λ_ε(A) with ε = r·‖H_m‖_F (the ε-pseudospectrum) — small for
-    converged eigenvalues, O(1) for numerical-range ghosts.  HONEST: for a
+    converged eigenvalues, O(1) for numerical-range ghosts.  Note: for a
     strongly non-normal A a tiny residual certifies pseudospectral membership,
     not closeness to an eigenvalue (the ε^{1/q} bloom of a defect)."""
 

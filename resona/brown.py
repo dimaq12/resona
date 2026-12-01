@@ -3,7 +3,7 @@ resona.brown — the COMPOSE / plane-READ verb for the non-Hermitian corner: the
 BROWN MEASURE (Haagerup–Larsen / Girko).
 
 `cloud` (resona.cloud) gives the Arnoldi Ritz cloud of a non-normal operator —
-honestly labelled as an UNRELIABLE read (the Ritz values sit in the numerical
+labelled as an UNRELIABLE read (the Ritz values sit in the numerical
 range, not on the spectrum; the gap IS the pseudospectrum).  This module gives
 the RELIABLE 2-D law that the cloud only hints at: the BROWN MEASURE μ_A, the
 right notion of "eigenvalue distribution in the complex plane" for a
@@ -51,15 +51,14 @@ so log σ is singular and the SLQ estimate is ill-conditioned.  We optionally
 compute  S_η(z) = (1/2N) Tr log( (A−z)*(A−z) + η² ); η = 0 is the bare
 log-potential.  The η used is reported by the caller.
 
-HONEST (the hard rule).  The Brown measure equals the empirical eigenvalue
+Scope.  The Brown measure equals the empirical eigenvalue
 distribution of A only under conditions; for a non-normal A the eigenvalues are
 pseudospectrally UNSTABLE (a tiny perturbation moves them a lot), so eig(A) is
 itself an unreliable "ground truth".  μ_A is the STABLE object.  The SLQ
 Tr(log) is a STOCHASTIC estimate — never exact — and log is ill-conditioned
 exactly at the σ_min → 0 ridge (on supp μ_A), where more probes / Lanczos steps
-(and an η) are needed.  This module reports numbers, not headlines, and uses the
-CIRCULAR LAW (where the law is clean and analytically known) as the primary
-check.
+(and an η) are needed.  The CIRCULAR LAW (clean and analytically known) is the
+primary check.
 """
 from __future__ import annotations
 
@@ -158,7 +157,7 @@ def log_potential(A, z, N: int | None = None, rmatvec=None, k: int = 64,
 
     Returns S(z) (float for scalar z, ndarray matching z otherwise).
 
-    HONEST: the SLQ path is STOCHASTIC (a Hutchinson/Lanczos-quadrature estimate
+    Note: the SLQ path is STOCHASTIC (a Hutchinson/Lanczos-quadrature estimate
     of Tr log), and log is ill-conditioned where σ_min(A−z) → 0 — i.e. ON the
     support of the Brown measure.  Raise `probes`/`k`/`eta` there; the exact
     path is the per-z dense ground truth.
@@ -281,12 +280,12 @@ def brown_measure(A, N: int | None = None, grid=(-1.6, 1.6, -1.6, 1.6, 41),
         'S'      — the log-potential on the grid;
         'mu'     — μ_A density (clipped ≥ 0; the raw Laplacian can dip slightly
                    negative from SLQ noise / discretization — that dip is the
-                   honest error bar, not a measure);
+                   an error bar, not a measure);
         'mu_raw' — the unclipped Laplacian (1/2π)ΔS, for diagnostics;
         'mass'   — ∫ mu dx dy over the grid (≈ 1 if the support is inside the
                    box; < 1 means the box clipped the support).
 
-    HONEST: μ_A is the STABLE eigenvalue law; for a non-normal A the dense
+    Note: μ_A is the STABLE eigenvalue law; for a non-normal A the dense
     eig(A) is pseudospectrally unstable and is NOT a trustworthy ground truth.
     The SLQ S(z) is stochastic and log-singular on supp μ_A — read `mu` as a
     density estimate with the noise its own caveat.  Use the circular law as the
@@ -455,7 +454,7 @@ def brown_boxplus(A, B, N: int | None = None, grid=(-2.2, 2.2, -2.2, 2.2, 21),
 
     Returns the same dict as `brown_measure`.
 
-    HONEST STATUS — see the module report.  The σ→0 ridge log-integral is
+    The σ→0 ridge log-integral is
     regularised at `sigma_floor` and the DOS is η-broadened at `eta_free`; both
     bias S a little.  This is a sanity-level free-sum read, not a sharp law.
     """

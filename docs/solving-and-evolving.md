@@ -57,7 +57,7 @@ the matrix-function counterpart of `of`: same Krylov machinery, different readou
 - **`thermal.correlator`** builds one Lanczos basis per vector for the whole time
   grid, but only if the a-posteriori Krylov error is < 1e-12 at every t; otherwise
   it steps as before.  L = 8, t ≤ 5 (51 points): 10.9 → 0.16 s, 8e-15 apart.
-  Honest: at t ≤ 20 the k = 64 basis fails the check and the stepping path runs
+  Note: at t ≤ 20 the k = 64 basis fails the check and the stepping path runs
   (no speedup there).
 
 ## Nonlinear PDEs
@@ -67,7 +67,7 @@ evolve with `apply`.  Viscous Burgers → (Cole–Hopf) → heat equation; a pol
 ODE → (Carleman) → a linear system.  See [lifting-nonlinear](lifting-nonlinear.md)
 and [`examples/nonlinear_pde.py`](../examples/nonlinear_pde.py).
 
-## Gotchas (honest)
+## Caveats
 
 - **Conditioning sets `k`.** `A⁻¹·b` on an ill-conditioned A needs more steps
   (like CG); near a singularity the cost diverges — see
