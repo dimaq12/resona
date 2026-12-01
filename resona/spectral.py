@@ -471,9 +471,9 @@ def _lanczos_block_xp(matvec, V0, k, xp):
         a_j = xp.colsum(Q * W)
         al[:, j] = np.where(active, a_j, al[:, j])
         W = W - xp.asarray(a_j, like=V0) * Q
-        for i in range(p):                       # reorth against each probe's
-            Vi = Vd[i, :j + 1, :]                # OWN basis (contiguous rows)
-            W[:, i] = W[:, i] - Vi.T @ (Vi @ W[:, i])
+        Vj = Vd[:, :j + 1, :]                    # reorth against each probe's OWN basis,
+        c = Vj.conj() @ W.T[:, :, None]          # all probes in two batched matmuls
+        W = W - (Vj.swapaxes(1, 2) @ c)[..., 0].T  # (2 kernels per step instead of 2p)
         if j < k - 1:
             nb = xp.colnorms(W)
             newly_done = active & (nb < 1e-12)
