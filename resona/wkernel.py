@@ -54,7 +54,7 @@ def _match(V, Vm):
 
 
 def hessian(eigvals, eigvecs, perturbations: Sequence, modes=None,
-            gap_tol: float = 1e-12) -> np.ndarray:
+            gap_tol: float = 1e-12, A0=None, tol: float = 1e-12) -> np.ndarray:
     """H[i,j,l] = ∂²λ_i/∂k_j∂k_l — the SECOND-order spectral Jacobian
     (Rayleigh–Schrödinger), from the eigenbasis you already have:
 
@@ -66,7 +66,12 @@ def hessian(eigvals, eigvecs, perturbations: Sequence, modes=None,
     one product Vᴴ B_j V per perturbation.
 
     eigvals, eigvecs : the FULL eigen-decomposition of A₀ (N values, N×N) —
-                       the sum runs over every p ≠ i.
+                       the sum runs over every p ≠ i;  OR only the selected
+                       m < N eigenpairs (N×m) together with ``A0`` (matrix,
+                       sparse, LinearOperator or matvec callable): then each
+                       first-order response is ONE Sternheimer solve
+                       (I−P)(A₀−λ_i)(I−P) δv = −(I−P) B_l v_i  (MINRES, `tol`),
+                       H[i,j,l] = 2 Re ⟨v_i|B_j|δv⟩ — matrix-free, no O(N³).
     perturbations    : the B_j (dense/sparse matrices or matvec callables), Hermitian.
     modes            : which i to return — None (all), an int m (the first m),
                        or a sequence of indices.
@@ -81,8 +86,12 @@ def hessian(eigvals, eigvecs, perturbations: Sequence, modes=None,
     if not np.issubdtype(V.dtype, np.inexact):
         V = V.astype(float)
     N = len(lam)
+    if V.ndim == 2 and V.shape[1] == N and V.shape[0] > N:
+        if A0 is None:
+            raise ValueError("hessian with a partial eigenbasis (N×m) needs A0 for the Sternheimer solves")
+        return _hessian_sternheimer(lam, V, list(perturbations), modes, gap_tol, A0, tol)
     if V.shape != (N, N):
-        raise ValueError("hessian needs the FULL eigenbasis: eigvecs of shape (N, N)")
+        raise ValueError("hessian needs the FULL eigenbasis (N×N), or N×m eigenvectors plus A0")
     idx = (np.arange(N) if modes is None else
            np.arange(min(int(modes), N)) if np.ndim(modes) == 0 else np.asarray(modes, int))
     Bs = list(perturbations)
@@ -97,6 +106,33 @@ def hessian(eigvals, eigvecs, perturbations: Sequence, modes=None,
     inv = np.zeros_like(d)
     np.divide(1.0, d, out=inv, where=np.abs(d) > gap_tol)
     return 2.0 * np.real(np.einsum('jip,lip,ip->ijl', Mj, Mj.conj(), inv))
+
+
+def _hessian_sternheimer(lam, V, Bs, modes, gap_tol, A0, tol):
+    """Second-order Jacobian from m < N eigenpairs: Dalgarno–Lewis / Sternheimer."""
+    from scipy.sparse.linalg import LinearOperator, minres
+    n, m = V.shape
+    idx = (np.arange(m) if modes is None else
+           np.arange(min(int(modes), m)) if np.ndim(modes) == 0 else np.asarray(modes, int))
+    A = A0 if callable(A0) and not hasattr(A0, "shape") else (lambda x, M=A0: M @ x)
+    Bmv = [B if callable(B) and not hasattr(B, "shape") else (lambda x, M=B: M @ x) for B in Bs]
+    cplx = np.iscomplexobj(V)
+    H = np.empty((len(idx), len(Bs), len(Bs)))
+    for r, i in enumerate(idx):
+        Q = V[:, np.abs(lam - lam[i]) <= max(gap_tol, 0.0) + 0.0]       # P_i: the (near-)degenerate block
+        proj = lambda x: x - Q @ (Q.conj().T @ x)
+        op = LinearOperator((n, n), dtype=complex if cplx else float,
+                            matvec=lambda x: proj(np.asarray(A(proj(x))) - lam[i] * proj(x)))
+        vi = V[:, i]
+        BV = [np.asarray(Bl(vi)) for Bl in Bmv]
+        dv = []
+        for l in range(len(Bs)):
+            x, info = minres(op, -proj(BV[l]), rtol=tol, maxiter=10 * n)
+            dv.append(proj(x))
+        for j in range(len(Bs)):
+            for l in range(len(Bs)):
+                H[r, j, l] = 2.0 * np.real(np.vdot(BV[j], dv[l]))   # ⟨v_i|B_j|δv_l⟩ (B_j Hermitian)
+    return H
 
 
 def design(W, target_shift, reg: float = 0.0, rcond: float | None = None) -> np.ndarray:

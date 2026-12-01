@@ -59,3 +59,20 @@ def test_wkernel_hessian_vs_finite_differences():
     assert np.allclose(wkernel.wkernel(V2, [B]).ravel(), 0.0, atol=1e-15)
     assert np.allclose(wkernel.hessian(l2, V2, [B]).ravel(), [-20.0, 20.0], rtol=1e-12)
     assert wkernel.hessian(lam, V, [B1], modes=[3, 7]).shape == (2, 1, 1)
+
+
+def test_hessian_sternheimer_partial_basis_matches_dense():
+    """N×m eigenvectors + A0: one MINRES (Sternheimer) solve per (mode, perturbation)
+    reproduces the full-basis Rayleigh–Schrödinger Hessian without any O(N³) step."""
+    import numpy as np, scipy.sparse as sp
+    from scipy.sparse.linalg import eigsh
+    from resona import wkernel
+    rng = np.random.default_rng(0); N = 600
+    A0 = sp.diags([np.linspace(0, 4, N) + 0.3 * rng.standard_normal(N), -np.ones(N - 1), -np.ones(N - 1)],
+                  [0, 1, -1], format="csr")
+    Bs = [sp.diags([rng.standard_normal(N)], [0], format="csr") for _ in range(3)]
+    lam, V = np.linalg.eigh(A0.toarray())
+    Hd = wkernel.hessian(lam, V, Bs, modes=2)
+    lm, Vm = eigsh(A0, k=2, which="SA"); o = np.argsort(lm)
+    Hs = wkernel.hessian(lm[o], Vm[:, o], Bs, A0=A0)
+    assert np.abs(Hd - Hs).max() <= 1e-9 * np.abs(Hd).max()
