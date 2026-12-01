@@ -189,46 +189,71 @@ def weyl_exponent(eigenvalues: Sequence, k: float = 2.0,
 
 
 def mp_rank(A, N: int | None = None, probes: int = 32, rtol: float = 1e-8,
-            seed: int = 0) -> tuple[float, float]:
-    """Rank of a (possibly non-symmetric) operator from `probes` matvecs: a
-    Gaussian sketch Y = A·G (G ∈ R^{N×p}), two reads.
+            seed: int = 0, gram: bool = False) -> tuple[float, float]:
+    """Rank of an operator — or of a DATA matrix — from `probes` sketch
+    products: a Gaussian sketch Y = A·G (G ∈ R^{n×p}), two reads.
 
     1. sketch rank — #singular values of Y above rtol·σ₁.  When rank(A) < p
        this IS rank(A) (with probability 1); when rank(A) ≥ p it saturates at
        p (read it as "≥ p").
-    2. effective rank — the participation ratio (Tr B)²/Tr B² of B = A Aᵀ,
-       estimated WITHOUT the sketch's Marchenko–Pastur bias: the naive
-       ‖Y‖⁴_F/‖YᵀY‖²_F inflates Tr B² by the diagonal self-contractions
-       E(gᵀBg)² = (Tr B)² + 2 Tr B² (it reads ~p/(1+…) instead of the rank);
-       the U-statistics over DISTINCT probe pairs i≠j,
-           Tr B²  ≈ mean_{i≠j} (g_iᵀ B g_j)²,   (Tr B)² ≈ mean_{i≠j} (g_iᵀBg_i)(g_jᵀBg_j),
+    2. effective rank — the participation ratio (Tr B)²/Tr B² of B = AᴴA
+       (same non-zero spectrum as A Aᴴ), estimated WITHOUT the sketch's
+       Marchenko–Pastur bias: the naive ‖Y‖⁴_F/‖YᴴY‖²_F inflates Tr B² by the
+       diagonal self-contractions E(gᵀBg)² = (Tr B)² + 2 Tr B²; the
+       U-statistics over DISTINCT probe pairs i≠j,
+           Tr B²  ≈ mean_{i≠j} |g_iᵀ B g_j|²,   (Tr B)² ≈ mean_{i≠j} (g_iᵀBg_i)(g_jᵀBg_j),
        are unbiased, so the ratio is consistent.
+
+    A may be
+      * a square operator (matvec / LinearOperator / sparse / dense), as before;
+      * a RECTANGULAR 2-D array or sparse matrix X (m×n, m ≠ n) — e.g. a
+        sub-patch data matrix: the read is the effective rank of the
+        covariance XᴴX, sketched from the smaller side (min(m, n) columns of G);
+      * with ``gram=True``: an already-formed PSD Gram / covariance C (square)
+        — the read is (Tr C)²/Tr C² via the quadratic forms gᵢᵀCgⱼ, NOT the
+        participation ratio of C² that the default (operator) reading gives.
+        ``mp_rank(X)`` and ``mp_rank(XᴴX, gram=True)`` read the same quantity.
 
     Returns (sketch_rank, effective_rank).
 
     HONEST: the effective rank is a PARTICIPATION ratio — it equals the true
-    rank only for a flat nonzero singular spectrum; decaying singular values
-    read lower (that is what it measures).  It is a ratio of noisy estimates:
-    raise `probes` for a tighter read.
+    rank only for a flat nonzero spectrum; decaying spectra read lower (that
+    is what it measures).  It is a ratio of noisy estimates: raise `probes`
+    for a tighter read.
     """
     from .spectral import _as_operator, _supports_block
-    matvec, n = _as_operator(A, N)
     p = int(probes)
     if p < 2:
         raise ValueError("mp_rank needs probes ≥ 2 (the U-statistic uses distinct pairs)")
-    G = np.random.default_rng(seed).standard_normal((n, p))
-    Y = (np.asarray(matvec(G)) if _supports_block(matvec, n)
-         else np.column_stack([np.asarray(matvec(G[:, j])) for j in range(p)]))
+    rng = np.random.default_rng(seed)
+    shape = getattr(A, "shape", None)
+    rect = shape is not None and len(shape) == 2 and shape[0] != shape[1] and not callable(A)
+    if rect:
+        if gram:
+            raise ValueError("gram=True expects a square PSD Gram/covariance matrix")
+        m, n = int(shape[0]), int(shape[1])
+        X = A if hasattr(A, "tocsr") else np.asarray(A)
+        if n <= m:                                   # sketch the column side: B = XᴴX
+            Y = np.asarray(X @ rng.standard_normal((n, p)))
+        else:                                        # sketch the row side: X Xᴴ, same spectrum
+            Y = np.asarray(X.conj().T @ rng.standard_normal((m, p)))
+        dim = min(m, n)
+        Gm = Y.conj().T @ Y
+    else:
+        matvec, dim = _as_operator(A, N)
+        G = rng.standard_normal((dim, p))
+        Y = (np.asarray(matvec(G)) if _supports_block(matvec, dim)
+             else np.column_stack([np.asarray(matvec(G[:, j])) for j in range(p)]))
+        Gm = (G.T @ Y) if gram else (Y.conj().T @ Y)  # (gᵢᵀ C gⱼ)  vs  (gᵢᵀ AᴴA gⱼ)
     sv = np.linalg.svd(Y, compute_uv=False)
     if sv.size == 0 or sv[0] == 0.0:
         return 0.0, 0.0
     sketch = float(np.sum(sv > rtol * sv[0]))
-    Gm = Y.conj().T @ Y                          # (g_iᵀ B g_j)
     d = np.real(np.diag(Gm))
     off = ~np.eye(p, dtype=bool)
     t2 = float(np.mean(np.abs(Gm[off]) ** 2))
     t11 = float((d.sum() ** 2 - (d ** 2).sum()) / (p * (p - 1)))
-    eff = float(np.clip(t11 / t2, 1.0, n)) if t2 > 0 else 0.0
+    eff = float(np.clip(t11 / t2, 1.0, dim)) if t2 > 0 else 0.0
     return sketch, eff
 
 

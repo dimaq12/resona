@@ -3,9 +3,30 @@
 All notable changes to resona.  The discipline throughout: every number below
 is printed by a test or a gallery stand, not asserted by hand.
 
+## [4.0.1] — 2026-12-01
+`cost.mp_rank` reads data matrices and Gram matrices directly (found by the JWST
+forensic study: a sub-patch covariance could not be passed in correctly).
+- **Rectangular input** X (m×n, m ≠ n, dense or sparse, real or complex): the
+  effective rank of the covariance XᴴX, sketched from the smaller side.  Before:
+  a crash.  Measured vs exact PR: 225×64 tile 4.8%, 1000×300 rank-40 0.4%
+  (sketch rank exactly 40), complex 400×120 2.8% (probes = 128).
+- **`gram=True`**: a ready PSD Gram/covariance C reads (Tr C)²/Tr C² through the
+  quadratic forms gᵢᵀCgⱼ.  The default (operator) reading of the same C is the
+  participation ratio of C² — 18.4 instead of 36.7 on the tile case; with
+  `gram=True` 34.9.  `mp_rank(X)` and `mp_rank(XᴴX, gram=True)` agree to 1e-10.
+- Square operators: unchanged (same draws, same formula).
+- Tests: seven named `mp_rank` tests in `tests/test_cost_dials.py` (tall & wide,
+  complex, Gram ⇔ data matrix, decaying spectra vs analytic Φ₁, exact low-rank
+  sketch, callable / square back-compat, rank-one & zero edge cases).  The 4.0
+  test file was split into subject files (`test_block_krylov`, `test_brown`,
+  `test_defect_instruments`, `test_cloud_certificate`, `test_free_probability`,
+  `test_wkernel`, `test_linear_lifts`, `test_spectrum_closure`, `test_thermal`,
+  `test_cost_dials`); `test_rie_clean_github_issue_2` →
+  `test_rie_clean_isolated_outlier_preserved`.
+
 ## [4.0.0] — 2026-11-30
 Speed, new instruments, honest re-baselines.  **263 tests green** — the full
-suite (new tests in `tests/test_v4_upgrades.py`, each against dense / analytic
+suite (new tests in subject files — `test_block_krylov`, `test_free_probability`, `test_cost_dials`, … — each against dense / analytic
 ground truth).  Gallery ratchet (`.audit/`, restored from a backup) run on a second machine, 3.2.0 vs 4.0:
 all 63/64 stands rc=0; 36 identical, 11 timing-only; of 16 to review — 9 timing columns or
 ~1e-15 rounding, 5 intended (shock_time bisection t_c 0.88→0.87, RIE, more accurate track /

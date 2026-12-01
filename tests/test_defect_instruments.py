@@ -1,0 +1,99 @@
+"""Defect instruments: dense pseudospectrum, hard_points (resolvent, blind Ω₂, auto energy), defect_phase.
+Each check is against dense / analytic ground truth."""
+import numpy as np
+import pytest
+
+import resona
+from resona import brown, cost, defect, flow, free, lift, wkernel
+from resona.cloud import _arnoldi_ritz
+from resona.spectral import grad_trace
+
+
+def test_pseudospectrum_dense_batched_matches_sigma_min():
+    rng = np.random.default_rng(1)
+    A = np.triu(rng.standard_normal((30, 30)))
+    zs = (np.linspace(-2, 2, 7)[None, :] + 1j * np.linspace(-2, 2, 5)[:, None])
+    mask = defect.pseudospectrum(A, zs, 0.3)
+    ref = np.array([defect.sigma_min(A, z) < 0.3 for z in zs.ravel()]).reshape(zs.shape)
+    assert mask.shape == zs.shape and np.array_equal(mask, ref)
+
+
+def test_hard_points_finds_avoided_crossing():
+    n = 60
+    d = np.linspace(-1, 1, n)
+    e = np.zeros(n); e[30] = 1.0
+    c = np.zeros((n, n)); c[30, 31] = c[31, 30] = 0.01
+    fam = lambda k: np.diag(d + k * e) + c
+    ks = np.linspace(-0.2, 0.2, 41)
+    # the COUPLED (avoided) crossing is level 30 meeting level 31 at
+    # k = d31 − d30; level 30 meets 29 too, but uncoupled (a true crossing)
+    k_true = d[31] - d[30]
+    gap = lambda k: np.diff(np.linalg.eigvalsh(fam(k))[30:32])[0]
+    assert gap(k_true) < 0.03 and gap(k_true) > 0.019     # ≈ 2c: avoided
+    kstar, prof = defect.hard_points(fam, ks, np.diag(e), E=d[31], eta=0.02, probes=8)
+    assert abs(kstar - k_true) <= 0.01 + 1e-12
+    assert np.all(np.isfinite(prof))
+
+
+def test_hard_points_blind_omega2():
+    import scipy.sparse as sp
+    def parts(L, hz=0.0):
+        D = 2 ** L; st = np.arange(D); z = 1 - 2 * ((st[:, None] >> np.arange(L)[None, :]) & 1)
+        dg = -(z[:, :-1] * z[:, 1:]).sum(1).astype(float) - hz * z.sum(1)
+        rows = np.concatenate([st] * L); cols = np.concatenate([st ^ (1 << i) for i in range(L)])
+        return sp.diags(dg).tocsr(), sp.csr_matrix((-np.ones(D * L), (rows, cols)), shape=(D, D))
+    gs = np.round(np.arange(0.10, 3.0001, 0.04), 4)
+    H0, X = parts(8)
+    g, prof = defect.hard_points(lambda g: H0 + g * X, gs, None, E=None, probes=20, seed=1)
+    assert 0.6 <= g <= 0.95                                # finite-size drift below g_c = 1
+    H0c, Xc = parts(8, hz=1.5)
+    _, pc = defect.hard_points(lambda g: H0c + g * Xc, gs, None, E=None, probes=20, seed=1)
+    assert prof.max() > 3.0 * pc.max()                     # transition vs smooth crossover
+    Hs = H0 + 3.7 * sp.eye(2 ** 8)
+    g2, prof2 = defect.hard_points(lambda g: Hs + g * X, gs, None, E=None, probes=20, seed=1)
+    assert g2 == g and np.allclose(prof2, prof, atol=1e-5)  # shift-invariant
+    with pytest.raises(ValueError):
+        defect.hard_points(lambda g: H0 + g * X, gs[:8], None, E=None)
+
+
+def test_hard_points_auto_energy_and_log_scan():
+    import warnings
+    N = 80
+    for mu in (3.7, -1.3):
+        def ssh(k, mu=mu):
+            t = np.where(np.arange(N - 1) % 2 == 0, 1 + k, 1 - k)
+            return np.diag(t, 1) + np.diag(t, -1) + mu * np.eye(N)
+        B = np.diag(np.where(np.arange(N - 1) % 2 == 0, 1.0, -1.0), 1); B = B + B.T
+        ks = np.round(np.linspace(-0.6, 0.6, 31), 4)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            k_auto, _ = defect.hard_points(ssh, ks, B, E="auto", probes=4, eta=0.05)
+            k_zero, _ = defect.hard_points(ssh, ks, B, E=0.0, probes=4, eta=0.05)
+        assert k_auto == 0.0 and abs(k_zero) > 0.3
+    with pytest.raises(ValueError):
+        defect.hard_points(ssh, ks, B, E="centre")
+    import scipy.sparse as sp
+    L = 8; D = 2 ** L; st = np.arange(D); z = 1 - 2 * ((st[:, None] >> np.arange(L)[None, :]) & 1)
+    H0 = sp.diags(-(z * np.roll(z, -1, 1)).sum(1).astype(float)).tocsr()       # periodic ring
+    X = sp.csr_matrix((-np.ones(D * L), (np.concatenate([st] * L),
+                       np.concatenate([st ^ (1 << i) for i in range(L)]))), shape=(D, D))
+    gs = np.round(np.arange(0.10, 3.0001, 0.02), 4)
+    s_star, _ = defect.hard_points(lambda s: H0 + np.exp(s) * X, np.log(gs), None,
+                                   E=None, probes=20, seed=1)
+    assert abs(np.exp(s_star) - 1.0) < 0.03                 # log-scan: g* at g_c
+
+
+def test_defect_phase_orders():
+    k = np.arange(1, 9)
+    lam = 0.05 * k ** 2 + 1j * 0.8 * k * np.sign(np.cos(k))
+    u0 = np.exp(1j * np.random.default_rng(0).uniform(0, 2 * np.pi, len(k)))
+    BE = lambda n: (1 + lam / n) ** (-n) * u0
+    e = lambda n: np.max(np.abs(defect.defect_phase(BE(n), BE(2 * n), 1.0, n) - lam) / np.abs(lam))
+    e4 = lambda n: np.max(np.abs(defect.defect_phase(BE(n), BE(2 * n), 1.0, n, P_4n=BE(4 * n))
+                                 - lam) / np.abs(lam))
+    assert 3.0 < e(256) / e(1024) < 5.0            # O(1/n)
+    assert 12.0 < e4(256) / e4(1024) < 20.0        # O(1/n²) with Richardson
+    lamd = 1j * np.array([0.8, -1.6, 2.4])
+    BEd = lambda n: (1 + lamd / n) ** (-n) * u0[:3]
+    est = defect.defect_phase(BEd(512), BEd(1024), 1.0, 512, P_0=u0[:3])
+    assert np.all(np.sign(est.imag) == np.sign(lamd.imag))
