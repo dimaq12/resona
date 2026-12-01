@@ -150,9 +150,9 @@ def biorthogonal_eigs(A0, Bs, targets, k=None, matrix_free: bool = False,
             return lambda x: inv @ x
         AH = As.conj().T
         valsR, R_all = eigs_shift_invert(si(As, sigma), lambda x: As @ x, n_, sigma, nev,
-                                         tol=max(tol, 1e-12) if tol else 1e-12)
+                                         tol=max(tol, 1e-12) if tol else 1e-12, nconv=m)
         valsL, L_all = eigs_shift_invert(si(AH, np.conj(sigma)), lambda x: AH @ x, n_, np.conj(sigma), nev,
-                                         tol=max(tol, 1e-12) if tol else 1e-12)
+                                         tol=max(tol, 1e-12) if tol else 1e-12, nconv=m)
         idxR = _match_targets(valsR, targets)
         vals = valsR[idxR]
         R = R_all[:, idxR]

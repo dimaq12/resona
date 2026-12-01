@@ -266,15 +266,19 @@ def eigsh(op, N: int, k: int = 1, which: str = "SA", v0=None, tol: float = 1e-10
         q = AV[:, 0] - V[:, 0] * th[0]                           # continue from the worst wanted residual
         r_all = AV[:, :k] - V[:, :k] * th[:k]
         q = r_all[:, int(np.argmax(np.linalg.norm(r_all, axis=0)))]
+    import warnings
+    warnings.warn(f"eigsh: {k} Ritz pairs not converged to tol={tol:g} after {maxiter} restarts "
+                  "(max residual returned as-is); raise maxiter or ncv", RuntimeWarning, stacklevel=2)
     o2 = np.argsort(th[:k])
     return th[:k][o2], (V @ np.eye(V.shape[1], k))[:, o2]
 
 
 def eigs_shift_invert(solve, matvec, N: int, sigma: complex, nev: int, tol: float = 1e-12,
-                      maxiter: int = 100, ncv: int | None = None, v0=None):
+                      maxiter: int = 100, ncv: int | None = None, v0=None, nconv: int | None = None):
     """nev eigenpairs of a general A nearest σ.  `solve(x)` applies (A − σI)⁻¹,
     `matvec(x)` applies A (for residuals).  Arnoldi on the shift-invert operator
-    with explicit Rayleigh–Ritz restarts on a kept subspace.  Returns (vals, vecs)."""
+    with explicit Rayleigh–Ritz restarts on a kept subspace.  Convergence is required of
+    the `nconv` (default nev) pairs nearest σ; the rest ride along.  Returns (vals, vecs)."""
     m = min(N, int(ncv)) if ncv is not None else min(N, max(2 * nev + 20, 40))
     m = max(m, min(N, nev + 2))
     rng = np.random.default_rng(0)
@@ -304,7 +308,8 @@ def eigs_shift_invert(solve, matvec, N: int, sigma: complex, nev: int, tol: floa
         lam = sigma + 1.0 / mu_safe[:nev]
         AX = np.column_stack([np.asarray(matvec(X[:, i])) for i in range(nev)])
         res = np.linalg.norm(AX - X * lam, axis=0)
-        if np.all(res <= tol * max(1.0, float(np.abs(lam).max()))) or m >= N:
+        need = nev if nconv is None else min(int(nconv), nev)
+        if np.all(res[:need] <= tol * max(1.0, float(np.abs(lam[:need]).max()))) or m >= N:
             return lam, X
         # restart on the wanted Ritz block: V Y_keep = Q R  ⇒  S Q = (S V Y_keep) R⁻¹ — no new solves
         Qk, Rk = np.linalg.qr(V @ Y[:, :keep])
@@ -313,6 +318,8 @@ def eigs_shift_invert(solve, matvec, N: int, sigma: complex, nev: int, tol: floa
         q = SQ[:, 0] - Qk @ (Qk.conj().T @ SQ[:, 0])
         if np.linalg.norm(q) < 1e-14:
             q = rng.standard_normal(N) + 0j
+    import warnings
+    warnings.warn(f"eigs_shift_invert: not converged to tol={tol:g} after {maxiter} restarts", RuntimeWarning, stacklevel=2)
     return lam, X
 
 

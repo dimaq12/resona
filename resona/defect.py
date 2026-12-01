@@ -171,7 +171,7 @@ def _omega2_curvature(family, ks, N, probes, seed):
             e0, em = float(ev[0]), float(ev[-1])
         else:
             e0, w0 = eigsh(op, n, k=1, which="SA", tol=1e-8, v0=v0)
-            em, _ = eigsh(op, n, k=1, which="LA", tol=1e-8)
+            em, wm = eigsh(op, n, k=1, which="LA", tol=1e-8)          # eigsh warns if not converged
             e0, em, v0 = float(e0[0]), float(em[0]), w0[:, 0]
         HZ = (np.column_stack([np.asarray(Hk(Z[:, j])) for j in range(probes)])
               if callable(Hk) else np.asarray(Hk @ Z))

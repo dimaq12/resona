@@ -122,7 +122,14 @@ def _hessian_sternheimer(lam, V, Bs, modes, gap_tol, A0, tol):
         proj = lambda x: x - Q @ (Q.conj().T @ x)
         op = lambda x: proj(np.asarray(A(proj(x))) - lam[i] * proj(x))
         BV = [np.asarray(Bl(V[:, i])) for Bl in Bmv]
-        dv = [proj(minres(op, -proj(bv), rtol=tol, maxiter=10 * n)[0]) for bv in BV]
+        dv = []
+        for bv in BV:
+            x, info = minres(op, -proj(bv), rtol=tol, maxiter=10 * n)
+            if info != 0:
+                import warnings
+                warnings.warn(f"hessian: Sternheimer MINRES for mode {i} hit maxiter (rtol={tol:g}); "
+                              "H[i] may be inaccurate", RuntimeWarning, stacklevel=2)
+            dv.append(proj(x))
         for j in range(len(Bs)):
             for l in range(len(Bs)):
                 H[r, j, l] = 2.0 * np.real(np.vdot(BV[j], dv[l]))   # ⟨v_i|B_j|δv_l⟩ (B_j Hermitian)
