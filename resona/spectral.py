@@ -77,21 +77,20 @@ def _lanczos_block(matvec, V0, k, basis=False):
     if xp is not None:                  # device block → device recurrence
         return _lanczos_block_xp(matvec, V0, k, xp)
     N, p = V0.shape
-    Q = V0 / np.linalg.norm(V0, axis=0)
-    V = np.zeros((p, k, N)); V[:, 0, :] = Q.T                    # (p, k, N): each probe's
+    cplx = np.iscomplexobj(V0)                                   # complex HERMITIAN: same recurrence,
+    Q = V0 / np.linalg.norm(V0, axis=0)                          # conjugated inner products, real (α, β)
+    V = np.zeros((p, k, N), Q.dtype); V[:, 0, :] = Q.T           # (p, k, N): each probe's
     al = np.zeros((p, k)); be = np.zeros((p, max(k - 1, 1)))     # basis rows CONTIGUOUS
-    Qprev = np.zeros((N, p)); b = np.zeros(p)
+    Qprev = np.zeros((N, p), Q.dtype); b = np.zeros(p)
     m = np.full(p, k); active = np.ones(p, bool)
     for j in range(k):
         W = matvec(Q) - b * Qprev
-        a_j = np.einsum('np,np->p', Q, W)
+        a_j = np.einsum('np,np->p', Q.conj(), W).real if cplx else np.einsum('np,np->p', Q, W)
         al[:, j] = np.where(active, a_j, al[:, j])
         W = W - a_j * Q
         for i in range(p):                                       # full reorth against
-            Vi = V[i, :j + 1]                                    # each probe's OWN basis
-            W[:, i] -= Vi.T @ (Vi @ W[:, i])                     # (contiguous BLAS-2;
-                                                                 # measured faster than a
-                                                                 # batched matmul/einsum)
+            Vi = V[i, :j + 1]                                    # each probe's OWN basis:
+            W[:, i] -= Vi.T @ ((Vi.conj() if cplx else Vi) @ W[:, i])   # Σ_r q_r q_r^* w
         if j < k - 1:
             nb = np.linalg.norm(W, axis=0)
             newly_done = active & (nb < 1e-12)
@@ -868,10 +867,12 @@ class Spectral:
         elif is_c:
             # complex HERMITIAN operator: complex Gaussian probes, complex
             # Lanczos — the tridiagonal (and the whole read side) stays real
-            tridiags = [_lanczos_herm(mv,
-                                      (rng.standard_normal(N)
-                                       + 1j * rng.standard_normal(N)) / np.sqrt(2), k)
-                        for _ in range(probes)]
+            V0 = np.stack([(rng.standard_normal(N) + 1j * rng.standard_normal(N)) / np.sqrt(2)
+                           for _ in range(probes)], axis=1)          # same draws as the per-probe loop
+            if probes > 1 and N >= 120 and _supports_block(mv, N):
+                tridiags = _lanczos_block(mv, V0, k)
+            else:
+                tridiags = [_lanczos_herm(mv, V0[:, i], k) for i in range(probes)]
         # block pays once the matvec is not trivially small: re-measured in 4.0
         # (dense A, best of 7) — 1.4–2.9× faster than the per-probe loop over
         # N = 120…1000 (p = 8…32), 3–8× at N = 2000; below ~100 it is a wash

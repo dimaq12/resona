@@ -74,10 +74,12 @@ def moments_from_cumulants(kappa: Sequence[float]) -> list[float]:
 def _htrace(matvec, N, probes, rng, samples=False):
     """Hutchinson estimate of Tr(matvec) with Rademacher probes (the per-probe
     quadratic forms too, when ``samples=True``)."""
-    q = np.empty(probes)
-    for r in range(probes):
-        x = rng.choice([-1.0, 1.0], size=N)
-        q[r] = float(x @ matvec(x))
+    from .spectral import _supports_block
+    X = rng.choice([-1.0, 1.0], size=(probes, N))               # same draws as one probe at a time
+    if probes > 1 and _supports_block(matvec, N):                # one block matvec (BLAS-3)
+        q = np.einsum('pn,np->p', X, np.asarray(matvec(X.T))).real
+    else:
+        q = np.array([float(x @ matvec(x)) for x in X])
     return (float(q.mean()), q) if samples else float(q.mean())
 
 

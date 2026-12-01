@@ -132,11 +132,16 @@ def normality(A, N: int | None = None, rmatvec: Callable | None = None,
     rmv = rmatvec or A                                    # symmetric default → 0
     g = max(1, int(groups)); probes = max(probes, g) - (max(probes, g) % g)
     rng = np.random.default_rng(seed)
-    vals = np.empty(probes)
-    for p in range(probes):
-        z = rng.integers(0, 2, N).astype(float) * 2.0 - 1.0     # Rademacher ±1
-        c = np.asarray(A(rmv(z))) - np.asarray(rmv(A(z)))       # [A, A*] z
-        vals[p] = float(np.vdot(c, c).real)
+    from .spectral import _supports_block
+    Z = rng.integers(0, 2, (probes, N)).astype(float) * 2.0 - 1.0   # Rademacher ±1 (same draws)
+    if probes > 1 and _supports_block(A, N) and _supports_block(rmv, N):
+        C = np.asarray(A(rmv(Z.T))) - np.asarray(rmv(A(Z.T)))        # [A, A*] Z, one block
+        vals = np.einsum('np,np->p', C.conj(), C).real
+    else:
+        vals = np.empty(probes)
+        for p, z in enumerate(Z):
+            c = np.asarray(A(rmv(z))) - np.asarray(rmv(A(z)))       # [A, A*] z
+            vals[p] = float(np.vdot(c, c).real)
     means = vals.reshape(g, -1).mean(axis=1)                    # block means
     est = float(np.median(means))                              # median-of-means
     se = float(means.std(ddof=1) / np.sqrt(g)) if g > 1 else float("nan")

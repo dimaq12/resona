@@ -242,7 +242,8 @@ def mp_rank(A, N: int | None = None, probes: int = 32, rtol: float = 1e-8,
     else:
         matvec, dim = _as_operator(A, N)
         G = rng.standard_normal((dim, p))
-        Y = (np.asarray(matvec(G)) if _supports_block(matvec, dim)
+        explicit = isinstance(A, np.ndarray) or hasattr(A, "tocsr")    # matrices always take a block
+        Y = (np.asarray(matvec(G)) if explicit or _supports_block(matvec, dim)
              else np.column_stack([np.asarray(matvec(G[:, j])) for j in range(p)]))
         Gm = (G.T @ Y) if gram else (Y.conj().T @ Y)  # (gᵢᵀ C gⱼ)  vs  (gᵢᵀ AᴴA gⱼ)
     sv = np.linalg.svd(Y, compute_uv=False)
