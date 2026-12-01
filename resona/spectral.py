@@ -463,6 +463,7 @@ def _lanczos_block_xp(matvec, V0, k, xp):
     N, p = V0.shape
     Q = V0 / xp.asarray(xp.colnorms(V0), like=V0)
     Vd = xp.zeros((p, k, N), like=V0); Vd[:, 0, :] = Q.T
+    batched = all(hasattr(Vd, a) for a in ("conj", "swapaxes"))   # cupy/torch-style arrays
     al = np.zeros((p, k)); be = np.zeros((p, max(k - 1, 1)))
     Qprev = xp.zeros((N, p), like=V0); b = np.zeros(p)
     m = np.full(p, k); active = np.ones(p, bool)
@@ -471,9 +472,14 @@ def _lanczos_block_xp(matvec, V0, k, xp):
         a_j = xp.colsum(Q * W)
         al[:, j] = np.where(active, a_j, al[:, j])
         W = W - xp.asarray(a_j, like=V0) * Q
-        Vj = Vd[:, :j + 1, :]                    # reorth against each probe's OWN basis,
-        c = Vj.conj() @ W.T[:, :, None]          # all probes in two batched matmuls
-        W = W - (Vj.swapaxes(1, 2) @ c)[..., 0].T  # (2 kernels per step instead of 2p)
+        if batched:                              # reorth against each probe's OWN basis:
+            Vj = Vd[:, :j + 1, :]                # all probes in two batched matmuls
+            c = Vj.conj() @ W.T[:, :, None]      # (2 kernels per step instead of 2p)
+            W = W - (Vj.swapaxes(1, 2) @ c)[..., 0].T
+        else:                                    # minimal array-API backends
+            for i in range(p):
+                Vi = Vd[i, :j + 1, :]
+                W[:, i] = W[:, i] - Vi.T @ (Vi @ W[:, i])
         if j < k - 1:
             nb = xp.colnorms(W)
             newly_done = active & (nb < 1e-12)
