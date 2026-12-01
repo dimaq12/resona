@@ -36,6 +36,18 @@ __all__ = ["Spectral", "apply", "quadform", "grad_trace", "local_spectrum", "loc
            "from_measure", "from_eigenbasis", "synthesize"]
 
 
+
+def _eigh_tridiag(al, be, vectors: bool = True):
+    """Eigen-decomposition of the Jacobi matrix tridiag(β, α, β) (β = be[:m-1]).
+    Dense LAPACK below m = 64 (faster there, measured); LAPACK stemr
+    (`eigh_tridiagonal`, O(m²)) above — same values to the last bit on test data."""
+    al = np.asarray(al, float); m = len(al); be = np.asarray(be, float)[:m - 1]
+    if m >= 64:
+        from scipy.linalg import eigh_tridiagonal
+        return eigh_tridiagonal(al, be, eigvals_only=not vectors)
+    T = np.diag(al) + np.diag(be, 1) + np.diag(be, -1)
+    return np.linalg.eigh(T) if vectors else np.linalg.eigvalsh(T)
+
 def _supports_block(matvec, N):
     """True iff `matvec` correctly maps an (N, m) block column-wise.
 
@@ -114,8 +126,7 @@ def _gauss_rules(tridiags):
     out = []
     for t in tridiags:
         al, be = t[0], t[1]; kk = len(al)
-        T = np.diag(al) + np.diag(be[:kk - 1], 1) + np.diag(be[:kk - 1], -1)
-        th, S = np.linalg.eigh(T)
+        th, S = _eigh_tridiag(al, be[:kk - 1])
         out.append((th, S[0, :] ** 2))
     return out
 
@@ -196,8 +207,7 @@ def _topk_pairs(matvec, N, K, extra=None, seed=0):
             if b < 1e-12:
                 k = j + 1; break
             be[j] = b; qp, q = q, w / b; V[:, j + 1] = q
-    T = np.diag(al[:k]) + np.diag(be[:k - 1], 1) + np.diag(be[:k - 1], -1)
-    th, S = np.linalg.eigh(T)
+    th, S = _eigh_tridiag(al[:k], be[:k - 1])
     idx = np.argsort(th)[-K:]
     return th[idx], V[:, :k] @ S[:, idx]
 
@@ -209,9 +219,7 @@ def _kpm_tridiags(matvec, N, k, probes, rng, block):
     Returns the per-probe (α, β) list, same contract as the Lanczos engines."""
     M = max(4 * k, 256)                                   # moment count
     s0_tris = [_lanczos(matvec, rng.standard_normal(N), 12) for _ in range(2)]
-    ths = np.concatenate([np.linalg.eigvalsh(np.diag(al) + np.diag(be[:len(al) - 1], 1)
-                                             + np.diag(be[:len(al) - 1], -1))
-                          for al, be in s0_tris])
+    ths = np.concatenate([_eigh_tridiag(al, be, vectors=False) for al, be in s0_tris])
     lo, hi = ths.min(), ths.max()
     pad = 0.06 * (hi - lo) + 1e-12
     lo, hi = lo - pad, hi + pad
@@ -220,8 +228,7 @@ def _kpm_tridiags(matvec, N, k, probes, rng, block):
     g = ((M - jj + 1) * np.cos(np.pi * jj / (M + 1))
          + np.sin(np.pi * jj / (M + 1)) / np.tan(np.pi / (M + 1))) / (M + 1)
     G = 2048
-    xs = np.cos((np.arange(G) + 0.5) * np.pi / G)
-    Tj = np.cos(jj[:, None] * np.arccos(xs[None, :]))
+    xs = np.cos((np.arange(G) + 0.5) * np.pi / G)          # Chebyshev nodes = the DCT-III grid
     Vp = rng.standard_normal((N, probes))
     Vp /= np.linalg.norm(Vp, axis=0)
     MU = np.empty((M + 1, probes))
@@ -242,13 +249,15 @@ def _kpm_tridiags(matvec, N, k, probes, rng, block):
             for m in range(2, M + 1):
                 t0, t1 = t1, 2.0 * tilde(t1) - t0
                 MU[m, p] = v @ t1
-    tridiags = []
-    for p in range(probes):
-        coef = MU[:, p] * g; coef[1:] *= 2.0
-        w = np.clip((coef[:, None] * Tj).sum(0), 0.0, None) / G
-        w /= w.sum()
-        tridiags.append(from_measure(c + h * xs, w, k=k))
-    return tridiags
+    # Jackson-damped density at the nodes: y_s = Σ_j coef_j cos(jπ(2s+1)/2G) is a DCT-III —
+    # one FFT of length 2G for all probes (terms j ≥ 2G fold by periodicity of e^{i2πjs/2G})
+    coef = (MU * g[:, None]).T; coef[:, 1:] *= 2.0               # (probes, M+1)
+    b = np.zeros((probes, 2 * G), complex)
+    np.add.at(b, (slice(None), jj % (2 * G)), coef * np.exp(1j * np.pi * jj / (2 * G)))
+    w = np.clip((np.fft.ifft(b, axis=1)[:, :G] * (2 * G)).real, 0.0, None)
+    w /= w.sum(axis=1, keepdims=True)
+    lam = c + h * xs                                             # Gauss nodes per probe: Lanczos on
+    return _lanczos_block(lambda X: lam[:, None] * X, np.sqrt(w).T, k)   # diag(lam), all probes in one block
 
 
 def _is_complex_operator(matvec, N):
@@ -558,8 +567,7 @@ def _apply_xp(matvec, f, v, k, hermitian, xp):
                 if b < 1e-12:
                     m = j + 1; break
                 be[j] = b; qprev, q = q, w / b; V[j + 1, :] = q
-        T = np.diag(al[:m]) + np.diag(be[:m - 1], 1) + np.diag(be[:m - 1], -1)
-        theta, S = np.linalg.eigh(T)
+        theta, S = _eigh_tridiag(al[:m], be[:m - 1])
         # complex f on a real spectrum (e^{-iHt}) is fine when v or A is
         # complex — exactly the host contract; the real path casts to float
         fth = np.asarray(f(theta))
@@ -612,8 +620,7 @@ def _resolve_f(f):
 
 def _gauss_value(al, be, f):
     kk = len(al)
-    T = np.diag(al) + np.diag(be[:kk - 1], 1) + np.diag(be[:kk - 1], -1)
-    th, S = np.linalg.eigh(T)
+    th, S = _eigh_tridiag(al, be[:kk - 1])
     return float(np.sum(S[0, :] ** 2 * f(th))), float(th[0]), float(th[-1])
 
 
@@ -622,12 +629,11 @@ def _radau_value(al, be, f, end):
     recurrence: T_{k-1} extended by one row via β_{k-1} (Golub–Meurant) —
     zero extra matvecs."""
     kk = len(al)
-    T = np.diag(al[:kk - 1]) + np.diag(be[:kk - 2], 1) + np.diag(be[:kk - 2], -1)
-    rhs = np.zeros(kk - 1); rhs[-1] = be[kk - 2] ** 2
-    delta = np.linalg.solve(T - end * np.eye(kk - 1), rhs)
-    al_ext = np.append(al[:kk - 1], end + delta[-1])
-    T2 = np.diag(al_ext) + np.diag(be[:kk - 1], 1) + np.diag(be[:kk - 1], -1)
-    th, S = np.linalg.eigh(T2)
+    d = al[0] - end                       # Schur-complement recurrence: last entry of
+    for j in range(1, kk - 1):            # (T_{k-1} − end)^{-1} β²_{k-1} e_{k-1}, O(k), no matrix
+        d = (al[j] - end) - be[j - 1] ** 2 / d
+    al_ext = np.append(al[:kk - 1], end + be[kk - 2] ** 2 / d)
+    th, S = _eigh_tridiag(al_ext, be[:kk - 1])
     return float(np.sum(S[0, :] ** 2 * f(th)))
 
 
@@ -1185,13 +1191,16 @@ class Spectral:
         lo, hi = lo - pad, hi + pad
         c, w_half = 0.5 * (hi + lo), 0.5 * (hi - lo)
         # Chebyshev coefficients of the indicator of [a, b], Jackson-damped
+        # (exact: c_j = (2/πj)(sin jθ_hi − sin jθ_lo), c_0 = (θ_hi − θ_lo)/π — no quadrature error at the jumps)
         th = np.linspace(0.0, np.pi, 4096)
         x = np.cos(th)
         ind = ((c + w_half * x >= a) & (c + w_half * x <= b)).astype(float)
         j = np.arange(degree + 1)
-        coef = np.trapezoid(ind[None, :] * np.cos(j[:, None] * th[None, :]),
-                            th, axis=1) * (2.0 / np.pi)
-        coef[0] *= 0.5
+        t_hi = np.arccos(np.clip((a - c) / w_half, -1.0, 1.0))
+        t_lo = np.arccos(np.clip((b - c) / w_half, -1.0, 1.0))
+        jj_ = np.maximum(j, 1)
+        coef = np.where(j == 0, (t_hi - t_lo) / np.pi,
+                        2.0 / (np.pi * jj_) * (np.sin(jj_ * t_hi) - np.sin(jj_ * t_lo)))
         g = ((degree - j + 1) * np.cos(np.pi * j / (degree + 1))
              + np.sin(np.pi * j / (degree + 1)) / np.tan(np.pi / (degree + 1)))
         coef *= g / (degree + 1)                                  # Jackson kernel
@@ -1215,8 +1224,7 @@ class Spectral:
             mass = float(wf @ wf) / float(v @ v)                  # ≈ ∫p² dμ
             al, be = _lanczos(Amv, wf, k)
             kk = len(al)
-            T = np.diag(al) + np.diag(be[:kk - 1], 1) + np.diag(be[:kk - 1], -1)
-            theta, S = np.linalg.eigh(T)
+            theta, S = _eigh_tridiag(al, be[:kk - 1])
             nodes.append(theta)
             weights.append(S[0, :] ** 2 * (mass / gain) / probes)
             sizes.append(len(theta))
@@ -1330,8 +1338,7 @@ def _gauss_from_moments(moments):
                         - (R[k - 1, k] / R[k - 1, k - 1] if k > 0 else 0.0))
         for k in range(1, n):
             beta[k - 1] = R[k, k] / R[k - 1, k - 1]
-        T = np.diag(alpha) + np.diag(beta, 1) + np.diag(beta, -1)
-        theta, S = np.linalg.eigh(T)
+        theta, S = _eigh_tridiag(alpha, beta)
         return theta, S[0, :] ** 2
     raise ValueError("moments do not determine a positive measure")
 
@@ -1393,16 +1400,14 @@ def apply(matvec: Operator, f: Func, v: ArrayLike, k: int = 48,
         vc = np.asarray(v, complex)
         al, be, Vb = _lanczos_core(matvec, vc / nv, k, True)
         m = len(al)
-        T = np.diag(al) + np.diag(be[:m - 1], 1) + np.diag(be[:m - 1], -1)
-        theta, S = np.linalg.eigh(T)
+        theta, S = _eigh_tridiag(al, be[:m - 1])
         return nv * (Vb @ (S @ (np.asarray(f(theta)) * S[0, :])))
 
     if hermitian:                                       # ── Lanczos (symmetric) ──
         v = np.asarray(v, float)
         al, be, V = _lanczos_core(matvec, v / nv, k, False)
         m = len(al)
-        T = np.diag(al) + np.diag(be[:m - 1], 1) + np.diag(be[:m - 1], -1)
-        theta, S = np.linalg.eigh(T)
+        theta, S = _eigh_tridiag(al, be[:m - 1])
         fth = np.asarray(f(theta))       # a complex f (e^{-iHt}) on a real
         if not np.iscomplexobj(fth):     # symmetric A must keep its imaginary
             fth = fth.astype(float)      # part; a real f casts to float as before
@@ -1446,8 +1451,7 @@ def _apply_block(matvec, f, V, k, hermitian):
     out = None
     for j, (al, be, Vb) in enumerate(trid):
         m = len(al)
-        T = np.diag(al) + np.diag(be[:m - 1], 1) + np.diag(be[:m - 1], -1)
-        theta, S = np.linalg.eigh(T)
+        theta, S = _eigh_tridiag(al, be[:m - 1])
         fth = np.asarray(f(theta))
         if not np.iscomplexobj(fth):
             fth = fth.astype(float)
@@ -1534,8 +1538,7 @@ def local_spectrum(matvec: Operator, v: ArrayLike, k: int = 48
     else:
         al, be = _lanczos(matvec, np.asarray(v, float), k)
     kk = len(al)
-    T = np.diag(al) + np.diag(be[:kk - 1], 1) + np.diag(be[:kk - 1], -1)
-    theta, S = np.linalg.eigh(T)
+    theta, S = _eigh_tridiag(al, be[:kk - 1])
     return theta, S[0, :] ** 2
 
 

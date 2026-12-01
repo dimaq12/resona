@@ -91,13 +91,11 @@ def sigma_min(A, z, N: int | None = None, rmatvec: Callable | None = None,
     if N is None:
         raise ValueError("sigma_min(matvec, ...) needs N")
     from .brown import _realified_AHA
-    from .spectral import _lanczos
+    from .spectral import _lanczos, _eigh_tridiag
     AHA = _realified_AHA(A, rmatvec or A, N, z)          # one complex A and one A* call per step (C-linear)
     rng = np.random.default_rng(seed)
     al, be = _lanczos(AHA, rng.standard_normal(2 * N), k)
-    kk = len(al)
-    T = np.diag(al) + np.diag(be[:kk - 1], 1) + np.diag(be[:kk - 1], -1)
-    lam_min = float(np.linalg.eigvalsh(T)[0])
+    lam_min = float(_eigh_tridiag(al, be, vectors=False)[0])
     return float(np.sqrt(max(lam_min, 0.0)))
 
 

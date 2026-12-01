@@ -26,6 +26,7 @@ from __future__ import annotations
 from typing import Callable
 
 import numpy as np
+from .spectral import _eigh_tridiag
 from .spectral import apply as _apply
 
 __all__ = ["state", "expect", "correlator"]
@@ -78,8 +79,7 @@ def _evolve_all(Hmv, v, ts, k, tol):
         al, be, V, m = al[:k], be[:k - 1], V[:, :k], k
     else:
         beta_k = 0.0                            # invariant subspace: exact
-    T = np.diag(al) + np.diag(be[:m - 1], 1) + np.diag(be[:m - 1], -1)
-    th, U = np.linalg.eigh(T)
+    th, U = _eigh_tridiag(al, be[:m - 1])
     C = U @ (np.exp(-1j * th[:, None] * ts[None, :]) * U[0, :, None])   # (m, nt)
     if beta_k * float(np.max(np.abs(C[-1]))) > tol:
         return None
