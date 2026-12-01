@@ -1134,17 +1134,10 @@ class Spectral:
         if not with_err:
             return kappa
         sizes, _ = self._probe_blocks()
-        p = len(sizes)
-        per_probe = []
-        for r in range(p):
-            m_r = []
-            for q in range(1, order + 1):
-                vals = self.weights * (self.nodes ** q)
-                i = int(np.sum(sizes[:r]))
-                blk = float(np.sum(vals[i:i + sizes[r]])) * p
-                atom = float(np.sum(vals[int(np.sum(sizes)):]))
-                m_r.append(blk + atom)
-            per_probe.append(free_cumulants(m_r))
+        sizes = np.asarray(sizes, int); p = len(sizes); S = int(sizes.sum())
+        V = self.weights[:, None] * self.nodes[:, None] ** np.arange(1, order + 1)   # (n, order), once
+        blk = np.add.reduceat(V[:S], np.concatenate([[0], np.cumsum(sizes)[:-1]]), axis=0) * p
+        per_probe = [free_cumulants(list(row)) for row in blk + V[S:].sum(axis=0)]
         return kappa, np.std(np.stack(per_probe), axis=0, ddof=1) / np.sqrt(p)
 
     # ── FLOW / DISORDER (the resolvent fixed point, vectorized) ───────────────
