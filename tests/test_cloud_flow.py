@@ -210,3 +210,23 @@ def test_matrix_free_targeting_agrees():
     Wd = cloud_wkernel(A0, Bs, np.array([tgt]))
     Wm = cloud_wkernel(A0, Bs, np.array([tgt]), matrix_free=True, sigma=tgt)
     assert np.max(np.abs(Wd - Wm)) < 1e-6
+
+
+def test_biorthogonal_eigs_matrix_free_never_densifies():
+    """matrix_free=True must assemble A(k) sparsely (4.0.1 called .toarray(): 1.2 GB at N=5000)."""
+    import tracemalloc
+    import numpy as np, scipy.sparse as sp
+    from resona import cloud_flow as cf
+    N = 5000; d = np.linspace(0, 1, N)
+    A0 = sp.diags([d, 0.1 * np.ones(N - 1), 0.1 * np.ones(N - 1)], [0, 1, -1], format='csc')
+    B = sp.diags([np.sin(np.arange(N))], [0], format='csc')
+    tracemalloc.start()
+    info = cf.biorthogonal_eigs(A0, [B], [0.5], k=[0.1], matrix_free=True)
+    peak = tracemalloc.get_traced_memory()[1]; tracemalloc.stop()
+    assert peak < 50e6                          # dense complex N×N would be 400 MB
+    n = 300; d = np.linspace(0, 1, n)
+    a0 = sp.diags([d, 0.1 * np.ones(n - 1), 0.05 * np.ones(n - 1)], [0, 1, -1], format='csc')
+    b = sp.diags([np.cos(np.arange(n))], [0], format='csc')
+    v1 = cf.biorthogonal_eigs(a0, [b], [0.5, 0.52], k=[0.2], matrix_free=True)['vals']
+    v2 = cf.biorthogonal_eigs(a0, [b], [0.5, 0.52], k=[0.2])['vals']
+    assert np.abs(np.sort_complex(v1) - np.sort_complex(v2)).max() < 1e-10

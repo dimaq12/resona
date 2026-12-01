@@ -44,11 +44,7 @@ eigenvalues are the N values σ_i² EACH DOUBLED, so
 and therefore  S(z) = Tr_log / (4N).  μ_A then follows from a 5-point numerical
 Laplacian of S on a complex grid.
 
-(IMPORTANT — this module does NOT reuse `resona.defect.sigma_min`'s realified
-operator: that helper feeds the *complex* matvec output back into a real block
-decomposition and silently casts away the imaginary part, so it returns
-σ_min = 0 for a genuinely complex A.  The realification below is the corrected
-one and is verified eigenvalue-for-eigenvalue against dense SVD in the tests.)
+(The same realified operator `_realified_AHA` also drives `resona.defect.sigma_min`.)
 
 A REGULARISER η.  Right on supp μ_A the smallest singular value σ_min(A−z) → 0,
 so log σ is singular and the SLQ estimate is ill-conditioned.  We optionally

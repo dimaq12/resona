@@ -36,7 +36,15 @@ def _caustic_time(spectral, t_max):
     u* — the unique root of Σ w_i/(u−λ_i)³ = 0 in the gap (the sum is
     strictly decreasing there) — and the gap closes when x'_t(u*) = 0:
         t_c = 1 / Σ w_i/(u*−λ_i)².
-    Applied to the WIDEST gap between distinct atoms."""
+    Solved in EVERY genuine gap; the earliest closure min t_c is returned.
+
+    Genuine gaps: for an explicit discrete measure (no `probe_sizes`), or an SLQ
+    spectrum whose probes all return the SAME node set (Lanczos breakdown on an
+    atomic spectrum), every gap between distinct atoms is real.  Otherwise the
+    Gauss–Lanczos nodes of a continuous band are spaced O(1/k): a gap counts only
+    if it is wider than 3× the median per-probe node spacing AND every probe sees
+    it (its own spanning gap ≤ 2× the merged one; band-edge Ritz values coincide
+    across probes, interior ones interleave).  A gapless band returns None."""
     from scipy.optimize import brentq
     lam, w = _sub._nw(spectral)
     lam = np.asarray(lam, float); w = np.asarray(w, float)
@@ -50,13 +58,35 @@ def _caustic_time(spectral, t_max):
     w = np.bincount(grp, weights=w)
     if lam.size < 2:
         return None
-    r = int(np.argmax(np.diff(lam)))
-    a, b = lam[r], lam[r + 1]
+    gaps = np.diff(lam)
+    cand = np.nonzero(gaps > 0)[0]
+    sizes = getattr(spectral, "probe_sizes", None)
+    if sizes:
+        nodes = np.asarray(spectral.nodes, float); off = np.concatenate([[0], np.cumsum(sizes)])
+        per = [np.unique(nodes[off[i]:off[i + 1]]) for i in range(len(sizes)) if sizes[i] > 0]
+        scale = max(1.0, float(np.abs(nodes).max()))
+        atomic = all(q.size == per[0].size and np.allclose(q, per[0], rtol=0, atol=1e-8 * scale) for q in per)
+        if not atomic:
+            med = float(np.median(np.concatenate([np.diff(q) for q in per if q.size > 1])))
+
+            def genuine(a, b):
+                if b - a <= 3.0 * med:
+                    return False
+                for q in per:
+                    lo = q[q <= a + tol]; hi = q[q >= b - tol]
+                    if lo.size and hi.size and (hi.min() - lo.max()) > 2.0 * (b - a):
+                        return False
+                return True
+            cand = np.array([r for r in cand if genuine(lam[r], lam[r + 1])], int)
     psi = lambda u: float(np.sum(w / (u - lam) ** 3))
-    eps = 1e-12 * (b - a)
-    u = brentq(psi, a + eps, b - eps, xtol=1e-15 * max(1.0, abs(a), abs(b)), rtol=4 * np.finfo(float).eps)
-    tc = 1.0 / float(np.sum(w / (u - lam) ** 2))
-    return tc if tc <= t_max else None
+    best = None
+    for r in cand:
+        a, b = lam[r], lam[r + 1]
+        eps = 1e-12 * (b - a)
+        u = brentq(psi, a + eps, b - eps, xtol=1e-15 * max(1.0, abs(a), abs(b)), rtol=4 * np.finfo(float).eps)
+        tc = 1.0 / float(np.sum(w / (u - lam) ** 2))
+        best = tc if best is None else min(best, tc)
+    return best if best is not None and best <= t_max else None
 
 
 def shock_time(spectral, t_max: float = 4.0, eta: float = 2e-3,

@@ -97,3 +97,16 @@ def test_defect_phase_orders():
     BEd = lambda n: (1 + lamd / n) ** (-n) * u0[:3]
     est = defect.defect_phase(BEd(512), BEd(1024), 1.0, 512, P_0=u0[:3])
     assert np.all(np.sign(est.imag) == np.sign(lamd.imag))
+
+
+def test_sigma_min_matrix_free_complex_operator_matches_dense():
+    """A genuinely complex operator given as callables: the realified (A−z)^*(A−z)
+    must keep the imaginary part (4.0.1 returned 0.0 here)."""
+    import numpy as np
+    from resona import defect
+    rng = np.random.default_rng(0); N = 30
+    M = (rng.standard_normal((N, N)) + 1j * rng.standard_normal((N, N))) / np.sqrt(2 * N)
+    for z in (0.3 + 0.2j, 0.0, 1.1):
+        dense = defect.sigma_min(M, z)
+        mf = defect.sigma_min(lambda x: M @ x, z, N=N, rmatvec=lambda x: M.conj().T @ x, k=60)
+        assert abs(mf - dense) < 1e-8 * max(1.0, dense)

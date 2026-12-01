@@ -132,9 +132,12 @@ def biorthogonal_eigs(A0, Bs, targets, k=None, matrix_free: bool = False,
         from scipy.sparse.linalg import eigs, LinearOperator
         if sigma is None:
             sigma = complex(np.mean(targets))
-        A = _build(A0, Bs, k)            # used only to form sparse operators
-        As = sp.csc_matrix(A)
-        kk = k if k is not None else None
+        kv = np.zeros(len(Bs)) if k is None else np.asarray(k)
+        As = sp.csc_matrix(A0, dtype=complex)  # sparse assembly — never densified
+        for kj, B in zip(kv, Bs):
+            if kj != 0:
+                As = As + kj * sp.csc_matrix(B, dtype=complex)
+        As = As.tocsc()
         # number of eigenpairs to request around the shift
         nev = max(m + 2, 6)
         nev = min(nev, As.shape[0] - 2)
@@ -274,7 +277,7 @@ def phase_rigidity(A0, Bs, targets, k=None, matrix_free: bool = False,
 
 
 def exceptional_point(A0, Bs, bracket, target_pair, n_scan: int = 201,
-                      refine: bool = True) -> dict:
+                      refine: bool = True, matrix_free: bool = False) -> dict:
     """Locate an EXCEPTIONAL POINT along a ONE-parameter scan, matrix-free in
     the read: scan k over `bracket`, track the two coalescing eigenvalues, and
     find where the phase rigidity |u^* v| is minimal (eigenvectors coalesce).
@@ -284,6 +287,7 @@ def exceptional_point(A0, Bs, bracket, target_pair, n_scan: int = 201,
     target_pair  : the two complex eigenvalues (at k_lo) that coalesce at the EP.
     n_scan       : number of scan points.
     refine       : golden-section refine the rigidity minimum.
+    matrix_free  : passed to `biorthogonal_eigs` (sparse shift-invert Arnoldi).
 
     Returns dict:
         k_ep      the parameter value of minimum rigidity (the EP locus)
@@ -299,7 +303,7 @@ def exceptional_point(A0, Bs, bracket, target_pair, n_scan: int = 201,
         # original target_pair (which has drifted far from the EP).
         k = np.zeros(M)
         k[0] = k0
-        info = biorthogonal_eigs(A0, Bs, pair, k=k)
+        info = biorthogonal_eigs(A0, Bs, pair, k=k, matrix_free=matrix_free)
         return float(np.min(np.abs(info["denom"]))), \
             float(np.abs(info["vals"][0] - info["vals"][1])), info["vals"]
 
@@ -310,7 +314,7 @@ def exceptional_point(A0, Bs, bracket, target_pair, n_scan: int = 201,
     last = np.atleast_1d(np.asarray(target_pair, complex))
     for i, k0 in enumerate(ks):
         k = np.zeros(M); k[0] = k0
-        info = biorthogonal_eigs(A0, Bs, last, k=k)
+        info = biorthogonal_eigs(A0, Bs, last, k=k, matrix_free=matrix_free)
         rigs[i] = float(np.min(np.abs(info["denom"])))
         gaps[i] = float(np.abs(info["vals"][0] - info["vals"][1]))
         last = info["vals"]                 # continuation along the scan

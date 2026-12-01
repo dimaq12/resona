@@ -38,3 +38,4 @@ def test_cloud_residuals_exact_and_certify():
         assert np.min(np.abs(cc.nodes - lam)) < 1e-8
     with pytest.raises(ValueError):
         resona.Cloud(np.array([1.0])).certify()
+

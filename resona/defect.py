@@ -82,30 +82,19 @@ def sigma_min(A, z, N: int | None = None, rmatvec: Callable | None = None,
 
     A : square ndarray (exact, via SVD) OR a matvec callable (then pass N and,
     for a NON-symmetric operator, `rmatvec` for Aᵀx — σ_min needs both actions).
-    Matrix-free path: Lanczos extreme of the PSD operator (A−zI)ᵀ(A−zI); for
-    complex z the system is realified to 2N (σ values are unchanged).
+    Matrix-free path: Lanczos extreme of the realified PSD operator
+    (A−zI)^*(A−zI) on R^{2N} (shared with `brown`; correct for complex A and z).
     """
     if not callable(A):
         M = np.asarray(A, complex) - z * np.eye(len(A))
         return float(np.linalg.svd(M, compute_uv=False)[-1])
     if N is None:
         raise ValueError("sigma_min(matvec, ...) needs N")
-    rmv = rmatvec or A                                    # symmetric default
-    zr, zi = float(np.real(z)), float(np.imag(z))
-
-    def B(x):                                             # (A − zI) on realified C^N
-        u, v = x[:N], x[N:]
-        Au, Av = A(u), A(v)
-        return np.concatenate([Au - zr * u + zi * v, Av - zr * v - zi * u])
-
-    def Bt(x):                                            # (A − zI)ᵀ (realified adjoint)
-        u, v = x[:N], x[N:]
-        Au, Av = rmv(u), rmv(v)
-        return np.concatenate([Au - zr * u - zi * v, Av - zr * v + zi * u])
-
+    from .brown import _realified_AHA
     from .spectral import _lanczos
+    AHA = _realified_AHA(A, rmatvec or A, N, z)          # one complex A and one A* call per step (C-linear)
     rng = np.random.default_rng(seed)
-    al, be = _lanczos(lambda x: Bt(B(x)), rng.standard_normal(2 * N), k)
+    al, be = _lanczos(AHA, rng.standard_normal(2 * N), k)
     kk = len(al)
     T = np.diag(al) + np.diag(be[:kk - 1], 1) + np.diag(be[:kk - 1], -1)
     lam_min = float(np.linalg.eigvalsh(T)[0])
