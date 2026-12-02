@@ -464,7 +464,8 @@ def _to_host(out, b):
         return b.host(out)
     if isinstance(out, (tuple, list)):
         return np.asarray([float(np.asarray(_to_host(o, b))) for o in out])
-    return np.asarray(out)
+    out = np.asarray(out)
+    return out.astype(float) if out.dtype == bool else out     # masks compare as 0/1
 
 
 @pytest.mark.parametrize("backend", BACKENDS)

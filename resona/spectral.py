@@ -386,6 +386,14 @@ class _XP:
     def colnorms(self, X):
         return np.sqrt(self.colsum(self.mod.real(self.conj(X) * X)))
 
+    def npdt(self, dt):
+        """The numpy dtype of a namespace dtype (torch.float64 → float64)."""
+        return dt if isinstance(dt, np.dtype) else np.dtype(str(dt).rpartition(".")[2])
+
+    def dtype(self, npdt):
+        """The namespace dtype of a numpy dtype (float64 → torch.float64)."""
+        return getattr(self.mod, np.dtype(npdt).name)
+
 
 def _host(x):
     """Device array → host numpy; host values pass through unchanged."""
@@ -408,6 +416,113 @@ def _put(a, ref):
     return _xp(ref).asarray(a, like=ref)
 
 
+# ── array helpers over numpy AND device arrays.  A numpy argument takes exactly
+# the numpy call (bit-identical host path); a device array stays on its device.
+# Scalars and per-column reads come back to the host (tiny syncs by design).
+
+def _dtype_of(x):
+    """numpy dtype of any array (torch.complex64 → complex64)."""
+    xp = _xp(x)
+    return np.asarray(x).dtype if xp is None else xp.npdt(x.dtype)
+
+
+def _astype(x, dt, copy=True):
+    """x cast to the NUMPY dtype dt, on x's device."""
+    xp = _xp(x)
+    if xp is None:
+        return np.asarray(x).astype(dt, copy=copy)
+    if hasattr(x, "to") and not hasattr(x, "get"):         # torch
+        return x.to(xp.dtype(dt), copy=copy)
+    return x.astype(xp.dtype(dt), copy=copy)
+
+
+def _zeros(shape, dt, like):
+    """np.zeros(shape, dt) on like's device."""
+    xp = _xp(like)
+    if xp is None:
+        return np.zeros(shape, dt)
+    return xp._make(xp.mod.zeros, shape, dtype=xp.dtype(dt), like=like)
+
+
+def _norm(x):
+    """‖x‖₂ → Python float."""
+    xp = _xp(x)
+    return float(np.linalg.norm(x)) if xp is None else xp.norm(x)
+
+
+def _colnorms(X):
+    """Column 2-norms → host numpy."""
+    xp = _xp(X)
+    return np.linalg.norm(X, axis=0) if xp is None else xp.colnorms(X)
+
+
+def _cdots(X, Y):
+    """Column-wise ⟨x_p, y_p⟩ (conjugate-linear in X) → host numpy."""
+    xp = _xp(X)
+    if xp is None:
+        return np.einsum('np,np->p', X.conj(), Y)
+    return xp.host(xp.mod.sum(xp.conj(X) * Y, axis=0))
+
+
+def _copy(x):
+    xp = _xp(x)
+    return x.copy() if xp is None or not hasattr(x, "clone") else x.clone()
+
+
+def _iscomplex(x):
+    return np.issubdtype(_dtype_of(x), np.complexfloating)
+
+
+def _rvdot(a, b):
+    """Re⟨a, b⟩ → Python float."""
+    xp = _xp(a)
+    return float(np.real(np.vdot(a, b))) if xp is None else xp.rdot(a, b)
+
+
+def _eye(n, like):
+    """np.eye(n) on like's device, like's dtype."""
+    xp = _xp(like)
+    return np.eye(n) if xp is None else _to(np.eye(n), like) if xp.mod.__name__ == "cupy" else \
+        xp._make(xp.mod.eye, n, dtype=like.dtype, like=like)
+
+
+def _svdvals(M):
+    """Singular values (descending; batched over leading axes) → host numpy."""
+    xp = _xp(M)
+    if xp is None:
+        return np.linalg.svd(M, compute_uv=False)
+    sv = getattr(xp.mod.linalg, "svdvals", None)
+    return xp.host(sv(M) if sv is not None else xp.mod.linalg.svd(M, compute_uv=False))
+
+
+def _mean0(Y):
+    """Column means as a (1, n) row, on Y's device."""
+    if _xp(Y) is not None and hasattr(Y, "clone"):           # torch spells it dim/keepdim
+        return Y.mean(0, keepdim=True)
+    return Y.mean(axis=0, keepdims=True)
+
+
+def _colstack(cols):
+    """np.column_stack for host OR device columns."""
+    xp = _xp(cols[0])
+    return np.column_stack(cols) if xp is None else xp.mod.stack(cols, 1)
+
+
+def _concat0(parts):
+    """np.concatenate(parts, axis=0) for host OR device arrays."""
+    xp = _xp(parts[0])
+    if xp is None:
+        return np.concatenate(parts, axis=0)
+    return (xp.mod.cat if hasattr(xp.mod, "cat") else xp.mod.concatenate)(parts, 0)
+
+
+def _to(a, like):
+    """Host array → like's device AND like's exact dtype (identity on the host)."""
+    if _xp(like) is None:
+        return a
+    return _astype(_put(np.asarray(a), like), _dtype_of(like), copy=False)
+
+
 def _device_ref(matvec, N, *arrays):
     """A device array fixing where a solver's vectors live — the first device
     array among `arrays`, else the operator's output on a test vector — or None
@@ -419,11 +534,69 @@ def _device_ref(matvec, N, *arrays):
     return ref if xp is not None else None
 
 
+def _device_hint(f, depth=2):
+    """A device array the callable is built from — set by `_as_operator`, the
+    tensor behind a bound method (``M.__matmul__``), or one captured by a closure
+    or default argument (``lambda x: M @ x``), searched `depth` wrappers deep —
+    else None.  Only a hint: the probe below still verifies it with a matvec."""
+    for t in (getattr(f, "_resona_ref", None), getattr(f, "__self__", None)):
+        if t is not None and _xp(t) is not None:
+            return t
+    cells = []
+    for c in getattr(f, "__closure__", None) or ():
+        try:
+            cells.append(c.cell_contents)
+        except ValueError:                       # empty cell
+            pass
+    cells += list(getattr(f, "__defaults__", None) or ())
+    cells += [v for c in cells if isinstance(c, dict) for v in c.values()]
+    for c in cells:
+        if _xp(c) is not None:
+            return c
+    if depth > 0:
+        for c in cells:
+            if callable(c) and not isinstance(c, type):
+                t = _device_hint(c, depth - 1)
+                if t is not None:
+                    return t
+    return None
+
+
+def _probe_vec(xp, N, like, cplx=False):
+    """The deterministic probe vector cos(0.7·i) + 0.1 made on like's device (no
+    host allocation), real in like's precision (complex on request)."""
+    m = xp.mod
+    single = like.dtype in (getattr(m, "float32", None), getattr(m, "complex64", None))
+    dt = m.float32 if single else m.float64
+    try:
+        x = m.cos(m.arange(N, dtype=dt, device=like.device) * 0.7) + 0.1
+    except TypeError:                            # namespaces without device=
+        x = m.cos(m.arange(N, dtype=dt) * 0.7) + 0.1
+    return xp.as_complex(x) if cplx else x
+
+
 def _probe_operator(matvec, N):
     """One deterministic matvec: is the operator complex, and on which array
     namespace does it live?  Returns (is_complex, xp, ref); xp is None on the
     numpy path (then everything downstream is today's exact code) and ref is a
-    sample output carrying the operator's device and dtype."""
+    sample output carrying the operator's device and dtype.
+
+    A device array the operator is built from (`_device_hint`) fixes the
+    device up front: the probe vector is made there, one matvec, zero host
+    allocation.  Otherwise a numpy vector is tried first, then the devices of
+    any already-loaded torch / cupy (`_device_probe`)."""
+    hint = _device_hint(matvec)
+    if hint is not None:
+        hx = _xp(hint)
+        for cplx in (False, True):               # a complex operator may reject a real vector
+            try:
+                y = matvec(_probe_vec(hx, N, hint, cplx))
+            except Exception:
+                continue
+            xp = _xp(y)
+            if xp is not None:
+                return xp.iscomplex(y), xp, y
+            break                                # host output: the numpy path decides
     x = np.cos(np.arange(N) * 0.7) + 0.1
     try:
         y = matvec(x)
@@ -452,18 +625,26 @@ def _probe_operator(matvec, N):
 
 def _device_probe(matvec, x):
     """The numpy test vector was rejected: if torch/cupy is ALREADY loaded the
-    matvec may simply insist on its own array type — retry on that device."""
+    matvec may simply insist on its own array type — retry on each of that
+    library's devices (torch: an available CUDA / MPS device first, then CPU)."""
     import sys
     for name in ("torch", "cupy"):
         mod = sys.modules.get(name)
         if mod is None:
             continue
-        for dt in (None, getattr(mod, "float32", None),
-                   getattr(mod, "complex128", None), getattr(mod, "complex64", None)):
-            try:
-                return matvec(mod.asarray(x) if dt is None else mod.asarray(x, dtype=dt))
-            except Exception:
-                pass
+        devices = [None]
+        if name == "torch":
+            devices = (["cuda"] if mod.cuda.is_available() else []) + \
+                (["mps"] if getattr(getattr(mod.backends, "mps", None), "is_available", lambda: False)()
+                 else []) + ["cpu"]
+        for dev in devices:
+            for dt in (getattr(mod, "float64", None), getattr(mod, "float32", None),
+                       getattr(mod, "complex128", None), getattr(mod, "complex64", None)):
+                try:
+                    xd = mod.asarray(x, dtype=dt) if dev is None else mod.asarray(x, dtype=dt, device=dev)
+                    return matvec(xd)
+                except Exception:
+                    pass
     return None
 
 
@@ -738,7 +919,11 @@ def _as_operator(A, N=None):
     n = int(A.shape[0])
     if N is not None and int(N) != n:
         raise ValueError(f"N={N} contradicts the operator's shape {A.shape}")
-    mv = A.matvec if hasattr(A, "matvec") else (lambda v, A=A: A @ v)
+    if hasattr(A, "matvec"):
+        return A.matvec, n
+    mv = lambda v, A=A: A @ v
+    if _xp(A) is not None:
+        mv._resona_ref = A               # device matrix: the probe starts on its device
     return mv, n
 
 
@@ -1575,11 +1760,18 @@ def grad_trace(matvec: Operator, dmatvecs: Any,
     dms = [_as_operator(d, N)[0] for d in dms]
     rng = np.random.default_rng(seed)
     Z = rng.standard_normal((probes, N)).T           # same draws as a per-probe loop
+    _, xp, ref = _probe_operator(matvec, N)
+    if xp is not None:                               # device operator: probes moved once
+        Z = xp.asarray(Z, like=ref)
     U = apply(matvec, fprime, Z, k=k) if probes > 1 else \
         apply(matvec, fprime, Z[:, 0], k=k)[:, None]  # ONE block Krylov chain
     ests = np.empty((probes, len(dms)))
     for j, dm in enumerate(dms):
-        if probes > 1 and _supports_block(dm, N):
+        if xp is not None:
+            ests[:, j] = (_cdots(U, dm(Z)) if probes > 1 and _supports_block_xp(dm, N, xp, ref)
+                          else [_rvdot(U[:, r], dm(Z[:, r])) for r in range(probes)]).real \
+                if probes > 1 else _rvdot(U[:, 0], dm(Z[:, 0]))
+        elif probes > 1 and _supports_block(dm, N):
             ests[:, j] = np.einsum('np,np->p', U, np.asarray(dm(Z)))
         else:
             for r in range(probes):

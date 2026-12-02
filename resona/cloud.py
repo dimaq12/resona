@@ -37,27 +37,27 @@ def _arnoldi_ritz(matvec, v0, k):
 
     read off the Arnoldi relation A Q_m = Q_m H_m + h_{m+1,m} q_{m+1} e_mᵀ —
     zero extra matvecs (u_j = Q_m y_j / ‖y_j‖)."""
-    from .spectral import _asarray, _host
+    from .spectral import _asarray, _astype, _dtype_of, _host, _norm, _zeros
     N = v0.shape[0]                               # v0 on a device → the basis lives there
-    q0 = v0 / np.linalg.norm(v0)
+    q0 = v0 / _norm(v0)
     w0 = _asarray(matvec(q0))
     # real operator + real probe: the whole recurrence is real — run it in real
     # arithmetic (numpy would otherwise promote a real dense A to complex on
     # every matvec with a complex vector)
-    dt = float if not (np.iscomplexobj(v0) or np.iscomplexobj(w0)) else complex
-    Q = np.zeros((N, k + 1), dt, like=v0)
+    dt = np.result_type(_dtype_of(v0), _dtype_of(w0))
+    Q = _zeros((N, k + 1), dt, v0)
     H = np.zeros((k + 1, k), complex)
     Q[:, 0] = q0
     m = k
     for j in range(k):
-        w = (w0 if j == 0 else _asarray(matvec(Q[:, j]))).astype(dt)
-        norm_before = float(np.linalg.norm(w))    # RELATIVE breakdown reference
+        w = _astype(w0 if j == 0 else _asarray(matvec(Q[:, j])), dt)
+        norm_before = _norm(w)                    # RELATIVE breakdown reference
         Qj = Q[:, :j + 1]
         for _ in range(2):                        # CGS2 (DGKS): twice is enough —
             c = Qj.conj().T @ w                   # keeps the Ritz cloud inside W(A)
             H[:j + 1, j] += _host(c)
             w -= Qj @ c
-        h = float(np.linalg.norm(w))
+        h = _norm(w)
         H[j + 1, j] = h
         # breakdown is a RELATIVE loss of rank: scale by the pre-orthogonalization
         # norm so a tiny-norm operator is not truncated by an absolute floor.

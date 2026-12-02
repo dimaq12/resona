@@ -76,6 +76,12 @@ def richardson_limit(values: Sequence, ns: Sequence, p0: float = 1.0):
     return T[L - 1][L - 1]
 
 
+def _cdt(A):
+    """complex128 on the host (as always); a device matrix keeps its precision."""
+    from .spectral import _dtype_of, _xp
+    return complex if _xp(A) is None else np.result_type(_dtype_of(A), np.complex64)
+
+
 def sigma_min(A, z, N: int | None = None, rmatvec: Callable | None = None,
               k: int = 96, seed: int = 0) -> float:
     """Smallest singular value of (A − zI).
@@ -87,11 +93,11 @@ def sigma_min(A, z, N: int | None = None, rmatvec: Callable | None = None,
     by thick-restart Lanczos (`k` = basis size per restart) to tol 1e-12; a
     RuntimeWarning is raised if it stops short.
     """
-    from .spectral import _asarray, _put, _probe_operator
+    from .spectral import _asarray, _astype, _eye, _put, _probe_operator, _svdvals
     if not callable(A):
-        M = _asarray(A).astype(complex)                      # a device matrix: SVD on its device
-        M = M - z * _put(np.eye(M.shape[0]), M)
-        return float(np.linalg.svd(M, compute_uv=False)[-1])
+        M = _astype(_asarray(A), _cdt(A))                    # a device matrix: SVD on its device
+        M = M - z * _eye(M.shape[0], M)
+        return float(_svdvals(M)[-1])
     if N is None:
         raise ValueError("sigma_min(matvec, ...) needs N")
     from .brown import _realified_AHA
@@ -129,11 +135,11 @@ def normality(A, N: int | None = None, rmatvec: Callable | None = None,
     Returns (value, stderr) — the energy and the spread of the group means / √groups.
     A STOCHASTIC estimate; never labelled exact.  The =0-iff-normal property is exact.
     """
-    from .spectral import _asarray, _supports_block, _supports_block_xp, _probe_operator
+    from .spectral import _asarray, _astype, _norm, _supports_block, _supports_block_xp, _probe_operator
     if not callable(A):
-        M = _asarray(A).astype(complex)                       # device matrix: two matmuls there
+        M = _astype(_asarray(A), _cdt(A))                     # device matrix: two matmuls there
         C = M @ M.conj().T - M.conj().T @ M
-        return float(np.linalg.norm(C) ** 2), 0.0
+        return _norm(C) ** 2, 0.0
     if N is None:
         raise ValueError("normality(matvec, ...) needs N (and rmatvec=A*·x)")
     rmv = rmatvec or A                                    # symmetric default → 0
@@ -165,7 +171,7 @@ def _omega2_curvature(family, ks, N, probes, seed):
     """E=None branch of `hard_points`: |d²Ω₂/dk²| from one block matvec and
     the two spectral edges per k — no resolvent, no CG, no energy."""
     from ._krylov import eigsh
-    from .spectral import _asarray, _device_ref, _put
+    from .spectral import _asarray, _colstack, _device_ref, _put
     if len(ks) < 11:
         raise ValueError("hard_points(E=None) needs ≥ 11 scan points (curvature + smoothing)")
     Z = None
@@ -189,11 +195,11 @@ def _omega2_curvature(family, ks, N, probes, seed):
             e0, w0 = eigsh(op, n, k=1, which="SA", tol=1e-8, v0=v0)
             em, wm = eigsh(op, n, k=1, which="LA", tol=1e-8)          # eigsh warns if not converged
             e0, em, v0 = float(e0[0]), float(em[0]), w0[:, 0]
-        HZ = (np.column_stack([_asarray(Hk(Z[:, j])) for j in range(probes)])
+        HZ = (_colstack([_asarray(Hk(Z[:, j])) for j in range(probes)])
               if callable(Hk) else _asarray(Hk @ Z))
         W = (HZ - e0 * Z) / max(em - e0, 1e-300)
-        m1 = float(np.sum(Z * W)) / (n * probes)
-        m2 = float(np.sum(W * W)) / (n * probes)
+        m1 = float((Z * W).sum()) / (n * probes)
+        m2 = float((W * W).sum()) / (n * probes)
         r = max(m2 / m1 ** 2, 1.0001)
         om[i] = 0.5 - 2.0 ** (-((r - 1) + np.sqrt(r * (r - 1))))
     d2 = np.gradient(np.gradient(om, ks), ks)
@@ -251,7 +257,7 @@ def hard_points(family: Callable, ks, B, N: int | None = None, E: float | str | 
     if E is None:
         return _omega2_curvature(family, np.atleast_1d(np.asarray(ks, float)), N,
                                  max(int(probes), 1), seed)
-    from .spectral import _asarray, _device_ref, _put
+    from .spectral import _asarray, _colstack, _device_ref, _host, _put
     if isinstance(E, str):
         if E != "auto":
             raise ValueError(f"E must be a float, None or 'auto'; got {E!r}")
@@ -261,12 +267,12 @@ def hard_points(family: Callable, ks, B, N: int | None = None, E: float | str | 
         if n is None:
             raise ValueError("hard_points(family→matvec, ...) needs N")
         if hasattr(Hm, "diagonal"):                 # explicit matrix: exact trace
-            E = float(np.mean(_asarray(Hm.diagonal())))
+            E = float(np.mean(_host(_asarray(Hm.diagonal()))))
         else:                                       # matvec: Hutchinson estimate
             Zr = np.random.default_rng(seed).choice([-1.0, 1.0], size=(n, max(int(probes), 1)))
             Zr = _put(Zr, _device_ref(Hm, n))
-            HZ = np.column_stack([_asarray(Hm(Zr[:, j])) for j in range(Zr.shape[1])])
-            E = float(np.sum(Zr * HZ)) / Zr.size
+            HZ = _colstack([_asarray(Hm(Zr[:, j])) for j in range(Zr.shape[1])])
+            E = float((Zr * HZ).sum()) / Zr.size
     import warnings
     from ._krylov import block_cg
     rng = np.random.default_rng(seed)
@@ -361,7 +367,16 @@ def pseudospectrum(A, zs, eps: float, N: int | None = None,
                    rmatvec: Callable | None = None, k: int = 96) -> np.ndarray:
     """Boolean mask of the ε-pseudospectrum  Λ_ε = { z : σ_min(A − zI) < eps }
     over an array of complex grid points zs."""
+    from .spectral import _astype, _eye, _svdvals, _to, _xp
     zs = np.asarray(zs)
+    if not callable(A) and _xp(A) is not None:   # device matrix: batched SVD on its device
+        M = _astype(A, _cdt(A)); n = M.shape[0]; I = _eye(n, M)
+        zf = zs.ravel().astype(complex); out = np.empty(len(zf), bool)
+        batch = max(1, min(len(zf), (1 << 28) // max(1, 16 * n * n)))
+        for s0 in range(0, len(zf), batch):
+            zb = _to(zf[s0:s0 + batch], M)
+            out[s0:s0 + batch] = _svdvals(M[None] - zb[:, None, None] * I[None])[:, -1] < eps
+        return out.reshape(zs.shape)
     if not callable(A):                 # dense: batched LAPACK over the grid
         M = np.asarray(A, complex); n = len(M); I = np.eye(n)
         zf = zs.ravel().astype(complex); out = np.empty(len(zf), bool)

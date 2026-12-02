@@ -116,20 +116,23 @@ def minres(op, b, rtol: float = 1e-12, maxiter: int | None = None):
     inner products (complex right-hand sides are exact).  Returns (x, info):
     info = 0 converged, 1 maxiter reached.  A device b (CuPy) keeps every vector
     on the device."""
-    from .spectral import _asarray
+    from .spectral import _asarray, _dtype_of, _norm, _zeros, _xp
     b = _asarray(b)
     n = b.shape[0]; maxiter = maxiter or 5 * n
-    x = np.zeros_like(b, dtype=complex if np.iscomplexobj(b) else float)
-    beta1 = float(np.linalg.norm(b))
+    dt = complex if np.iscomplexobj(np.zeros(0, _dtype_of(b))) else float
+    xp = _xp(b)
+    rdot = (lambda a, c: float(np.real(np.vdot(a, c)))) if xp is None else xp.rdot
+    x = _zeros(b.shape, dt, b)
+    beta1 = _norm(b)
     if beta1 == 0:
         return x, 0
-    v_old = np.zeros_like(x); v = b / beta1; beta = beta1
-    w_old = np.zeros_like(x); w = np.zeros_like(x)
+    v_old = _zeros(b.shape, dt, b); v = b / beta1; beta = beta1
+    w_old = _zeros(b.shape, dt, b); w = _zeros(b.shape, dt, b)
     c_old = c = 1.0; s_old = s = 0.0; eta = beta1
     for _ in range(maxiter):
-        Av = _asarray(op(v)); alpha = float(np.real(np.vdot(v, Av)))
+        Av = _asarray(op(v)); alpha = rdot(v, Av)
         u = Av - alpha * v - beta * v_old
-        beta_new = float(np.linalg.norm(u))
+        beta_new = _norm(u)
         d0 = c * alpha - c_old * s * beta
         d1 = np.hypot(d0, beta_new)
         d2 = s * alpha + c_old * c * beta
@@ -207,24 +210,25 @@ def block_cg(op, B, X0=None, rtol: float = 1e-7, maxiter: int = 2000):
     """Conjugate gradients on every column of B at once (one block op per step);
     converged columns leave the block.  op must accept (N, p) blocks.
     Returns (X, n_unconverged).  A device B (CuPy) keeps the block on the device."""
-    from .spectral import _asarray
-    B = _asarray(B); vec = B.ndim == 1
+    from .spectral import _asarray, _astype, _cdots, _colnorms, _copy, _dtype_of, _put, _zeros
+    B = _asarray(B); vec = len(B.shape) == 1
     if vec:
         B = B[:, None]
-    dt = np.result_type(B.dtype, float)
-    X = np.zeros_like(B, dtype=dt) if X0 is None else _asarray(X0).astype(dt, copy=True).reshape(B.shape)
-    R = B - _asarray(op(X)).reshape(B.shape); P = R.copy()
-    rr = np.einsum('np,np->p', R.conj(), R).real
-    tol = rtol * np.linalg.norm(B, axis=0)
+    dt = np.result_type(_dtype_of(B), float)
+    X = _zeros(B.shape, dt, B) if X0 is None else _astype(_asarray(X0), dt).reshape(B.shape)
+    R = B - _asarray(op(X)).reshape(B.shape); P = _copy(R)
+    put = lambda a: _put(a, X)                                   # per-column scalars → X's device
+    rr = _cdots(R, R).real
+    tol = rtol * _colnorms(B)
     act = np.nonzero(np.sqrt(rr) > tol)[0]
     for _ in range(maxiter):
         if act.size == 0:
             break
         Pa = P[:, act]; AP = _asarray(op(Pa)).reshape(Pa.shape)
-        alpha = rr[act] / np.einsum('np,np->p', Pa.conj(), AP).real
-        X[:, act] += alpha * Pa; R[:, act] -= alpha * AP
-        rr_new = np.einsum('np,np->p', R[:, act].conj(), R[:, act]).real
-        P[:, act] = R[:, act] + (rr_new / rr[act]) * Pa
+        alpha = rr[act] / _cdots(Pa, AP).real
+        X[:, act] += put(alpha) * Pa; R[:, act] -= put(alpha) * AP
+        rr_new = _cdots(R[:, act], R[:, act]).real
+        P[:, act] = R[:, act] + put(rr_new / rr[act]) * Pa
         rr[act] = rr_new
         act = act[np.sqrt(rr_new) > tol[act]]
     return (X[:, 0] if vec else X), int(act.size)
@@ -241,7 +245,7 @@ def eigsh(op, N: int, k: int = 1, which: str = "SA", v0=None, tol: float = 1e-10
     Wu–Simon sense, deterministic, no ARPACK.  Returns (vals, vecs), ascending.
     A device operator or v0 (CuPy) keeps V and AV on the device; only the m×m
     Rayleigh quotient visits the host."""
-    from .spectral import _asarray, _device_ref, _host, _put
+    from .spectral import _asarray, _astype, _colnorms, _device_ref, _dtype_of, _host, _norm, _put, _to, _xp, _zeros
     k = int(k)
     if k >= N:
         raise ValueError("eigsh needs k < N")
@@ -249,12 +253,12 @@ def eigsh(op, N: int, k: int = 1, which: str = "SA", v0=None, tol: float = 1e-10
     m = max(m, min(N, k + 2))
     rng = np.random.default_rng(0)
     ref = _device_ref(op, N, v0)
-    put = lambda a: _put(a, ref)
-    q = put(np.asarray(rng.standard_normal(N) if v0 is None else _host(v0)))
+    q = _put(np.asarray(rng.standard_normal(N) if v0 is None else _host(v0)), ref)
     probe = _asarray(op(q))
-    dt = np.result_type(q.dtype, probe.dtype, float)
-    q = q.astype(dt) / np.linalg.norm(q)
-    V = np.zeros((N, m), dt, like=q); AV = np.zeros((N, m), dt, like=q); j = 0
+    dt = np.result_type(_dtype_of(q), _dtype_of(probe), float)
+    q = _astype(q, dt) / _norm(q)
+    put = (lambda a: a) if _xp(q) is None else (lambda a: _to(a, q))   # host → the basis' device AND dtype
+    V = _zeros((N, m), dt, q); AV = _zeros((N, m), dt, q); j = 0
     sign = 1.0 if which == "SA" else -1.0
     keep = max(k, min(k + 4, m - 2))
     th = None
@@ -262,21 +266,21 @@ def eigsh(op, N: int, k: int = 1, which: str = "SA", v0=None, tol: float = 1e-10
         while j < m:
             for _ in range(2):                                   # full reorthogonalization
                 q = q - V[:, :j] @ (V[:, :j].conj().T @ q)
-            nq = float(np.linalg.norm(q))
+            nq = _norm(q)
             if nq < 1e-13:                                       # invariant subspace: random direction
-                q = put(rng.standard_normal(N)).astype(dt)
+                q = put(rng.standard_normal(N))
                 for _ in range(2):
                     q = q - V[:, :j] @ (V[:, :j].conj().T @ q)
-                nq = float(np.linalg.norm(q))
+                nq = _norm(q)
             q = q / nq
-            Aq = _asarray(op(q)).astype(dt, copy=False)
+            Aq = _astype(_asarray(op(q)), dt, copy=False)
             V[:, j] = q; AV[:, j] = Aq; j += 1
             q = Aq
         T = _host(V.conj().T @ AV); T = 0.5 * (T + T.conj().T)
         th, Y = np.linalg.eigh(T)
         o = np.argsort(sign * th); th, Y = th[o], Y[:, o]
         Yk = put(Y[:, :k]); X = V @ Yk; AX = AV @ Yk
-        res = _host(np.linalg.norm(AX - X * put(th[:k]), axis=0))
+        res = _colnorms(AX - X * put(th[:k]))
         scale = max(1.0, float(np.abs(th).max()))
         if np.all(res <= tol * scale) or m >= N:                    # m = N: the projection is exact
             o2 = np.argsort(th[:k])
@@ -284,7 +288,7 @@ def eigsh(op, N: int, k: int = 1, which: str = "SA", v0=None, tol: float = 1e-10
         Yk = put(Y[:, :keep])                                      # thick restart: keep wanted Ritz pairs
         V[:, :keep] = V @ Yk; AV[:, :keep] = AV @ Yk; j = keep
         r_all = AV[:, :k] - V[:, :k] * put(th[:k])                 # continue from the worst wanted residual
-        q = r_all[:, int(np.argmax(_host(np.linalg.norm(r_all, axis=0))))]
+        q = r_all[:, int(np.argmax(_colnorms(r_all)))]
     import warnings
     warnings.warn(f"eigsh: {k} Ritz pairs not converged to tol={tol:g} after {maxiter} restarts "
                   "(max residual returned as-is); raise maxiter or ncv", RuntimeWarning, stacklevel=2)

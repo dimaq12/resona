@@ -99,12 +99,22 @@ def _realified_AHA(matvec, rmatvec, N, z):
     complex call (not Au and Av separately): one matvec + one rmatvec per
     application.
     """
+    from .spectral import _complexified, _concat0, _xp
     zc = complex(z)
+    dev = {}                                     # device x: matvecs that accept C^N, made once
 
     def AHA(x):
+        xp = _xp(x)
+        mv, rmv = matvec, rmatvec
+        if xp is not None:
+            if not dev:
+                dev["mv"], dev["rmv"] = _complexified(matvec, xp), _complexified(rmatvec, xp)
+            mv, rmv = dev["mv"], dev["rmv"]
         w = x[:N] + 1j * x[N:]
-        bw = matvec(w) - zc * w                  # (A − z) w
-        btw = rmatvec(bw) - zc.conjugate() * bw  # (A − z)^* (A − z) w
+        bw = mv(w) - zc * w                      # (A − z) w
+        btw = rmv(bw) - zc.conjugate() * bw      # (A − z)^* (A − z) w
+        if xp is not None:
+            return _concat0([xp.mod.real(btw), xp.mod.imag(btw)])
         return np.concatenate([np.real(btw), np.imag(btw)], axis=0)
 
     return AHA
@@ -121,6 +131,7 @@ def _coerce(A, N, rmatvec, assume_self_adjoint=False):
     A, where A^* = A) is required — using A as its own adjoint silently is the
     classic non-Hermitian trap and is refused.
     """
+    from .spectral import _astype, _xp
     if callable(A):
         if N is None:
             raise ValueError("brown: a matvec needs N (and rmatvec = A^*·x for a "
@@ -131,9 +142,15 @@ def _coerce(A, N, rmatvec, assume_self_adjoint=False):
                 "adjoint, or assume_self_adjoint=True for a genuinely "
                 "self-adjoint A")
         rmv = rmatvec if rmatvec is not None else A     # self-adjoint: A^* = A
-        mv_c = lambda x, f=A: np.asarray(f(np.asarray(x, complex)), complex)
-        rmv_c = lambda x, f=rmv: np.asarray(f(np.asarray(x, complex)), complex)
+        mv_c = lambda x, f=A: (np.asarray(f(np.asarray(x, complex)), complex)
+                               if _xp(x) is None else f(x))     # device x: AHA complexifies
+        rmv_c = lambda x, f=rmv: (np.asarray(f(np.asarray(x, complex)), complex)
+                                  if _xp(x) is None else f(x))
         return mv_c, rmv_c, int(N)
+    if _xp(A) is not None:                              # device matrix: stays on its device
+        from .defect import _cdt
+        M = _astype(A, _cdt(A)); Mc = M.conj().T
+        return (lambda x: M @ x), (lambda x: Mc @ x), M.shape[0]
     M = np.asarray(A, complex)
     n = M.shape[0]
     Mc = M.conj().T

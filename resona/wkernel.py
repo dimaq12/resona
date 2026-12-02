@@ -50,7 +50,7 @@ def _match(V, Vm):
     vector near a crossing and lose a branch for good; this cannot."""
     from ._krylov import linear_sum_assignment
     from .spectral import _host
-    _, perm = linear_sum_assignment(-_host(np.abs(V.conj().T @ Vm) ** 2))
+    _, perm = linear_sum_assignment(-np.abs(_host(V.conj().T @ Vm)) ** 2)
     return perm
 
 
@@ -82,11 +82,11 @@ def hessian(eigvals, eigvecs, perturbations: Sequence, modes=None,
     `gap_tol` are dropped from the sum (degenerate perturbation theory is a
     different object), so H is meaningless for a degenerate λ_i.
     """
-    from .spectral import _asarray
+    from .spectral import _asarray, _astype, _dtype_of, _host
     lam = np.asarray(eigvals, float)
     V = _asarray(eigvecs)                                     # device eigenvectors stay on the device
-    if not np.issubdtype(V.dtype, np.inexact):
-        V = V.astype(float)
+    if not np.issubdtype(_dtype_of(V), np.inexact):
+        V = _astype(V, float)
     N = len(lam)
     if V.ndim == 2 and V.shape[1] == N and V.shape[0] > N:
         if A0 is None:
@@ -97,9 +97,10 @@ def hessian(eigvals, eigvecs, perturbations: Sequence, modes=None,
     idx = (np.arange(N) if modes is None else
            np.arange(min(int(modes), N)) if np.ndim(modes) == 0 else np.asarray(modes, int))
     Bs = list(perturbations)
+    BVs = [np.column_stack([_host(B(V[:, p])) for p in range(N)]) if callable(B) else _host(B @ V)
+           for B in Bs]                                       # dense O(N³) path: products on V's device,
+    V = _host(V)                                              # the sums over p on the host
     Vi = V[:, idx].conj().T                                   # (m, N)
-    BVs = [np.column_stack([np.asarray(B(V[:, p])) for p in range(N)]) if callable(B) else np.asarray(B @ V)
-           for B in Bs]
     cplx = np.iscomplexobj(V) or any(np.iscomplexobj(BV) for BV in BVs)   # real V + imaginary B (a flux)
     Mj = np.empty((len(Bs), len(idx), N), complex if cplx else float)
     for j, BV in enumerate(BVs):
@@ -113,7 +114,7 @@ def hessian(eigvals, eigvecs, perturbations: Sequence, modes=None,
 def _hessian_sternheimer(lam, V, Bs, modes, gap_tol, A0, tol):
     """Second-order Jacobian from m < N eigenpairs: Dalgarno–Lewis / Sternheimer."""
     from ._krylov import minres
-    from .spectral import _asarray
+    from .spectral import _asarray, _rvdot
     n, m = V.shape
     idx = (np.arange(m) if modes is None else
            np.arange(min(int(modes), m)) if np.ndim(modes) == 0 else np.asarray(modes, int))
@@ -135,7 +136,7 @@ def _hessian_sternheimer(lam, V, Bs, modes, gap_tol, A0, tol):
             dv.append(proj(x))
         for j in range(len(Bs)):
             for l in range(len(Bs)):
-                H[r, j, l] = 2.0 * float(np.real(np.vdot(BV[j], dv[l])))   # ⟨v_i|B_j|δv_l⟩ (B_j Hermitian)
+                H[r, j, l] = 2.0 * _rvdot(BV[j], dv[l])   # ⟨v_i|B_j|δv_l⟩ (B_j Hermitian)
     return H
 
 def design(W, target_shift, reg: float = 0.0, rcond: float | None = None) -> np.ndarray:
@@ -250,13 +251,7 @@ def track(A0, perturbations: Sequence, path, steps: int = 1,
             w, Vf = np.linalg.eigh(dense)
             sel = np.arange(kg) if which == "SA" else np.arange(N - kg, N)
             return w[sel], Vf[:, sel]
-        try:
-            return eigsh(lambda x: mat @ x, N, k=kg, which=which, v0=hint[0])
-        except Exception as e:                       # non-convergence → a clear error
-            raise RuntimeError(
-                f"track: eigsh failed to converge for the bottom/top-{kg} block "
-                f"(N={N}, which={which}); raise |modes|, use modes='all', or "
-                f"precondition the family.") from e
+        return eigsh(lambda x: mat @ x, N, k=kg, which=which, v0=hint[0])   # warns if unconverged
 
     def Bmv(j, v):
         B = Bs[j]; return B(v) if callable(B) else (B @ v)
