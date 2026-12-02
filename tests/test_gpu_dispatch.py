@@ -187,27 +187,26 @@ def test_shim_apply_complex_hermitian():
 
 
 def test_shim_kpm_deflate_zoom_match_numpy():
-    # every engine, deflation and zoom run on a device operator (the shim here)
+    # every engine, deflation and zoom run on a device operator (the shim here).
+    # The device path sums in a different order than numpy; unconverged interior Ritz
+    # / KPM nodes amplify that (identical with OpenBLAS, ~1e-7 apart with Apple
+    # Accelerate), so the runs are compared by what the nodes are used for.
     N = 160
     A = _sym(N) + 3 * np.eye(N)
     mv_np = lambda v: A @ v
     mv_sh = lambda v: ShimArray(A @ _u(v))
-    s_np = Spectral.of(mv_np, N, k=24, probes=4, deflate=3)
-    s_sh = Spectral.of(mv_sh, N, k=24, probes=4, deflate=3)
-    assert np.allclose(np.sort(s_np.nodes), np.sort(s_sh.nodes), atol=1e-9)
-    assert np.isclose(s_np.trace(np.log), s_sh.trace(np.log), rtol=1e-10)
-    # KPM: Gauss nodes are recovered from a smoothed density by an ill-conditioned
-    # recurrence (a 1e-15 change of the operator moves interior nodes by ~1e-12 with
-    # OpenBLAS, ~1e-7 with Accelerate), so compare what the nodes are used for
-    k_np = Spectral.of(mv_np, N, k=24, probes=4, engine="kpm")
-    k_sh = Spectral.of(mv_sh, N, k=24, probes=4, engine="kpm")
-    for f in (np.log, np.sqrt, lambda x: x ** 2, np.exp):
-        assert np.isclose(k_np.trace(f), k_sh.trace(f), rtol=1e-9)
-    assert np.allclose(np.sort(k_np.nodes), np.sort(k_sh.nodes), atol=1e-5)
+    fs = (np.log, np.sqrt, lambda x: x ** 2, np.exp)
+    for kw in ({"deflate": 3}, {"engine": "kpm"}):
+        s_np = Spectral.of(mv_np, N, k=24, probes=4, **kw)
+        s_sh = Spectral.of(mv_sh, N, k=24, probes=4, **kw)
+        for f in fs:
+            assert np.isclose(s_np.trace(f), s_sh.trace(f), rtol=1e-9), kw
+        assert np.allclose(np.sort(s_np.nodes), np.sort(s_sh.nodes), atol=1e-5), kw
     z_np = Spectral.of(mv_np, N, k=24, probes=4).zoom(2.5, 3.5, k=16, probes=2, degree=40)
     z_sh = Spectral.of(mv_sh, N, k=24, probes=4).zoom(2.5, 3.5, k=16, probes=2, degree=40)
-    assert np.allclose(z_np.nodes, z_sh.nodes, atol=1e-9)
-    assert np.allclose(z_np.weights, z_sh.weights, atol=1e-12)
+    for g in (lambda x: np.ones_like(x), lambda x: x, lambda x: x ** 2):   # window count and moments
+        assert np.isclose((z_np.weights * g(z_np.nodes)).sum(), (z_sh.weights * g(z_sh.nodes)).sum(), rtol=1e-9)
+    assert np.allclose(np.sort(z_np.nodes), np.sort(z_sh.nodes), atol=1e-5)
 
 
 def test_shim_chosen_vector_reads_match_numpy():

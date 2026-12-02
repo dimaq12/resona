@@ -44,7 +44,7 @@ from .cloud import cloud, Cloud
 #: convenience: ``resona.of(matvec, N)`` == ``Spectral.of(matvec, N)``
 of = Spectral.of
 
-__version__ = "5.0.2"
+__version__ = "5.0.3"
 __all__ = ["Spectral", "of", "apply", "quadform", "local_spectrum", "local_density",
            "from_measure", "from_eigenbasis", "synthesize", "grad_trace", "cloud",
            "Cloud", "wkernel", "lift", "beta", "defect", "free", "subordination",
