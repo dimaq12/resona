@@ -3,6 +3,15 @@
 All notable changes to resona.  The discipline throughout: every number below
 is printed by a test or a gallery stand, not asserted by hand.
 
+## [5.0.2] — 2026-12-02
+The macOS wheel.  Library code is the same as 5.0.1.
+- Wheels for Linux (manylinux_2_17 x86_64), Windows (win_amd64) and macOS (arm64),
+  one `cp311-abi3` wheel each.  The 5.0.1 macOS build stopped on a test, not on
+  the library: the device-vs-host KPM comparison checked Gauss node positions,
+  which the KPM recurrence recovers ill-conditioned (Accelerate moved interior
+  nodes by ~1e-7; traces of log, sqrt, x² and exp agreed to 1e-16).  The test now
+  compares those reads.
+
 ## [5.0.1] — 2026-12-02
 Binary wheels for Linux, Windows and macOS, and two solver fixes found by the
 Windows wheel build.
