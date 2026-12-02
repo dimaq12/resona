@@ -19,12 +19,12 @@ dequantizable-vs-quantum, easy-vs-hard, from the signal itself.
 """
 from __future__ import annotations
 
-from typing import Sequence
+from typing import NamedTuple, Sequence
 
 import numpy as np
 
 __all__ = ["lift_rank", "is_extractable", "level_spacing_ratio", "rmt_class", "weyl_exponent",
-           "mp_rank", "extraction_cost", "fit_law"]
+           "mp_rank", "mp_spikes", "MPSpikes", "extraction_cost", "fit_law"]
 
 
 def lift_rank(signal: Sequence, k: int = 60) -> float:
@@ -225,7 +225,7 @@ def mp_rank(A, N: int | None = None, probes: int = 32, rtol: float = 1e-8,
     for a tighter read.
     """
     from .spectral import (_as_operator, _supports_block, _supports_block_xp, _asarray,
-                           _host, _put, _probe_operator, _xp)
+                           _host, _mean0, _put, _probe_operator, _svdvals, _xp)
     p = int(probes)
     if p < 2:
         raise ValueError("mp_rank needs probes ≥ 2 (the U-statistic uses distinct pairs)")
@@ -242,7 +242,7 @@ def mp_rank(A, N: int | None = None, probes: int = 32, rtol: float = 1e-8,
         if n <= m:                                   # sketch the column side: B = XᴴX
             Y = _asarray(X @ _put(rng.standard_normal((n, p)), X))
             if center:                               # (I − 11ᵀ/m) X G  =  Y − mean₀(Y)
-                Y = Y - Y.mean(axis=0, keepdims=True)
+                Y = Y - _mean0(Y)
         else:                                        # sketch the row side: X Xᴴ, same spectrum
             G = rng.standard_normal((m, p))
             if center:                               # Xᴴ (I − 11ᵀ/m) G  =  Xᴴ (G − mean₀(G))
@@ -267,9 +267,9 @@ def mp_rank(A, N: int | None = None, probes: int = 32, rtol: float = 1e-8,
             Y = (np.asarray(matvec(G)) if explicit or _supports_block(matvec, dim)
                  else np.column_stack([np.asarray(matvec(G[:, j])) for j in range(p)]))
         if center:                                   # square data matrix: centre its rows
-            Y = Y - Y.mean(axis=0, keepdims=True)
+            Y = Y - _mean0(Y)
         Gm = (G.T @ Y) if gram else (Y.conj().T @ Y)  # (gᵢᵀ C gⱼ)  vs  (gᵢᵀ AᴴA gⱼ)
-    sv = _host(np.linalg.svd(Y, compute_uv=False))   # device sketch: only p numbers and
+    sv = _svdvals(Y)                                 # device sketch: only p numbers and
     Gm = _host(Gm)                                   # the p×p Gram cross to the host
     if sv.size == 0 or sv[0] == 0.0:
         return 0.0, 0.0
@@ -280,6 +280,94 @@ def mp_rank(A, N: int | None = None, probes: int = 32, rtol: float = 1e-8,
     t11 = float((d.sum() ** 2 - (d ** 2).sum()) / (p * (p - 1)))
     eff = float(np.clip(t11 / t2, 1.0, dim)) if t2 > 0 else 0.0
     return sketch, eff
+
+
+def _mp_cdf(x: float, beta: float) -> float:
+    """CDF of the Marchenko–Pastur law (ratio β ≤ 1, unit variance) at x.
+    With t = λ₋ + (λ₊−λ₋)(1−cos θ)/2 the square-root edges become sin²θ — a
+    smooth integrand, so 64-point Gauss–Legendre is exact to rounding."""
+    lo, hi = (1 - np.sqrt(beta)) ** 2, (1 + np.sqrt(beta)) ** 2
+    if x <= lo:
+        return 0.0
+    if x >= hi:
+        return 1.0
+    th1 = np.arccos(1.0 - 2.0 * (x - lo) / (hi - lo))
+    g, w = np.polynomial.legendre.leggauss(64)
+    th = 0.5 * th1 * (g + 1.0)
+    t = lo + 0.5 * (hi - lo) * (1.0 - np.cos(th))
+    h = 0.5 * (hi - lo)
+    return float(0.5 * th1 * np.sum(w * (h * np.sin(th)) ** 2 / (2 * np.pi * beta * t)))
+
+
+def _mp_median(beta: float) -> float:
+    """Median μ_β of the unit-variance Marchenko–Pastur law (bisection on the CDF)."""
+    a, b = (1 - np.sqrt(beta)) ** 2, (1 + np.sqrt(beta)) ** 2
+    for _ in range(60):
+        c = 0.5 * (a + b)
+        a, b = (c, b) if _mp_cdf(c, beta) < 0.5 else (a, c)
+    return 0.5 * (a + b)
+
+
+class MPSpikes(NamedTuple):
+    """`mp_spikes` result.  ``spikes``: eigenvalues of the Gram above the MP edge;
+    ``gd_rank``: above the Gavish–Donoho optimal hard threshold (≥ the edge);
+    ``edge``: the bulk edge in the units of XᴴX/max(m, n); ``sigma2``: the noise variance σ̂²."""
+    spikes: int
+    gd_rank: int
+    edge: float
+    sigma2: float
+
+
+def mp_spikes(X, center: bool = False) -> MPSpikes:
+    """How many singular directions of a DATA matrix X (m×n) stand above the
+    Marchenko–Pastur noise bulk — the signal rank of X = S + σZ, σ unknown.
+
+    The noise level is read from the bulk itself (Gavish–Donoho 2014:
+    σ̂² = median(λ)/μ_β, λ the eigenvalues of XᴴX/max(m, n) — the smaller Gram,
+    one GEMM + one eigvalsh, on X's device for torch / CuPy — β = min/max, μ_β
+    the exact MP median), refined to a fixed point that takes the r counted
+    spikes OUT: the d−r bulk values are the noise on the (D−r)×(d−r)
+    complement of the signal, an MP law of ratio (d−r)/(D−r) scaled by (D−r)/D
+    — with many spikes the plain median over-reads σ² and under-counts (see
+    tests/test_mp_spikes.py for the measured counts).  Then
+        spikes  = #{λ > the bulk edge}           (the complement's MP edge)
+        gd_rank = #{λ > σ̂²·λ*(β)²}             (Gavish–Donoho optimal hard threshold)
+    Truncating the SVD at ``gd_rank`` is the GD denoiser of S (measured: Frobenius
+    error to S 0.24 vs 0.78 for raw X on a 400×150 rank-10 matrix).
+
+    ``spikes`` counts at the edge itself, where the top noise eigenvalue sits
+    with O(max(m,n)^{-2/3}) Tracy–Widom scatter: on pure noise it reads 0 or 1;
+    ``gd_rank`` sits safely above the edge.  The median is robust while the
+    spikes are a minority of the min(m, n) values.  Unlike `mp_rank`
+    (a sketch of rank and participation ratio, matrix-free) this needs the
+    explicit matrix and has no saturation.  ``center=True`` removes the
+    column means first (rows = samples).
+    """
+    from .spectral import _asarray, _host, _mean0, _xp
+    if hasattr(X, "toarray"):
+        X = X.toarray()
+    X = _asarray(X)
+    if len(X.shape) != 2:
+        raise ValueError("mp_spikes needs a 2-D data matrix")
+    if center:
+        X = X - _mean0(X)
+    m, n = int(X.shape[0]), int(X.shape[1])
+    d, D = min(m, n), max(m, n)
+    beta = d / D
+    G = (X.conj().T @ X) if n <= m else (X @ X.conj().T)
+    xp = _xp(G)
+    lam = (np.linalg.eigvalsh(G) if xp is None else _host(xp.mod.linalg.eigvalsh(G))) / D
+    lam = np.sort(lam)
+    r, seen = 0, set()
+    while r not in seen:                         # bulk-quantile fixed point (a few rounds)
+        seen.add(r)
+        b_r = (d - r) / (D - r)                  # the bulk: σZ on the (D−r)×(d−r) complement
+        sigma2 = float(np.median(lam[:d - r])) / ((D - r) / D * _mp_median(b_r))
+        edge = sigma2 * (D - r) / D * (1 + np.sqrt(b_r)) ** 2
+        r = min(int(np.sum(lam > edge)), d - 1)
+    lstar2 = 2 * (beta + 1) + 8 * beta / ((beta + 1) + np.sqrt(beta ** 2 + 14 * beta + 1))
+    return MPSpikes(int(np.sum(lam > edge)), int(np.sum(lam > sigma2 * lstar2)),
+                    float(edge), sigma2)
 
 
 def extraction_cost(eps, dist, a: float = 1.0, b: float = 1.0,
