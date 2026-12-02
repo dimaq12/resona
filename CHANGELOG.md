@@ -13,17 +13,17 @@ The macOS wheel.  Library code is the same as 5.0.1.
   compares those reads.
 
 ## [5.0.1] — 2026-12-02
-Binary wheels for Linux, Windows and macOS, and two solver fixes found by the
-Windows wheel build.
+Binary wheels for Linux and Windows, and two solver fixes found by the Windows
+wheel build (the macOS wheel followed in 5.0.2).
 - `_krylov.gmres` on a singular operator: a zero operator raised `LinAlgError`,
   and `diag(2, 3, 0)` returned a vector of size 3e46 flagged as converged.  A
   Givens denominator below 1e-14·max|H| now ends the cycle with the best iterate
   from the non-singular part of the Krylov space and `info = -1`.
 - `solve.rayleigh_polish` stops once the eigen-residual is at rounding level,
   before solving the singular shifted system (numpy 2.4.6 on Windows raised there).
-- Wheels: one `cp311-abi3` wheel per platform (manylinux_2_17 x86_64, win_amd64,
-  macOS arm64) built and tested by `.github/workflows/wheels.yml`; the sdist
-  builds the C kernel when a compiler is present.
+- Wheels: one `cp311-abi3` wheel per platform (manylinux_2_17 x86_64, win_amd64)
+  built and tested by `.github/workflows/wheels.yml`; the sdist builds the C
+  kernel when a compiler is present.
 
 ## [5.0.0] — 2026-12-02
 numpy is the only runtime dependency; an optional C99 kernel; every Krylov entry
