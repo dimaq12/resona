@@ -10,6 +10,8 @@ Two backends are tested:
     logic without any extra dependency);
   * torch CPU tensors (skipped cleanly when torch is not installed).
 """
+import warnings
+
 import numpy as np
 import pytest
 
@@ -481,3 +483,45 @@ def test_device_entry_point_matches_numpy(name, backend):
     out = _to_host(out, b)
     tol = 1e-6 if name == "hard_points" else 1e-9       # CG tolerance 1e-7 in hard_points
     assert np.allclose(out, ref, rtol=tol, atol=tol)
+
+
+_D32 = None                                         # a module-level device diagonal (see below)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_float32_operator_on_a_module_global_stays_float32(backend):
+    # 5.1 regression: an operator naming a module-global tensor had no device
+    # hint, the opaque fallback probed float64 first and torch promoted the
+    # float32 operator — the whole harvest silently ran (and allocated) in float64
+    global _D32
+    from resona.spectral import _probe_operator, _dtype_of
+    b = _backend(backend, np.float32)
+    _D32 = b.asarray(np.linspace(0.1, 2.0, 500))
+    mv = lambda x: (_D32[:, None] * x) if len(x.shape) == 2 else _D32 * x
+    assert _dtype_of(_probe_operator(mv, 500)[2]) == np.float32
+    s = Spectral.of(mv, 500, k=24, probes=4)
+    assert abs(s.trace(lambda x: x) - np.linspace(0.1, 2.0, 500).sum()) / 525 < 2e-2
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("name", GPU_CASES)
+def test_device_entry_point_runs_in_float32(name, backend):
+    """float32 device input: every entry point runs and lands near the float64
+    numpy answer (single precision: ~1e-3 relative on these reads)."""
+    b = _backend(backend, np.float32)
+    _, A, cases = _gpu_cases()
+    f = cases[name]
+    ref = _to_host(f(A, _NP), _NP)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # fp32 CG / eigsh tolerances
+        out = _to_host(f(b.asarray(A), b), b)
+    assert np.all(np.isfinite(out))
+    tol = F32_TOL.get(name, 2e-3)
+    assert np.allclose(out, ref, rtol=tol, atol=tol * max(1.0, float(np.max(np.abs(ref)))))
+
+
+# reads that are ill-conditioned in single precision by construction
+F32_TOL = {
+    "kappa_w": 1.0,             # a first difference with eps = 1e-5: below fp32 resolution
+    "hard_points": 5e-2,        # CG to 1e-7 is not reachable in fp32
+}

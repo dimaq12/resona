@@ -111,6 +111,12 @@ def linear_sum_assignment(cost):
     return rows[o], cols[o]
 
 
+def _tol_floor(dt):
+    """10·eps of the working precision: a tolerance below it cannot be met
+    (float64: 2.2e-15, below every tolerance resona asks for; float32: 1.2e-6)."""
+    return 10.0 * float(np.finfo(np.result_type(dt, np.float32)).eps)
+
+
 def minres(op, b, rtol: float = 1e-12, maxiter: int | None = None):
     """MINRES (Paige–Saunders) for Hermitian, possibly indefinite op with CONJUGATED
     inner products (complex right-hand sides are exact).  Returns (x, info):
@@ -119,9 +125,11 @@ def minres(op, b, rtol: float = 1e-12, maxiter: int | None = None):
     from .spectral import _asarray, _dtype_of, _norm, _zeros, _xp
     b = _asarray(b)
     n = b.shape[0]; maxiter = maxiter or 5 * n
-    dt = complex if np.iscomplexobj(np.zeros(0, _dtype_of(b))) else float
     xp = _xp(b)
+    dt = (complex if np.iscomplexobj(np.zeros(0, _dtype_of(b))) else float) if xp is None \
+        else np.result_type(_dtype_of(b), np.float32)            # a device b keeps its precision
     rdot = (lambda a, c: float(np.real(np.vdot(a, c)))) if xp is None else xp.rdot
+    rtol = max(rtol, _tol_floor(dt))
     x = _zeros(b.shape, dt, b)
     beta1 = _norm(b)
     if beta1 == 0:
@@ -210,11 +218,12 @@ def block_cg(op, B, X0=None, rtol: float = 1e-7, maxiter: int = 2000):
     """Conjugate gradients on every column of B at once (one block op per step);
     converged columns leave the block.  op must accept (N, p) blocks.
     Returns (X, n_unconverged).  A device B (CuPy) keeps the block on the device."""
-    from .spectral import _asarray, _astype, _cdots, _colnorms, _copy, _dtype_of, _put, _zeros
+    from .spectral import _asarray, _astype, _cdots, _colnorms, _copy, _dtype_of, _put, _xp, _zeros
     B = _asarray(B); vec = len(B.shape) == 1
     if vec:
         B = B[:, None]
-    dt = np.result_type(_dtype_of(B), float)
+    dt = np.result_type(_dtype_of(B), float if _xp(B) is None else np.float32)   # device: keeps fp32
+    rtol = max(rtol, _tol_floor(dt))
     X = _zeros(B.shape, dt, B) if X0 is None else _astype(_asarray(X0), dt).reshape(B.shape)
     R = B - _asarray(op(X)).reshape(B.shape); P = _copy(R)
     put = lambda a: _put(a, X)                                   # per-column scalars → X's device
@@ -255,9 +264,12 @@ def eigsh(op, N: int, k: int = 1, which: str = "SA", v0=None, tol: float = 1e-10
     ref = _device_ref(op, N, v0)
     q = _put(np.asarray(rng.standard_normal(N) if v0 is None else _host(v0)), ref)
     probe = _asarray(op(q))
-    dt = np.result_type(_dtype_of(q), _dtype_of(probe), float)
+    dt = np.result_type(_dtype_of(q), _dtype_of(probe), float if _xp(q) is None else np.float32)
+    tol = max(tol, _tol_floor(dt))
     q = _astype(q, dt) / _norm(q)
-    put = (lambda a: a) if _xp(q) is None else (lambda a: _to(a, q))   # host → the basis' device AND dtype
+    xq = _xp(q)
+    put = (lambda a: a) if xq is None else (lambda a: _to(a, q))   # host → the basis' device AND dtype
+    H = (lambda X: X.conj().T) if xq is None else (lambda X: xq.conj(X).T)   # conjugate transpose
     V = _zeros((N, m), dt, q); AV = _zeros((N, m), dt, q); j = 0
     sign = 1.0 if which == "SA" else -1.0
     keep = max(k, min(k + 4, m - 2))
@@ -265,18 +277,18 @@ def eigsh(op, N: int, k: int = 1, which: str = "SA", v0=None, tol: float = 1e-10
     for outer in range(maxiter):
         while j < m:
             for _ in range(2):                                   # full reorthogonalization
-                q = q - V[:, :j] @ (V[:, :j].conj().T @ q)
+                q = q - V[:, :j] @ (H(V[:, :j]) @ q)
             nq = _norm(q)
             if nq < 1e-13:                                       # invariant subspace: random direction
                 q = put(rng.standard_normal(N))
                 for _ in range(2):
-                    q = q - V[:, :j] @ (V[:, :j].conj().T @ q)
+                    q = q - V[:, :j] @ (H(V[:, :j]) @ q)
                 nq = _norm(q)
             q = q / nq
             Aq = _astype(_asarray(op(q)), dt, copy=False)
             V[:, j] = q; AV[:, j] = Aq; j += 1
             q = Aq
-        T = _host(V.conj().T @ AV); T = 0.5 * (T + T.conj().T)
+        T = _host(H(V) @ AV); T = 0.5 * (T + T.conj().T)
         th, Y = np.linalg.eigh(T)
         o = np.argsort(sign * th); th, Y = th[o], Y[:, o]
         Yk = put(Y[:, :k]); X = V @ Yk; AX = AV @ Yk

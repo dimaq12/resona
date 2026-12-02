@@ -304,7 +304,7 @@ def _is_complex_operator(matvec, N):
 
 def _xp(x):
     """The array-namespace adapter for x, or None when x is numpy's business."""
-    if isinstance(x, np.ndarray) or not hasattr(x, "shape"):
+    if isinstance(x, (np.ndarray, type)) or not hasattr(x, "shape"):
         return None
     ns = getattr(x, "__array_namespace__", None)
     if ns is not None:
@@ -548,9 +548,10 @@ def _device_ref(matvec, N, *arrays):
 
 def _device_hint(f, depth=2):
     """A device array the callable is built from — set by `_as_operator`, the
-    tensor behind a bound method (``M.__matmul__``), or one captured by a closure
-    or default argument (``lambda x: M @ x``), searched `depth` wrappers deep —
-    else None.  Only a hint: the probe below still verifies it with a matvec."""
+    tensor behind a bound method (``M.__matmul__``), or one captured by a closure,
+    a default argument or a module global it names (``lambda x: M @ x``),
+    searched `depth` wrappers deep — else None.  Only a hint: the probe below
+    still verifies it with a matvec."""
     for t in (getattr(f, "_resona_ref", None), getattr(f, "__self__", None)):
         if t is not None and _xp(t) is not None:
             return t
@@ -561,6 +562,9 @@ def _device_hint(f, depth=2):
         except ValueError:                       # empty cell
             pass
     cells += list(getattr(f, "__defaults__", None) or ())
+    code, glb = getattr(f, "__code__", None), getattr(f, "__globals__", None)
+    if code is not None and glb is not None:
+        cells += [glb[n] for n in code.co_names if n in glb]
     cells += [v for c in cells if isinstance(c, dict) for v in c.values()]
     for c in cells:
         if _xp(c) is not None:
@@ -645,7 +649,10 @@ def _probe_operator(matvec, N):
 def _device_probe(matvec, x):
     """The numpy test vector was rejected: if torch/cupy is ALREADY loaded the
     matvec may simply insist on its own array type — retry on each of that
-    library's devices (torch: an available CUDA / MPS device first, then CPU)."""
+    library's devices (torch: an available CUDA / MPS device first, then CPU).
+    Single precision is tried first: the operator's OUTPUT fixes the precision
+    (a float64 operator promotes or rejects a float32 probe; a float32 one
+    would be silently promoted by a float64 probe)."""
     import sys
     for name in ("torch", "cupy"):
         mod = sys.modules.get(name)
@@ -657,8 +664,8 @@ def _device_probe(matvec, x):
                 (["mps"] if getattr(getattr(mod.backends, "mps", None), "is_available", lambda: False)()
                  else []) + ["cpu"]
         for dev in devices:
-            for dt in (getattr(mod, "float64", None), getattr(mod, "float32", None),
-                       getattr(mod, "complex128", None), getattr(mod, "complex64", None)):
+            for dt in (getattr(mod, "float32", None), getattr(mod, "float64", None),
+                       getattr(mod, "complex64", None), getattr(mod, "complex128", None)):
                 try:
                     xd = mod.asarray(x, dtype=dt) if dev is None else mod.asarray(x, dtype=dt, device=dev)
                     return matvec(xd)
@@ -1859,9 +1866,8 @@ def grad_trace(matvec: Operator, dmatvecs: Any,
     ests = np.empty((probes, len(dms)))
     for j, dm in enumerate(dms):
         if xp is not None:
-            ests[:, j] = (_cdots(U, dm(Z)) if probes > 1 and _supports_block_xp(dm, N, xp, ref)
-                          else [_rvdot(U[:, r], dm(Z[:, r])) for r in range(probes)]).real \
-                if probes > 1 else _rvdot(U[:, 0], dm(Z[:, 0]))
+            ests[:, j] = (_cdots(U, dm(Z)).real if probes > 1 and _supports_block_xp(dm, N, xp, ref)
+                          else [_rvdot(U[:, r], dm(Z[:, r])) for r in range(probes)])
         elif probes > 1 and _supports_block(dm, N):
             ests[:, j] = np.einsum('np,np->p', U, np.asarray(dm(Z)))
         else:
