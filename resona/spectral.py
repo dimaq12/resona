@@ -69,19 +69,21 @@ def _supports_block(matvec, N):
         return False
 
 
-def _lanczos_block(matvec, V0, k, basis=False):
+def _lanczos_block(matvec, V0, k, basis=False, reorth=True):
     """`probes` independent Lanczos recurrences advanced together — one BLOCK
     matvec per step (BLAS-3) instead of `probes` single matvecs.  Identical math
     per probe (same probe vectors, full reorthogonalization); returns the list
     of (alpha, beta) pairs, one per probe — or (alpha, beta, V) with each
-    probe's (N, m) Krylov basis when ``basis=True`` (host path only)."""
+    probe's (N, m) Krylov basis when ``basis=True`` (host path only).
+    ``reorth=False``: the bare three-term recurrence — no basis is stored."""
     xp = _xp(V0)
     if xp is not None:                  # device block → device recurrence
-        return _lanczos_block_xp(matvec, V0, k, xp)
+        return _lanczos_block_xp(matvec, V0, k, xp, reorth)
     N, p = V0.shape
     cplx = np.iscomplexobj(V0)                                   # complex HERMITIAN: same recurrence,
     Q = V0 / np.linalg.norm(V0, axis=0)                          # conjugated inner products, real (α, β)
-    V = np.zeros((p, k, N), Q.dtype); V[:, 0, :] = Q.T           # (p, k, N): each probe's
+    if reorth:
+        V = np.zeros((p, k, N), Q.dtype); V[:, 0, :] = Q.T       # (p, k, N): each probe's
     al = np.zeros((p, k)); be = np.zeros((p, max(k - 1, 1)))     # basis rows CONTIGUOUS
     Qprev = np.zeros((N, p), Q.dtype); b = np.zeros(p)
     m = np.full(p, k); active = np.ones(p, bool)
@@ -90,7 +92,7 @@ def _lanczos_block(matvec, V0, k, basis=False):
         a_j = np.einsum('np,np->p', Q.conj(), W).real if cplx else np.einsum('np,np->p', Q, W)
         al[:, j] = np.where(active, a_j, al[:, j])
         W = W - a_j * Q
-        for i in range(p):                                       # full reorth against
+        for i in range(p if reorth else 0):                      # full reorth against
             Vi = V[i, :j + 1]                                    # each probe's OWN basis:
             W[:, i] -= Vi.T @ ((Vi.conj() if cplx else Vi) @ W[:, i])   # Σ_r q_r q_r^* w
         if j < k - 1:
@@ -103,7 +105,8 @@ def _lanczos_block(matvec, V0, k, basis=False):
             Qn[:, ~active] = 0.0
             Qprev, Q = Q, Qn
             b = be[:, j]
-            V[:, j + 1, :] = Q.T
+            if reorth:
+                V[:, j + 1, :] = Q.T
     if basis:
         return [(al[i, :m[i]], be[i, :m[i] - 1], V[i, :m[i]].T) for i in range(p)]
     return [(al[i, :m[i]], be[i, :m[i] - 1]) for i in range(p)]
@@ -203,7 +206,10 @@ def _lanczos_herm(matvec, v0, k):
 def _topk_pairs(matvec, N, K, extra=None, seed=0, xp=None, ref=None):
     """Top-K Ritz pairs (values, vectors) from one Lanczos with a stored basis
     (extremes converge first — Kaniel–Paige).  Used by `of(deflate=K)`; with
-    `xp` the basis lives on ref's device and so do the returned vectors."""
+    `xp` the basis lives on ref's device and so do the returned vectors.
+    When the free residual bound β_k·|S[−1, i]| shows a pair unconverged
+    (clustered or near-bulk tops), the restarted `_krylov.eigsh` takes over
+    from the same start vector."""
     put = (lambda a: a) if xp is None else (lambda a: xp.asarray(a, like=ref))
     nrm = np.linalg.norm if xp is None else xp.norm
     extra = extra if extra is not None else max(16, K // 2)
@@ -213,17 +219,21 @@ def _topk_pairs(matvec, N, K, extra=None, seed=0, xp=None, ref=None):
     q = rng.standard_normal(N); q /= np.linalg.norm(q)
     V = np.zeros((N, k)) if xp is None else xp.zeros((N, k), like=ref)
     q = put(q); V[:, 0] = q; qp = q * 0.0; b = 0.0
+    q0 = q
     for j in range(k):
         w = matvec(q) - b * qp
         al[j] = float(q @ w); w = w - al[j] * q
         w = w - V[:, :j + 1] @ (V[:, :j + 1].T @ w)
+        b = float(nrm(w))
         if j < k - 1:
-            b = float(nrm(w))
             if b < 1e-12:
                 k = j + 1; break
             be[j] = b; qp, q = q, w / b; V[:, j + 1] = q
     th, S = _eigh_tridiag(al[:k], be[:k - 1])
     idx = np.argsort(th)[-K:]
+    if b * np.abs(S[-1, idx]).max() > 1e-8 * max(1.0, float(np.abs(th).max())) and K + 2 < N:
+        from ._krylov import eigsh
+        return eigsh(matvec, N, k=K, which="LA", v0=q0, tol=1e-10)
     return th[idx], V[:, :k] @ put(S[:, idx])
 
 
@@ -433,7 +443,9 @@ def _astype(x, dt, copy=True):
         return np.asarray(x).astype(dt, copy=copy)
     if hasattr(x, "to") and not hasattr(x, "get"):         # torch
         return x.to(xp.dtype(dt), copy=copy)
-    return x.astype(xp.dtype(dt), copy=copy)
+    if hasattr(x, "astype"):                               # cupy
+        return x.astype(xp.dtype(dt), copy=copy)
+    return xp.mod.astype(x, xp.dtype(dt))                  # array API
 
 
 def _zeros(shape, dt, like):
@@ -562,16 +574,23 @@ def _device_hint(f, depth=2):
     return None
 
 
-def _probe_vec(xp, N, like, cplx=False):
-    """The deterministic probe vector cos(0.7·i) + 0.1 made on like's device (no
-    host allocation), real in like's precision (complex on request)."""
+def _probe_vec(xp, N, like, cplx=False, second=False):
+    """The deterministic probe vector cos(0.7·i) + 0.1 (``second``: sin(0.3·i) − 0.2)
+    made on like's device (no host allocation), real in like's precision
+    (complex on request)."""
     m = xp.mod
     single = like.dtype in (getattr(m, "float32", None), getattr(m, "complex64", None))
     dt = m.float32 if single else m.float64
+    if not all(hasattr(m, f) for f in ("arange", "cos", "sin")):   # minimal namespace: via the host
+        i = np.arange(N)
+        x = xp._make(m.asarray, np.sin(i * 0.3) - 0.2 if second else np.cos(i * 0.7) + 0.1,
+                     dtype=dt, like=like)
+        return xp.as_complex(x) if cplx else x
     try:
-        x = m.cos(m.arange(N, dtype=dt, device=like.device) * 0.7) + 0.1
+        i = m.arange(N, dtype=dt, device=like.device)
     except TypeError:                            # namespaces without device=
-        x = m.cos(m.arange(N, dtype=dt) * 0.7) + 0.1
+        i = m.arange(N, dtype=dt)
+    x = m.sin(i * 0.3) - 0.2 if second else m.cos(i * 0.7) + 0.1
     return xp.as_complex(x) if cplx else x
 
 
@@ -675,40 +694,49 @@ def _lanczos_xp(matvec, v0, k, xp):
 
 
 def _supports_block_xp(matvec, N, xp, ref):
-    """`_supports_block` with the test block living on ref's device."""
-    x = np.cos(np.arange(N) * 0.7) + 0.1
-    X = np.column_stack([x, np.sin(np.arange(N) * 0.3) - 0.2])
+    """`_supports_block` with the test block made on ref's device (no host copy)."""
     try:
-        Y = matvec(xp.asarray(X, like=ref))
-        if tuple(getattr(Y, "shape", ())) != X.shape:
+        x = _astype(_probe_vec(xp, N, ref), _dtype_of(ref), copy=False)
+        X = _zeros((N, 2), _dtype_of(ref), ref)
+        X[:, 0] = x
+        X[:, 1] = _astype(_probe_vec(xp, N, ref, second=True), _dtype_of(ref), copy=False)
+        Y = matvec(X)
+        if tuple(getattr(Y, "shape", ())) != (N, 2):
             return False
-        y0 = matvec(xp.asarray(x, like=ref))
+        y0 = matvec(x)
         return tuple(y0.shape) == (N,) and \
             xp.norm(Y[:, 0] - y0) <= 1e-10 * max(1.0, xp.norm(y0))
     except Exception:
         return False
 
 
-def _lanczos_block_xp(matvec, V0, k, xp):
+def _lanczos_block_xp(matvec, V0, k, xp, reorth=True):
     """`_lanczos_block` with the block on V0's device: one block matvec per
     step, per-probe reorthogonalization on-device; only the per-step (p,)
-    coefficient rows sync to the host.  Same math per probe."""
+    coefficient rows sync to the host.  Same math per probe.  Our own blocks
+    (Qprev, W after the first subtraction) are updated in place — never the
+    matvec's output — so a step holds ~5 (N, p) blocks besides the basis."""
     N, p = V0.shape
     Q = V0 / xp.asarray(xp.colnorms(V0), like=V0)
-    Vd = xp.zeros((p, k, N), like=V0); Vd[:, 0, :] = Q.T
-    batched = all(hasattr(Vd, a) for a in ("conj", "swapaxes"))   # cupy/torch-style arrays
+    Vd = None
+    if reorth:
+        Vd = xp.zeros((p, k, N), like=V0); Vd[:, 0, :] = Q.T
+    batched = all(hasattr(Q, a) for a in ("conj", "swapaxes"))    # cupy/torch-style arrays
     al = np.zeros((p, k)); be = np.zeros((p, max(k - 1, 1)))
     Qprev = xp.zeros((N, p), like=V0); b = np.zeros(p)
     m = np.full(p, k); active = np.ones(p, bool)
     for j in range(k):
-        W = matvec(Q) - xp.asarray(b, like=V0) * Qprev
+        Qprev *= xp.asarray(b, like=V0)          # dead after this step: scaled in place
+        W = matvec(Q) - Qprev
         a_j = xp.colsum(xp.mod.real(xp.conj(Q) * W))                     # Re⟨q, w⟩, conjugated
         al[:, j] = np.where(active, a_j, al[:, j])
-        W = W - xp.asarray(a_j, like=V0) * Q
-        if batched:                              # reorth against each probe's OWN basis:
-            Vj = Vd[:, :j + 1, :]                # all probes in two batched matmuls
-            c = Vj.conj() @ W.T[:, :, None]      # (2 kernels per step instead of 2p)
-            W = W - (Vj.swapaxes(1, 2) @ c)[..., 0].T
+        W -= xp.asarray(a_j, like=V0) * Q
+        if not reorth:                           # three-term recurrence: nothing to store
+            pass
+        elif batched:                            # reorth against each probe's OWN basis:
+            Vj = Vd[:, :j + 1, :]                # all probes in two batched matmuls (2 kernels
+            c = xp.conj(Vj) @ W.T[:, :, None]    # per step instead of 2p), the basis read as stored
+            W -= (c.swapaxes(1, 2) @ Vj)[:, 0, :].T
         else:                                    # minimal array-API backends
             for i in range(p):
                 Vi = Vd[i, :j + 1, :]
@@ -719,11 +747,13 @@ def _lanczos_block_xp(matvec, V0, k, xp):
             m[newly_done] = j + 1
             active = active & ~newly_done
             be[:, j] = np.where(active, nb, 0.0)
-            Qn = (W / xp.asarray(np.where(nb < 1e-12, 1.0, nb), like=V0)) \
-                * xp.asarray(active.astype(float), like=V0)
-            Qprev, Q = Q, Qn
+            W /= xp.asarray(np.where(nb < 1e-12, 1.0, nb), like=V0)
+            if not active.all():
+                W *= xp.asarray(active.astype(float), like=V0)
+            Qprev, Q = Q, W
             b = be[:, j]
-            Vd[:, j + 1, :] = Q.T
+            if reorth:
+                Vd[:, j + 1, :] = Q.T
     return [(al[i, :m[i]], be[i, :m[i] - 1]) for i in range(p)]
 
 
@@ -742,6 +772,49 @@ def _harvest_xp(matvec, N, k, probes, rng, is_c, xp, ref, proj=None):
         return _lanczos_block_xp(matvec, proj(xp.asarray(Z.T, like=ref)), k, xp)
     return [_lanczos_xp(matvec, proj(xp.asarray(Z[i], like=ref)), k, xp)
             for i in range(probes)]
+
+
+# The stored Krylov bases of one harvest chunk stay under this many bytes:
+# probes are harvested in chunks (same draws, same per-probe math) when
+# probes·k·N·itemsize would exceed it.  Fixed, so results never depend on how
+# much memory happens to be free.
+_WORKSPACE = 1 << 30
+
+
+def _harvest_chunked(mv, N, k, probes, chunk, rng, is_c, xp, ref, proj, reorth):
+    """`of`'s harvest in probe chunks of `chunk`, every chunk through the block
+    recurrence (a column loop when `mv` is not block-capable).  The draws are
+    the ones the unchunked harvest makes, in the same order."""
+    block = (_supports_block(mv, N) if xp is None else _supports_block_xp(mv, N, xp, ref))
+    mvb = mv if block else (lambda X: _colstack([mv(X[:, i]) for i in range(X.shape[1])]))
+    out = []
+    for s0 in range(0, probes, chunk):
+        b = min(chunk, probes - s0)
+        draw = ((lambda: (rng.standard_normal(N) + 1j * rng.standard_normal(N)) / np.sqrt(2))
+                if is_c else (lambda: rng.standard_normal(N)))
+        V0 = _zeros((N, b), complex if is_c else _dtype_of(ref) if xp is not None else float, ref)
+        for i in range(b):                       # one probe at a time: the host holds one N-vector
+            V0[:, i] = draw() if xp is None else xp.asarray(draw(), like=V0)
+        out += _lanczos_block(mvb, V0 if proj is None else proj(V0), k, reorth=reorth)
+    return out
+
+
+def _coalesce(theta, w, rtol=1e-10):
+    """Merge numerically equal Ritz values into one node at their weighted mean,
+    weights summed (total mass and first moment exact).  Without
+    reorthogonalization a converged eigenvalue returns as several copies
+    (Paige) that agree to ~1e-14 relative and split its weight; merged, the
+    rule reads like the reorthogonalized one.  Ritz values with zero weight
+    (≤ 1e-28: a copy still in transit, the spurious kind of Cullum–Willoughby)
+    carry nothing to any read and are dropped."""
+    keep = w > 1e-28
+    theta, w = theta[keep], w[keep]
+    o = np.argsort(theta); theta, w = theta[o], w[o]
+    scale = max(float(np.abs(theta).max()), 1e-300)
+    cuts = np.r_[0, np.nonzero(np.diff(theta) > rtol * scale)[0] + 1]
+    W = np.add.reduceat(w, cuts)
+    T = np.add.reduceat(w * theta, cuts)
+    return np.where(W > 0, T / np.where(W > 0, W, 1.0), theta[cuts]), W
 
 
 def _complexified(matvec, xp):
@@ -1055,7 +1128,7 @@ class Spectral:
     @classmethod
     def of(cls, matvec: Operator, N: Optional[int] = None, k: int = 48,
            probes: int = 8, seed: int = 0, engine: str = "lanczos",
-           deflate: int = 0) -> "Spectral":
+           deflate: int = 0, reorth: bool = True) -> "Spectral":
         """Harvest the response of the operator given by `matvec` (acts on R^N,
         or on C^N for a complex HERMITIAN operator — detected automatically;
         complex probes are used and the read side is unchanged).
@@ -1097,12 +1170,25 @@ class Spectral:
         significant digits; build the operator on float64 tensors for the
         usual accuracy (measured: a float64 torch matvec agrees with the numpy
         path to ~1e-12).  The numpy path itself is untouched, bit-identically.
+
+        Memory: the default engine stores each probe's k Krylov vectors (full
+        reorthogonalization).  Probes are harvested in chunks so these bases
+        stay under 1 GiB (same draws, same per-probe math).  ``reorth=False``
+        runs the bare three-term recurrence instead: O(probes·N) memory, no
+        O(N·k²) reorthogonalization, and — for traces — the same per-probe Gauss
+        quadrature to rounding (measured 1e-12 against exact quadratic forms on
+        a stiff spectrum, tests/test_reorth.py).  The price is the loss of
+        orthogonality: a converged eigenvalue reappears as near-identical copies
+        that split its weight; they are merged (`_coalesce`), and the measure
+        is not certifiable (Golub–Meurant brackets assume an exact recurrence).
         """
         if k < 1:
             raise ValueError("k must be >= 1")
         matvec, N = _as_operator(matvec, N)
         rng = np.random.default_rng(seed)
         is_c, xp, ref = _probe_operator(matvec, N)
+        item = (_dtype_of(ref).itemsize if xp is not None else 8) * (2 if is_c and xp is None else 1)
+        chunk = max(1, min(probes, _WORKSPACE // max(1, (k if reorth else 12) * N * item)))
         mv, atoms, scale, proj = matvec, None, 1.0, None
         if deflate:
             if engine != "lanczos":
@@ -1123,6 +1209,9 @@ class Spectral:
             certifiable = False                # KPM recurrences describe the
         elif engine != "lanczos":              # SMOOTHED measure — no theorems
             raise ValueError(f"unknown engine {engine!r}: 'lanczos' or 'kpm'")
+        elif not reorth or chunk < probes:
+            tridiags = _harvest_chunked(mv, N, k, probes, chunk, rng, is_c, xp, ref, proj, reorth)
+            certifiable = reorth
         elif xp is not None:
             # device operator (torch/cupy/array-API): same draws, on-device;
             # the harvested (α, β) live on the host → certificates work
@@ -1150,6 +1239,8 @@ class Spectral:
                         for v in draws]
         nodes, weights = [], []
         for theta, w0 in _gauss_rules(tridiags):
+            if not reorth and engine == "lanczos":
+                theta, w0 = _coalesce(theta, w0)
             w = w0 * (scale / probes)
             if deflate:
                 # rounding leaks ~1e-16 of each probe back into the deflated
