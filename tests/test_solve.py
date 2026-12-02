@@ -12,6 +12,7 @@ def _digits(roots, truth):
 
 
 def test_q3_cluster_exact_recovers_full_precision():
+    pytest.importorskip("mpmath")          # the `exact` extra
     a = Fr(1, 10 ** 5)
     truth = [1 - a, 1, 1 + a, 5, -3]                  # q=3 cluster + 2 simple, EXACT
     roots, q, dps, naive = catastrophe_solve(exact_poly(truth))
@@ -21,6 +22,7 @@ def test_q3_cluster_exact_recovers_full_precision():
 
 
 def test_q5_cluster_exact():
+    pytest.importorskip("mpmath")          # the `exact` extra
     a = Fr(1, 1000)
     truth = [1 + a * j for j in (-2, -1, 0, 1, 2)]    # q=5 cluster
     roots, q, dps, naive = catastrophe_solve(exact_poly(truth))
@@ -30,6 +32,7 @@ def test_q5_cluster_exact():
 
 
 def test_float64_coeffs_partial_and_honest():
+    pytest.importorskip("mpmath")          # the `exact` extra
     # information already destroyed by rounding: tool must not crash, must not
     # be worse than naive, and CANNOT reach full precision (the honest cap)
     a = Fr(1, 10 ** 5)
@@ -42,6 +45,7 @@ def test_float64_coeffs_partial_and_honest():
 
 
 def test_simple_roots_budget_stays_small():
+    pytest.importorskip("mpmath")          # the `exact` extra
     truth = [1, 2, 5, -3]
     roots, q, dps, naive = catastrophe_solve(exact_poly(truth))
     assert q == 1
