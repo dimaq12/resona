@@ -355,7 +355,13 @@ def test_torch_float32_works_with_honest_precision():
     assert y32.dtype == torch.float32
 
 
-# ── CuPy on a CUDA device (skipped without cupy / a GPU) ─────────────────────
+# ── the 30 public entry points on a CUDA device: CuPy AND torch.cuda ────────
+# CuPy forgives raw np.* calls through __array_function__; torch does not, so
+# both backends run the SAME 30 cases (5.0.x only ran CuPy and hid 27 torch
+# crashes behind it).  Skipped cleanly without the backend or a GPU.
+
+BACKENDS = ["cupy", "torch_cuda"]
+
 
 def _cupy():
     cp = pytest.importorskip("cupy")
@@ -366,8 +372,37 @@ def _cupy():
     return cp
 
 
+class _NP:
+    """numpy as a 'backend': the reference every device run is compared with."""
+    asarray = staticmethod(np.asarray)
+    host = staticmethod(np.asarray)
+    array_type = np.ndarray
+
+
+def _backend(name, dtype=np.float64):
+    if name == "cupy":
+        cp = _cupy()
+        class B:
+            asarray = staticmethod(lambda a: cp.asarray(np.asarray(
+                a, np.result_type(dtype, 1j * dtype(0)) if np.iscomplexobj(a) else dtype)))
+            host = staticmethod(lambda a: cp.asnumpy(a))
+            array_type = cp.ndarray
+        return B
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("torch without CUDA")
+    tdt = {np.float64: torch.float64, np.float32: torch.float32}[dtype]
+    cdt = {np.float64: torch.complex128, np.float32: torch.complex64}[dtype]
+    class T:
+        asarray = staticmethod(lambda a: torch.as_tensor(
+            np.asarray(a), dtype=cdt if np.iscomplexobj(a) else tdt, device="cuda"))
+        host = staticmethod(lambda a: a.detach().cpu().numpy())
+        array_type = torch.Tensor
+    return T
+
+
 def _gpu_cases():
-    from resona import spectral as S, cost, defect, free, wkernel as WK
+    from resona import spectral as S, cost, defect, free, brown, wkernel as WK
     import resona
     N = 240
     rng = np.random.default_rng(1)
@@ -377,46 +412,71 @@ def _gpu_cases():
     v = rng.standard_normal(N); V = rng.standard_normal((N, 4)); X = rng.standard_normal((N, N // 2))
     lam, Vev = np.linalg.eigh(A)
     xs = np.linspace(1, 5, 7)
-    fam = lambda xp: (lambda t: xp.asarray(A) + t * xp.asarray(B1))
+    zs = np.array([0.3 + 0.1j, 1.5 + 0.0j, -0.2 + 0.9j])
+    fam = lambda b: (lambda t: b.asarray(A) + t * b.asarray(B1))
     return N, A, {
-        "of": lambda M, xp: S.Spectral.of(M, k=30, probes=4).trace(np.log),
-        "of_kpm": lambda M, xp: S.Spectral.of(M, k=30, probes=4, engine="kpm").trace(np.log),
-        "of_deflate": lambda M, xp: S.Spectral.of(M, k=30, probes=4, deflate=2).trace(np.log),
-        "zoom": lambda M, xp: S.Spectral.of(M, k=30, probes=4).zoom(2.5, 3.5, k=16, probes=2, degree=40).weights,
-        "apply": lambda M, xp: S.apply(M, np.exp, xp.asarray(v), k=30),
-        "apply_block": lambda M, xp: S.apply(M, np.exp, xp.asarray(V), k=30),
-        "quadform": lambda M, xp: S.quadform(M, np.log, xp.asarray(v), k=30),
-        "local_spectrum": lambda M, xp: S.local_spectrum(M, xp.asarray(v), k=30)[1],
-        "local_density": lambda M, xp: S.local_density(M, xp.asarray(V), xs, k=30),
-        "mp_rank": lambda M, xp: cost.mp_rank(xp.asarray(X)),
-        "mp_rank_center": lambda M, xp: cost.mp_rank(M, center=True),
-        "sigma_min": lambda M, xp: defect.sigma_min(xp.asarray(G), 0.3 + 0.1j),
-        "sigma_min_matvec": lambda M, xp: defect.sigma_min(lambda x: xp.asarray(G) @ x, 0.3 + 0.1j, N,
-                                                           rmatvec=lambda x: xp.asarray(G).T @ x),
-        "normality": lambda M, xp: defect.normality(xp.asarray(G))[0],
-        "normality_matvec": lambda M, xp: defect.normality(lambda x: xp.asarray(G) @ x, N,
-                                                           rmatvec=lambda x: xp.asarray(G).T @ x)[0],
-        "hard_points": lambda M, xp: defect.hard_points(fam(xp), np.linspace(-1, 1, 4), xp.asarray(B1),
-                                                        E=3.0, probes=2)[1],
-        "hard_points_blind": lambda M, xp: defect.hard_points(fam(xp), np.linspace(-1, 1, 12), None,
-                                                              E=None, probes=4)[1],
-        "freeness_defect": lambda M, xp: free.freeness_defect(lambda x: M @ x, lambda x: xp.asarray(B1) @ x, N),
-        "cloud": lambda M, xp: np.sort_complex(resona.cloud(xp.asarray(G), k=20, probes=2).nodes),
-        "kappa_w": lambda M, xp: WK.kappa_w(M, [xp.asarray(B1)], np.zeros(1), modes=2, probes=2),
-        "track": lambda M, xp: WK.track(M, [xp.asarray(B1)], np.linspace(0, 0.3, 4)[:, None], modes=2)[0],
-        "hessian": lambda M, xp: WK.hessian(lam[:2], xp.asarray(Vev[:, :2]), [xp.asarray(B1)], A0=M),
+        "of": lambda M, b: S.Spectral.of(M, k=30, probes=4).trace(np.log),
+        "of_callable": lambda M, b: S.Spectral.of(lambda x: M @ x, N, k=30, probes=4).trace(np.log),
+        "of_kpm": lambda M, b: S.Spectral.of(M, k=30, probes=4, engine="kpm").trace(np.log),
+        "of_deflate": lambda M, b: S.Spectral.of(M, k=30, probes=4, deflate=2).trace(np.log),
+        "zoom": lambda M, b: S.Spectral.of(M, k=30, probes=4).zoom(2.5, 3.5, k=16, probes=2, degree=40).weights.sum(),
+        "apply": lambda M, b: S.apply(M, np.exp, b.asarray(v), k=30),
+        "apply_block": lambda M, b: S.apply(M, np.exp, b.asarray(V), k=30),
+        "quadform": lambda M, b: S.quadform(M, np.log, b.asarray(v), k=30),
+        "local_spectrum": lambda M, b: S.local_spectrum(M, b.asarray(v), k=30)[1],
+        "local_density": lambda M, b: S.local_density(M, b.asarray(V), xs, k=30),
+        "grad_trace": lambda M, b: S.grad_trace(M, [b.asarray(B1)], lambda x: 1.0 / x, k=30, probes=4),
+        "mp_rank": lambda M, b: cost.mp_rank(b.asarray(X)),
+        "mp_rank_center": lambda M, b: cost.mp_rank(M, center=True),
+        "mp_rank_callable": lambda M, b: cost.mp_rank(lambda x: M @ x, N),
+        "sigma_min": lambda M, b: defect.sigma_min(b.asarray(G), 0.3 + 0.1j),
+        "sigma_min_matvec": lambda M, b: defect.sigma_min(lambda x: b.asarray(G) @ x, 0.3 + 0.1j, N,
+                                                          rmatvec=lambda x: b.asarray(G).T @ x),
+        "normality": lambda M, b: defect.normality(b.asarray(G))[0],
+        "normality_matvec": lambda M, b: defect.normality(lambda x: b.asarray(G) @ x, N,
+                                                          rmatvec=lambda x: b.asarray(G).T @ x)[0],
+        "hard_points": lambda M, b: defect.hard_points(fam(b), np.linspace(-1, 1, 4), b.asarray(B1),
+                                                       E=3.0, probes=2)[1],
+        "hard_points_blind": lambda M, b: defect.hard_points(fam(b), np.linspace(-1, 1, 12), None,
+                                                             E=None, probes=4)[1],
+        "pseudospectrum": lambda M, b: defect.pseudospectrum(b.asarray(G), zs, 0.2),
+        "freeness_defect": lambda M, b: free.freeness_defect(lambda x: M @ x, lambda x: b.asarray(B1) @ x, N),
+        "cross_moment": lambda M, b: free.cross_moment({"A": lambda x: M @ x, "B": lambda x: b.asarray(B1) @ x},
+                                                       "AB", N),
+        "cloud": lambda M, b: np.sort_complex(resona.cloud(b.asarray(G), k=20, probes=2).nodes),
+        "cloud_callable": lambda M, b: np.sort_complex(resona.cloud(lambda x: b.asarray(G) @ x, N,
+                                                                    k=20, probes=2).nodes),
+        "kappa_w": lambda M, b: WK.kappa_w(M, [b.asarray(B1)], np.zeros(1), modes=2, probes=2),
+        "track": lambda M, b: WK.track(M, [b.asarray(B1)], np.linspace(0, 0.3, 4)[:, None], modes=2)[0],
+        "hessian": lambda M, b: WK.hessian(lam[:2], b.asarray(Vev[:, :2]), [b.asarray(B1)], A0=M),
+        "log_potential": lambda M, b: brown.log_potential(b.asarray(G), zs, k=24, probes=4),
+        "log_potential_matvec": lambda M, b: brown.log_potential(lambda x: b.asarray(G) @ x, zs, N,
+                                                                 rmatvec=lambda x: b.asarray(G).T @ x,
+                                                                 k=24, probes=4),
     }
 
 
-@pytest.mark.parametrize("name", list(_gpu_cases()[2]))
-def test_cupy_entry_point_matches_numpy(name):
-    cp = _cupy()
+GPU_CASES = list(_gpu_cases()[2])
+
+
+def _to_host(out, b):
+    if isinstance(out, b.array_type):
+        return b.host(out)
+    if isinstance(out, (tuple, list)):
+        return np.asarray([float(np.asarray(_to_host(o, b))) for o in out])
+    return np.asarray(out)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("name", GPU_CASES)
+def test_device_entry_point_matches_numpy(name, backend):
+    b = _backend(backend)
     _, A, cases = _gpu_cases()
     f = cases[name]
-    ref = f(A, np)
-    out = f(cp.asarray(A), cp)
+    ref = _to_host(f(A, _NP), _NP)
+    out = f(b.asarray(A), b)
     if name.startswith("apply"):
-        assert isinstance(out, cp.ndarray)              # the result stays on the device
-    out = cp.asnumpy(out) if isinstance(out, cp.ndarray) else np.asarray(out)
+        assert isinstance(out, b.array_type)            # the result stays on the device
+    out = _to_host(out, b)
     tol = 1e-6 if name == "hard_points" else 1e-9       # CG tolerance 1e-7 in hard_points
     assert np.allclose(out, ref, rtol=tol, atol=tol)
