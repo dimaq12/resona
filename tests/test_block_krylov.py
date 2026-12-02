@@ -60,10 +60,10 @@ def test_of_batched_gauss_rules_unchanged():
 
 
 def test_local_density_block_mean_and_typical():
-    import scipy.sparse as sp
+    import _ref as sp
     L = 8
-    T = sp.diags([1.0, 1.0], [-1, 1], shape=(L, L)).tolil(); T[0, L - 1] = T[L - 1, 0] = 1
-    T = T.tocsr(); I = sp.eye(L)
+    T = sp.diags([1.0, 1.0], [-1, 1], shape=(L, L)) + sp.csr_matrix((np.ones(2), ([0, L - 1], [L - 1, 0])), shape=(L, L))
+    I = sp.eye(L)
     lap = -(sp.kron(sp.kron(T, I), I) + sp.kron(sp.kron(I, T), I) + sp.kron(sp.kron(I, I), T))
     N = L ** 3
     V = np.eye(N)[:, np.random.default_rng(1).choice(N, 32, replace=False)]

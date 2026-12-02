@@ -32,7 +32,7 @@ matrix-free.
 Limits (read `resona.cloud` first).  Arnoldi Ritz vectors for a
 non-normal operator are NOT reliable far from convergence — the cloud sits in
 the numerical range, not on the spectrum.  For TARGETED interior eigenvalues
-we therefore use shift-invert Arnoldi (`scipy.sparse.linalg.eigs(sigma=...)`)
+we therefore use shift-invert Arnoldi (`resona._krylov.eigs_shift_invert`)
 and ALWAYS report the two-sided residuals ‖A v − λ v‖ and ‖u^H A − λ u^H‖.
 Near an EP the biorthogonal formula legitimately diverges — that is the read,
 not an error.
@@ -78,6 +78,49 @@ def _match_targets(vals, targets):
     return np.array(idx, int)
 
 
+def _band_solver(M, s, n):
+    """x ↦ (M − sI)⁻¹x for a sparse M with coordinates (`tocoo()`): banded LU with
+    partial pivoting in LAPACK band storage — O(n·kl·(kl+ku)) time and memory."""
+    C = M.tocoo()
+    r, c, v = np.asarray(C.row), np.asarray(C.col), np.asarray(C.data, complex)
+    kl = int(max((r - c).max(initial=0), 0)); ku = int(max((c - r).max(initial=0), 0))
+    d = kl + ku                                      # row of the diagonal in band storage
+    AB = np.zeros((2 * kl + ku + 1, n), complex)     # + kl rows of pivoting fill-in
+    np.add.at(AB, (d + r - c, c), v)
+    AB[d] -= s
+    piv = np.arange(n)
+    for j in range(n):
+        lo = min(kl, n - 1 - j)
+        cs = np.arange(j, min(n, j + d + 1))
+        p = int(np.argmax(np.abs(AB[d:d + lo + 1, j]))); piv[j] = j + p
+        if p:                                        # swap rows j and j+p in columns cs
+            a, b = AB[d - (cs - j), cs].copy(), AB[d + p - (cs - j), cs].copy()
+            AB[d - (cs - j), cs], AB[d + p - (cs - j), cs] = b, a
+        if lo:
+            if AB[d, j] == 0:
+                raise np.linalg.LinAlgError("shift-invert: M − σI is singular")
+            l = AB[d + 1:d + 1 + lo, j] / AB[d, j]
+            AB[d + 1:d + 1 + lo, j] = l
+            I = (j + 1 + np.arange(lo))[:, None]; Cc = cs[None, 1:]
+            AB[d + I - Cc, Cc] -= l[:, None] * AB[d + j - Cc, Cc]
+
+    def solve(b):
+        x = np.array(b, complex)
+        for j in range(n):                           # L (row swaps applied in order)
+            if piv[j] != j:
+                x[j], x[piv[j]] = x[piv[j]], x[j]
+            lo = min(kl, n - 1 - j)
+            if lo:
+                x[j + 1:j + 1 + lo] -= AB[d + 1:d + 1 + lo, j] * x[j]
+        for j in range(n - 1, -1, -1):               # U, bandwidth kl + ku
+            x[j] /= AB[d, j]
+            t = max(0, j - d)
+            if t < j:
+                x[t:j] -= AB[d + t - j:d, j] * x[j]
+        return x
+    return solve
+
+
 def biorthogonal_eigs(A0, Bs, targets, k=None, matrix_free: bool = False,
                       sigma=None, tol: float = 0.0) -> dict:
     """LEFT and RIGHT eigenvectors of A(k) for the eigenvalues nearest each
@@ -87,8 +130,8 @@ def biorthogonal_eigs(A0, Bs, targets, k=None, matrix_free: bool = False,
     targets  : complex values; the returned eigenpairs are the spectral
                eigenvalues NEAREST these (one each).
     k        : parameter point (default zeros → A(0) = A0).
-    matrix_free : if True use shift-invert Arnoldi `eigs(sigma=...)` (targeted,
-               for large/sparse A); else a dense `scipy.linalg.eig` (ground
+    matrix_free : if True use shift-invert Arnoldi (targeted,
+               for large/sparse A); else a dense `numpy.linalg.eig` (ground
                truth, exact biorthogonal pair).
     sigma    : shift for the matrix-free path (default: mean of targets).
 
@@ -140,12 +183,14 @@ def biorthogonal_eigs(A0, Bs, targets, k=None, matrix_free: bool = False,
         nev = max(m + 2, 6)
         nev = min(nev, n_ - 2)
 
-        def si(M, s_):                               # (M − s I)⁻¹: sparse LU if the input is a scipy
-            if hasattr(M, 'tocsc'):                  # sparse matrix (scipy is then installed), else dense
-                from scipy.sparse.linalg import splu
-                from scipy.sparse import identity
-                lu = splu((M - s_ * identity(n_, dtype=complex, format='csc')).tocsc())
-                return lu.solve
+        def si(M, s_):                               # (M − s I)⁻¹, never densifying a sparse input
+            if hasattr(M, 'tocsc'):
+                if type(M).__module__.startswith("scipy"):   # scipy sparse: scipy is installed → sparse LU
+                    from scipy.sparse.linalg import splu
+                    from scipy.sparse import identity
+                    lu = splu((M - s_ * identity(n_, dtype=complex, format='csc')).tocsc())
+                    return lu.solve
+                return _band_solver(M, s_, n_)       # any other sparse (COO-capable) matrix
             inv = np.linalg.inv(np.asarray(M, complex) - s_ * np.eye(n_))
             return lambda x: inv @ x
         AH = As.conj().T

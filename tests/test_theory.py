@@ -3,8 +3,7 @@ import sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import numpy as np
 import pytest
-pytest.importorskip("scipy")
-from scipy import linalg
+from _ref import linalg
 import resona
 
 rng = np.random.default_rng(0)
@@ -187,7 +186,7 @@ def test_wkernel_design_tikhonov():
 
 def test_kappa_w_modes_matches_dense_block():
     """Matrix-free κ_W (modes=k via eigsh) == dense κ_W on the SAME bottom-k block."""
-    import scipy.sparse as sp
+    import _ref as sp
     N, m = 600, 6
     d = rng.standard_normal(N); o1 = rng.standard_normal(N - 1) * 0.8
     A0 = sp.diags([o1, d, o1], [-1, 0, 1]).tocsc()
@@ -223,7 +222,7 @@ def test_kappa_w_modes_all_unchanged():
 
 def test_track_modes_matches_dense():
     """Matrix-free track(modes=k) == dense track on the same bottom-k block (same method)."""
-    import scipy.sparse as sp
+    import _ref as sp
     N = 400
     d = np.sort(rng.standard_normal(N)) * 0.3
     A0 = sp.diags(d).tocsc()
@@ -249,7 +248,7 @@ def test_track_modes_gap_guard():
 
 def test_normality_zero_for_normal_and_matfree_structured():
     """normality=0 for symmetric (normal); matrix-free matches dense on a structured op."""
-    import scipy.sparse as sp
+    import _ref as sp
     N = 400
     # (a) symmetric ⇒ exactly normal ⇒ energy 0
     S = _sym(N)
@@ -258,7 +257,7 @@ def test_normality_zero_for_normal_and_matfree_structured():
     # (b) structured non-symmetric: matrix-free Hutchinson matches the dense energy <2%
     d = rng.standard_normal(N); up = rng.standard_normal(N - 1); lo = rng.standard_normal(N - 1) * 0.3
     A = sp.diags([lo, d, up], [-1, 0, 1]).tocsc()
-    dense = float(np.linalg.norm((A @ A.T - A.T @ A).toarray()) ** 2)
+    Ad = A.toarray(); dense = float(np.linalg.norm(Ad @ Ad.T - Ad.T @ Ad) ** 2)
     est, se = resona.defect.normality(lambda x: A @ x, N=N, rmatvec=lambda x: A.T @ x, probes=48)
     assert abs(est - dense) / dense < 0.02
     # exact ndarray path is deterministic
@@ -367,7 +366,7 @@ def test_subordination_contraction_edge():
 
 def test_generator_read_be_families():
     # O(n^-2) absolute convergence on a family OUTSIDE the original suite
-    from scipy.linalg import expm
+    from _ref import expm
     from resona.defect import generator_read
     rng = np.random.default_rng(3)
     N, t = 80, 0.5
@@ -506,14 +505,14 @@ def test_burgers_density_two_atoms_merge():
     from resona.flow import burgers_density, shock_time
     lam = np.array([-1.0, 1.0]); w = np.array([0.5, 0.5])
     xs = np.linspace(-3, 3, 600)
-    from scipy.signal import argrelextrema
+    from _ref import argrelmax
     # at small t: density must have two distinct peaks
     rho_small = burgers_density((lam, w), 0.2, xs, eta=1e-3)
-    peaks = argrelextrema(rho_small, np.greater)[0]
+    peaks = argrelmax(rho_small)
     assert len(peaks) >= 2
     # at large t: merged
     rho_large = burgers_density((lam, w), 2.0, xs, eta=1e-3)
-    peaks_large = argrelextrema(rho_large, np.greater)[0]
+    peaks_large = argrelmax(rho_large)
     assert len(peaks_large) <= 2
     # mass conserved within stochastic tolerance
     dx = xs[1] - xs[0]

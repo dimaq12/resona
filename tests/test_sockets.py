@@ -3,10 +3,8 @@ LinearOperator/sparse/dense interop shim, generator_read_converged."""
 import numpy as np
 import pytest
 import resona
-import pytest
-pytest.importorskip("scipy")
-from scipy import sparse as sp
-from scipy.sparse.linalg import LinearOperator, aslinearoperator
+import _ref as sp
+from _ref import aslinearoperator
 
 
 def _spd(N=300, seed=11):
@@ -119,7 +117,7 @@ def test_generator_read_converged():
     N = 40
     A = rng.standard_normal((N, N)); A = A @ A.T / N + 0.5 * np.eye(N)
     u0 = rng.standard_normal(N)
-    from scipy.linalg import expm
+    from _ref import expm
     t, n = 0.5, 64
     truth = A @ A @ (expm(-t * A) @ u0)       # G = A²e^{−tA}u₀ (the BE defect law)
     P_n = _be_solution(A, u0, t, n)

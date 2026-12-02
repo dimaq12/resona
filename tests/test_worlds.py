@@ -58,7 +58,7 @@ def test_thermal_expect_vs_dense():
     H = _chain(L)
     D = 2 ** L
     beta = 0.7
-    from scipy.linalg import expm
+    from _ref import expm
     rho = expm(-beta * H); Z = np.trace(rho)
     sz0 = np.kron(np.diag([1.0, -1.0]), np.eye(D // 2))
     truth = float(np.trace(sz0 @ rho) / Z)
@@ -73,7 +73,7 @@ def test_thermal_correlator_vs_dense():
     H = _chain(L)
     D = 2 ** L
     beta, ts = 0.5, np.array([0.0, 0.3, 0.7])
-    from scipy.linalg import expm
+    from _ref import expm
     rho = expm(-beta * H); Z = np.trace(rho)
     sz0 = np.kron(np.diag([1.0, -1.0]), np.eye(D // 2))
     ew, V = np.linalg.eigh(H)
@@ -124,7 +124,7 @@ def test_apply_complex_hermitian():
     N = 200
     H = rng.standard_normal((N, N)) + 1j * rng.standard_normal((N, N))
     H = (H + H.conj().T) / np.sqrt(8 * N)
-    from scipy.linalg import expm
+    from _ref import expm
     from resona import apply
     v = rng.standard_normal(N) + 1j * rng.standard_normal(N)
     got = apply(lambda x: H @ x, lambda lam: np.exp(-0.7 * lam), v, k=64)

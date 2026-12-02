@@ -18,7 +18,6 @@
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 #include <math.h>
-#include <complex.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -164,38 +163,46 @@ done:
 }
 
 /* ── log|det(H − z I)| for upper-Hessenberg H, many z ── */
+/* complex numbers as (re, im) double pairs — the memory layout of numpy complex128;
+   no <complex.h>, so the file builds with MSVC as well as GCC/Clang */
 static PyObject *py_hess_logdet(PyObject *self, PyObject *args) {
     PyObject *oh, *oz, *oo, *ret = NULL;
     Py_buffer Hb = {0}, Zb = {0}, Ob = {0};
-    double complex *r = NULL, *nx = NULL;
+    double *r = NULL, *nx = NULL;
     if (!PyArg_ParseTuple(args, "OOO", &oh, &oz, &oo)) return NULL;
     if (get_buf(oh, &Hb, 0) || get_buf(oz, &Zb, 0) || get_buf(oo, &Ob, 1)) goto done;
-    const double complex *H = (const double complex *)Hb.buf;
-    const double complex *zs = (const double complex *)Zb.buf;
+    const double *H = (const double *)Hb.buf, *zs = (const double *)Zb.buf;
     double *out = (double *)Ob.buf;
-    Py_ssize_t M = Zb.len / (Py_ssize_t)sizeof(double complex);
-    int n = (int)llround(sqrt((double)(Hb.len / (Py_ssize_t)sizeof(double complex))));
+    Py_ssize_t M = Zb.len / (Py_ssize_t)(2 * sizeof(double));
+    int n = (int)llround(sqrt((double)(Hb.len / (Py_ssize_t)(2 * sizeof(double)))));
     if (n <= 0) { for (Py_ssize_t q = 0; q < M; q++) out[q] = 0.0; ret = Py_None; Py_INCREF(ret); goto done; }
-    r = (double complex *)malloc(sizeof(double complex) * (size_t)n);
-    nx = (double complex *)malloc(sizeof(double complex) * (size_t)n);
+    r = (double *)malloc(sizeof(double) * 2 * (size_t)n);
+    nx = (double *)malloc(sizeof(double) * 2 * (size_t)n);
     if (!r || !nx) { PyErr_NoMemory(); goto done; }
     Py_BEGIN_ALLOW_THREADS
     for (Py_ssize_t q = 0; q < M; q++) {
-        double complex z = zs[q]; double acc = 0.0;
-        for (int c = 0; c < n; c++) r[c] = H[c];         /* current reduced row j = row 0 */
-        r[0] -= z;
+        double zr = zs[2 * q], zi = zs[2 * q + 1], acc = 0.0;
+        memcpy(r, H, sizeof(double) * 2 * (size_t)n);  /* current reduced row j = row 0 */
+        r[0] -= zr; r[1] -= zi;
         for (int j = 0; j < n - 1; j++) {
-            for (int c = j; c < n; c++) nx[c] = H[(size_t)(j + 1) * n + c];
-            nx[j + 1] -= z;
-            double complex *piv = r, *oth = nx;
-            if (cabs(nx[j]) > cabs(r[j])) { piv = nx; oth = r; }
-            double complex pj = piv[j];
-            acc += log(cabs(pj));
-            double complex f = (pj != 0) ? oth[j] / pj : 0;
-            for (int c = j + 1; c < n; c++) oth[c] -= f * piv[c];
-            if (oth != r) for (int c = j + 1; c < n; c++) r[c] = oth[c];   /* reduced row j+1 */
+            memcpy(nx + 2 * j, H + 2 * ((size_t)(j + 1) * n + j), sizeof(double) * 2 * (size_t)(n - j));
+            nx[2 * (j + 1)] -= zr; nx[2 * (j + 1) + 1] -= zi;
+            double *piv = r, *oth = nx;
+            if (hypot(nx[2 * j], nx[2 * j + 1]) > hypot(r[2 * j], r[2 * j + 1])) { piv = nx; oth = r; }
+            double pr = piv[2 * j], pi = piv[2 * j + 1], pm = hypot(pr, pi);
+            acc += log(pm);
+            double fr = 0.0, fi = 0.0;                  /* f = oth[j] / piv[j] */
+            if (pm != 0.0) {
+                double d = pr * pr + pi * pi, orr = oth[2 * j], oi = oth[2 * j + 1];
+                fr = (orr * pr + oi * pi) / d; fi = (oi * pr - orr * pi) / d;
+            }
+            for (int c = j + 1; c < n; c++) {          /* oth[c] -= f * piv[c] */
+                double ar = piv[2 * c], ai = piv[2 * c + 1];
+                oth[2 * c] -= fr * ar - fi * ai; oth[2 * c + 1] -= fr * ai + fi * ar;
+            }
+            if (oth != r) memcpy(r + 2 * (j + 1), oth + 2 * (j + 1), sizeof(double) * 2 * (size_t)(n - j - 1));
         }
-        acc += log(cabs(r[n - 1]));
+        acc += log(hypot(r[2 * (n - 1)], r[2 * (n - 1) + 1]));
         out[q] = acc;
     }
     Py_END_ALLOW_THREADS

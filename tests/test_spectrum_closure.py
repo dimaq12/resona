@@ -53,11 +53,10 @@ def test_beta_size_pair_extrapolation():
 
 def test_beta_size_pair_lets_discretization_residual_decay():
     from resona.beta import beta_spectrum
-    from scipy.linalg import eigh_tridiagonal
     def ho(D, beta=1e4):
         dx = 1.0 / (D + 1); x = np.arange(1, D + 1) * dx - 0.5
-        return eigh_tridiagonal(2 / dx ** 2 + beta * x ** 2, -np.ones(D - 1) / dx ** 2,
-                                eigvals_only=True)
+        off = -np.ones(D - 1) / dx ** 2
+        return np.linalg.eigvalsh(np.diag(2 / dx ** 2 + beta * x ** 2) + np.diag(off, 1) + np.diag(off, -1))
     l1, l2, lt = ho(128), ho(256), ho(1024)
     m = (lt[0], lt[-1], lt.mean(), (lt ** 2).mean(), len(lt))
     one = np.abs(beta_spectrum(*m) - lt).mean()

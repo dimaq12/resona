@@ -200,36 +200,43 @@ def _lanczos_herm(matvec, v0, k):
     return al, be
 
 
-def _topk_pairs(matvec, N, K, extra=None, seed=0):
+def _topk_pairs(matvec, N, K, extra=None, seed=0, xp=None, ref=None):
     """Top-K Ritz pairs (values, vectors) from one Lanczos with a stored basis
-    (extremes converge first — Kaniel–Paige).  Used by `of(deflate=K)`."""
+    (extremes converge first — Kaniel–Paige).  Used by `of(deflate=K)`; with
+    `xp` the basis lives on ref's device and so do the returned vectors."""
+    put = (lambda a: a) if xp is None else (lambda a: xp.asarray(a, like=ref))
+    nrm = np.linalg.norm if xp is None else xp.norm
     extra = extra if extra is not None else max(16, K // 2)
     k = K + extra
     rng = np.random.default_rng(seed + 7919)
-    V = np.zeros((N, k)); al = np.zeros(k); be = np.zeros(k)
+    al = np.zeros(k); be = np.zeros(k)
     q = rng.standard_normal(N); q /= np.linalg.norm(q)
-    V[:, 0] = q; qp = np.zeros(N); b = 0.0
+    V = np.zeros((N, k)) if xp is None else xp.zeros((N, k), like=ref)
+    q = put(q); V[:, 0] = q; qp = q * 0.0; b = 0.0
     for j in range(k):
         w = matvec(q) - b * qp
         al[j] = float(q @ w); w = w - al[j] * q
-        w -= V[:, :j + 1] @ (V[:, :j + 1].T @ w)
+        w = w - V[:, :j + 1] @ (V[:, :j + 1].T @ w)
         if j < k - 1:
-            b = float(np.linalg.norm(w))
+            b = float(nrm(w))
             if b < 1e-12:
                 k = j + 1; break
             be[j] = b; qp, q = q, w / b; V[:, j + 1] = q
     th, S = _eigh_tridiag(al[:k], be[:k - 1])
     idx = np.argsort(th)[-K:]
-    return th[idx], V[:, :k] @ S[:, idx]
+    return th[idx], V[:, :k] @ put(S[:, idx])
 
 
-def _kpm_tridiags(matvec, N, k, probes, rng, block):
+def _kpm_tridiags(matvec, N, k, probes, rng, block, xp=None, ref=None):
     """KPM harvest: Chebyshev moments (NO reorthogonalization — the O(N·k²)
     term vanishes, stable at thousands of moments), Jackson-damped density per
     probe, Gauss nodes via the measure's own recurrence (`from_measure`).
     Returns the per-probe (α, β) list, same contract as the Lanczos engines."""
+    put = (lambda a: a) if xp is None else (lambda a: xp.asarray(a, like=ref))
+    cdot = ((lambda X, Y: np.einsum('np,np->p', X, Y)) if xp is None
+            else (lambda X, Y: xp.colsum(X * Y)))             # per-probe ⟨v, T_m v⟩ → host
     M = max(4 * k, 256)                                   # moment count
-    s0_tris = [_lanczos(matvec, rng.standard_normal(N), 12) for _ in range(2)]
+    s0_tris = [_lanczos(matvec, put(rng.standard_normal(N)), 12) for _ in range(2)]
     ths = np.concatenate([_eigh_tridiag(al, be, vectors=False) for al, be in s0_tris])
     lo, hi = ths.min(), ths.max()
     pad = 0.06 * (hi - lo) + 1e-12
@@ -242,24 +249,25 @@ def _kpm_tridiags(matvec, N, k, probes, rng, block):
     xs = np.cos((np.arange(G) + 0.5) * np.pi / G)          # Chebyshev nodes = the DCT-III grid
     Vp = rng.standard_normal((N, probes))
     Vp /= np.linalg.norm(Vp, axis=0)
+    Vp = put(Vp)
     MU = np.empty((M + 1, probes))
     if block:
         tilde = lambda X: (matvec(X) - c * X) / h
         T0, T1 = Vp, tilde(Vp)
-        MU[0] = np.einsum('np,np->p', Vp, T0)
-        MU[1] = np.einsum('np,np->p', Vp, T1)
+        MU[0] = cdot(Vp, T0)
+        MU[1] = cdot(Vp, T1)
         for m in range(2, M + 1):
             T0, T1 = T1, 2.0 * tilde(T1) - T0
-            MU[m] = np.einsum('np,np->p', Vp, T1)
+            MU[m] = cdot(Vp, T1)
     else:
         tilde = lambda v: (matvec(v) - c * v) / h
         for p in range(probes):
             v = Vp[:, p]
             t0, t1 = v, tilde(v)
-            MU[0, p] = v @ t0; MU[1, p] = v @ t1
+            MU[0, p] = float(v @ t0); MU[1, p] = float(v @ t1)
             for m in range(2, M + 1):
                 t0, t1 = t1, 2.0 * tilde(t1) - t0
-                MU[m, p] = v @ t1
+                MU[m, p] = float(v @ t1)
     # Jackson-damped density at the nodes: y_s = Σ_j coef_j cos(jπ(2s+1)/2G) is a DCT-III —
     # one FFT of length 2G for all probes (terms j ≥ 2G fold by periodicity of e^{i2πjs/2G})
     coef = (MU * g[:, None]).T; coef[:, 1:] *= 2.0               # (probes, M+1)
@@ -376,7 +384,39 @@ class _XP:
         return self.host(self.mod.sum(X, axis=0))
 
     def colnorms(self, X):
-        return np.sqrt(self.colsum(X * X))
+        return np.sqrt(self.colsum(self.mod.real(self.conj(X) * X)))
+
+
+def _host(x):
+    """Device array → host numpy; host values pass through unchanged."""
+    xp = _xp(x)
+    return x if xp is None else xp.host(x)
+
+
+def _asarray(x):
+    """np.asarray that leaves device arrays where they are."""
+    return x if _xp(x) is not None else np.asarray(x)
+
+
+def _put(a, ref):
+    """Host array → ref's device with its own dtype (identity when ref is None
+    or a host array).  NumPy-protocol arrays (CuPy) go through ``like=``."""
+    if ref is None or _xp(ref) is None:
+        return a
+    if hasattr(ref, "__array_function__"):
+        return np.asarray(a, like=ref)
+    return _xp(ref).asarray(a, like=ref)
+
+
+def _device_ref(matvec, N, *arrays):
+    """A device array fixing where a solver's vectors live — the first device
+    array among `arrays`, else the operator's output on a test vector — or None
+    on the host path."""
+    for a in arrays:
+        if a is not None and _xp(a) is not None:
+            return a
+    _, xp, ref = _probe_operator(matvec, N)
+    return ref if xp is not None else None
 
 
 def _probe_operator(matvec, N):
@@ -481,7 +521,7 @@ def _lanczos_block_xp(matvec, V0, k, xp):
     m = np.full(p, k); active = np.ones(p, bool)
     for j in range(k):
         W = matvec(Q) - xp.asarray(b, like=V0) * Qprev
-        a_j = xp.colsum(Q.conj() * W).real if batched else xp.colsum(Q * W)   # ⟨q, w⟩ conjugated
+        a_j = xp.colsum(xp.mod.real(xp.conj(Q) * W))                     # Re⟨q, w⟩, conjugated
         al[:, j] = np.where(active, a_j, al[:, j])
         W = W - xp.asarray(a_j, like=V0) * Q
         if batched:                              # reorth against each probe's OWN basis:
@@ -491,7 +531,7 @@ def _lanczos_block_xp(matvec, V0, k, xp):
         else:                                    # minimal array-API backends
             for i in range(p):
                 Vi = Vd[i, :j + 1, :]
-                W[:, i] = W[:, i] - Vi.T @ (Vi @ W[:, i])
+                W[:, i] = W[:, i] - Vi.T @ (xp.conj(Vi) @ W[:, i])
         if j < k - 1:
             nb = xp.colnorms(W)
             newly_done = active & (nb < 1e-12)
@@ -506,20 +546,20 @@ def _lanczos_block_xp(matvec, V0, k, xp):
     return [(al[i, :m[i]], be[i, :m[i] - 1]) for i in range(p)]
 
 
-def _harvest_xp(matvec, N, k, probes, rng, is_c, xp, ref):
+def _harvest_xp(matvec, N, k, probes, rng, is_c, xp, ref, proj=None):
     """`of`'s harvest on ref's device: the SAME numpy probe draws as the cpu
     path, moved across once; the block matvec is used when the device matvec
-    maps (N, m) blocks (verified on-device)."""
-    if is_c:
-        return [_lanczos_xp(matvec,
-                            xp.asarray((rng.standard_normal(N)
-                                        + 1j * rng.standard_normal(N)) / np.sqrt(2),
-                                       like=ref), k, xp)
-                for _ in range(probes)]
-    Z = rng.standard_normal((probes, N))         # rows = the sequential draws
+    maps (N, m) blocks (verified on-device).  `proj` (deflation) projects the
+    probes onto the complement, as on the host."""
+    if is_c:                                     # complex Gaussian probes, same draw order
+        Z = np.stack([(rng.standard_normal(N) + 1j * rng.standard_normal(N)) / np.sqrt(2)
+                      for _ in range(probes)])
+    else:
+        Z = rng.standard_normal((probes, N))     # rows = the sequential draws
+    proj = proj or (lambda X: X)
     if probes > 1 and _supports_block_xp(matvec, N, xp, ref):
-        return _lanczos_block_xp(matvec, xp.asarray(Z.T, like=ref), k, xp)
-    return [_lanczos_xp(matvec, xp.asarray(Z[i], like=ref), k, xp)
+        return _lanczos_block_xp(matvec, proj(xp.asarray(Z.T, like=ref)), k, xp)
+    return [_lanczos_xp(matvec, proj(xp.asarray(Z[i], like=ref)), k, xp)
             for i in range(probes)]
 
 
@@ -546,6 +586,9 @@ def _apply_xp(matvec, f, v, k, hermitian, xp):
     """`apply` with v on its own device: the Krylov basis and every O(N) op
     stay on the device; only the small projected eigenproblem visits the host.
     Returns an array on v's device (complex for the Arnoldi path)."""
+    if len(v.shape) == 2:                        # a block of right-hand sides: column-wise
+        return xp.mod.stack([_apply_xp(matvec, f, v[:, j], k, hermitian, xp)
+                             for j in range(v.shape[1])], 1)
     nv = xp.norm(v)
     if nv == 0:
         return v * 1.0
@@ -699,6 +742,32 @@ def _as_operator(A, N=None):
     return mv, n
 
 
+def _lanczos_at(matvec, v, k):
+    """One Lanczos from a CHOSEN vector v → (host α, host β, ‖v‖²).  Complex
+    arithmetic when v or the operator is complex; the recurrence runs on v's
+    device, or on the operator's when only the operator lives on a device."""
+    xv = _xp(v)
+    if xv is None:
+        v = np.asarray(v)
+    is_c, xp, ref = _probe_operator(matvec, int(v.shape[0]))
+    xp = xv or xp
+    if xp is None:
+        nv2 = float(np.real(np.vdot(v, v)))
+        if nv2 < 1e-30:
+            raise ValueError("probe/seed vector is (near) zero")
+        if np.iscomplexobj(v) or is_c:
+            return (*_lanczos_herm(matvec, np.asarray(v, complex), k), nv2)
+        return (*_lanczos(matvec, np.asarray(v, float), k), nv2)
+    if xv is None:
+        v = xp.asarray(v, like=ref)
+    if is_c or xp.iscomplex(v):
+        v = xp.as_complex(v)
+    nv2 = xp.norm(v) ** 2
+    if nv2 < 1e-30:
+        raise ValueError("probe/seed vector is (near) zero")
+    return (*_lanczos_xp(matvec, v, k, xp), nv2)
+
+
 def quadform(matvec: Operator, f: Func, v: ArrayLike, k: int = 48,
              certified: bool = False,
              support: Optional[Tuple[float, Optional[float]]] = None):
@@ -717,13 +786,8 @@ def quadform(matvec: Operator, f: Func, v: ArrayLike, k: int = 48,
     Money case: GP posterior variance kᵀ(K+σ²I)⁻¹k with support=(σ², None).
     """
     func, fam = _resolve_f(f)
-    v = np.asarray(v)
-    matvec, _ = _as_operator(matvec, len(v))
-    nv2 = float(np.real(np.vdot(v, v)))
-    if np.iscomplexobj(v) or _is_complex_operator(matvec, len(v)):
-        al, be = _lanczos_herm(matvec, np.asarray(v, complex), k)
-    else:
-        al, be = _lanczos(matvec, np.asarray(v, float), k)
+    matvec, _ = _as_operator(matvec, int(np.shape(v)[0]) if _xp(v) is None else int(v.shape[0]))
+    al, be, nv2 = _lanczos_at(matvec, v, k)
     if not certified:
         val, _, _ = _gauss_value(al, be, func)
         return nv2 * val
@@ -841,9 +905,9 @@ class Spectral:
         vector), the same probe draws are moved to that device once and the
         whole recurrence runs there — zero new API, and the returned object is
         the usual host-side Spectral (so `trace(certified=)` works as usual).
-        DEVICE COVERAGE TODAY: this default path (engine="lanczos", deflate=0)
-        and `apply`; `engine="kpm"` / `deflate` raise on device operators, and
-        `zoom` / `quadform` are host-only for now.  Precision note:
+        Device coverage: every engine and `deflate`, and the reads that carry
+        the matvec (`zoom`), as well as `apply`, `quadform`, `local_spectrum`
+        and `local_density`.  Precision note:
         float32-default backends (torch's default dtype) give SLQ only ~2–3
         significant digits; build the operator on float64 tensors for the
         usual accuracy (measured: a float64 torch matvec agrees with the numpy
@@ -854,34 +918,30 @@ class Spectral:
         matvec, N = _as_operator(matvec, N)
         rng = np.random.default_rng(seed)
         is_c, xp, ref = _probe_operator(matvec, N)
-        if xp is not None and (deflate or engine != "lanczos"):
-            raise ValueError(
-                "device (torch/cupy/array-API) operators cover the default "
-                "path only — engine='lanczos', deflate=0; kpm and deflate "
-                "are host-only for now")
         mv, atoms, scale, proj = matvec, None, 1.0, None
         if deflate:
             if engine != "lanczos":
                 raise ValueError("deflate requires the lanczos engine")
             if is_c:
                 raise ValueError("deflate: real symmetric operators only (for now)")
-            lam, W = _topk_pairs(matvec, N, deflate, seed=seed)
+            lam, W = _topk_pairs(matvec, N, deflate, seed=seed, xp=xp, ref=ref)
             proj = lambda X: X - W @ (W.T @ X)
             mv = lambda X: proj(matvec(proj(X)))
             atoms, scale = lam, (N - deflate) / N
         certifiable = True
-        if xp is not None:
-            # device operator (torch/cupy/array-API): same draws, on-device;
-            # the harvested (α, β) live on the host → certificates work
-            tridiags = _harvest_xp(matvec, N, k, probes, rng, is_c, xp, ref)
-        elif engine == "kpm":
+        if engine == "kpm":
             if is_c:
                 raise ValueError("engine='kpm': real symmetric operators only")
-            tridiags = _kpm_tridiags(mv, N, k, probes, rng,
-                                     block=_supports_block(mv, N))
+            block = (_supports_block(mv, N) if xp is None
+                     else _supports_block_xp(mv, N, xp, ref))
+            tridiags = _kpm_tridiags(mv, N, k, probes, rng, block, xp=xp, ref=ref)
             certifiable = False                # KPM recurrences describe the
         elif engine != "lanczos":              # SMOOTHED measure — no theorems
             raise ValueError(f"unknown engine {engine!r}: 'lanczos' or 'kpm'")
+        elif xp is not None:
+            # device operator (torch/cupy/array-API): same draws, on-device;
+            # the harvested (α, β) live on the host → certificates work
+            tridiags = _harvest_xp(mv, N, k, probes, rng, is_c, xp, ref, proj=proj)
         elif is_c:
             # complex HERMITIAN operator: complex Gaussian probes, complex
             # Lanczos — the tridiagonal (and the whole read side) stays real
@@ -1223,17 +1283,20 @@ class Spectral:
         gain = float(np.mean(p_grid[in_win] ** 2))                # in-window p² mass
 
         Amv = self.matvec
+        _, xp, ref = _probe_operator(Amv, self.N)                 # device operator → device filter
+        put = (lambda a: a) if xp is None else (lambda a: xp.asarray(a, like=ref))
         tilde = lambda v: (Amv(v) - c * v) / w_half               # map to [-1, 1]
         rng = np.random.default_rng(seed)
         nodes, weights, sizes = [], [], []
         for _ in range(probes):
             v = rng.standard_normal(self.N)
+            vv = float(v @ v); v = put(v)
             t0, t1 = v, tilde(v)
             wf = coef[0] * t0 + coef[1] * t1
             for jj in range(2, degree + 1):                       # T_{j+1} = 2ÃT_j − T_{j−1}
                 t0, t1 = t1, 2.0 * tilde(t1) - t0
                 wf = wf + coef[jj] * t1
-            mass = float(wf @ wf) / float(v @ v)                  # ≈ ∫p² dμ
+            mass = float(wf @ wf) / vv                            # ≈ ∫p² dμ
             al, be = _lanczos(Amv, wf, k)
             kk = len(al)
             theta, S = _eigh_tridiag(al, be[:kk - 1])
@@ -1542,13 +1605,7 @@ def local_spectrum(matvec: Operator, v: ArrayLike, k: int = 48
         raise ValueError("k must be >= 1")
     if hasattr(matvec, "shape"):        # LinearOperator / sparse / ndarray
         matvec, _ = _as_operator(matvec)
-    v = np.asarray(v)
-    if np.linalg.norm(v) < 1e-15:
-        raise ValueError("probe/seed vector is (near) zero")
-    if np.iscomplexobj(v) or _is_complex_operator(matvec, len(v)):
-        al, be = _lanczos_herm(matvec, np.asarray(v, complex), k)
-    else:
-        al, be = _lanczos(matvec, np.asarray(v, float), k)
+    al, be, _ = _lanczos_at(matvec, v, k)
     kk = len(al)
     theta, S = _eigh_tridiag(al, be[:kk - 1])
     return theta, S[0, :] ** 2
@@ -1573,19 +1630,28 @@ def local_density(matvec: Operator, v: ArrayLike, xs: ArrayLike, k: int = 48,
     xs = np.asarray(xs, float)
     lor = lambda th, w: (w[None, :] * (eta / np.pi)
                          / ((xs[:, None] - th[None, :]) ** 2 + eta ** 2)).sum(1)
-    V = np.asarray(v)
-    if V.ndim == 1:
+    xv = _xp(v)
+    V = v if xv is not None else np.asarray(v)
+    if len(V.shape) == 1:
         if typical:
             raise ValueError("typical=True needs a block of probe vectors (N, S)")
         return lor(*local_spectrum(matvec, V, k))
-    if V.ndim != 2 or V.shape[1] < 1:
+    if len(V.shape) != 2 or V.shape[1] < 1:
         raise ValueError("v must be a vector (N,) or a block (N, S)")
     if hasattr(matvec, "shape"):
         matvec, _ = _as_operator(matvec)
     N, S = V.shape
-    if np.any(np.linalg.norm(V, axis=0) < 1e-15):
+    if np.any((xv.colnorms(V) if xv is not None else np.linalg.norm(V, axis=0)) < 1e-15):
         raise ValueError("probe/seed vector is (near) zero")
-    if (S > 1 and not np.iscomplexobj(V) and not _is_complex_operator(matvec, N)
+    is_c, xp, ref = _probe_operator(matvec, N)
+    xp = xv or xp
+    if xp is not None:                                       # device block → device recurrence
+        Vd = V if xv is not None else xp.asarray(V, like=ref)
+        if S > 1 and not is_c and not xp.iscomplex(Vd) and _supports_block_xp(matvec, N, xp, Vd):
+            rules = _gauss_rules(_lanczos_block_xp(matvec, Vd, k, xp))
+        else:
+            rules = [local_spectrum(matvec, Vd[:, s], k) for s in range(S)]
+    elif (S > 1 and not np.iscomplexobj(V) and not is_c
             and _supports_block(matvec, N)):
         rules = _gauss_rules(_lanczos_block(matvec, np.asarray(V, float), k))
     else:

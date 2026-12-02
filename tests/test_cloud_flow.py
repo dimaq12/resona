@@ -1,7 +1,7 @@
 """
 Tests for resona.cloud_flow — the MOVE verb for the non-Hermitian corner.
 
-Everything is verified against DENSE ground truth (scipy/numpy.linalg.eig with
+Everything is verified against DENSE ground truth (numpy.linalg.eig with
 eigenvalue continuation).  Nothing is faked: where the biorthogonal formula
 diverges (near an exceptional point) that divergence is itself asserted.
 """
@@ -215,7 +215,8 @@ def test_matrix_free_targeting_agrees():
 def test_biorthogonal_eigs_matrix_free_never_densifies():
     """matrix_free=True must assemble A(k) sparsely (4.0.1 called .toarray(): 1.2 GB at N=5000)."""
     import tracemalloc
-    import numpy as np, scipy.sparse as sp
+    import numpy as np
+    import _ref as sp
     from resona import cloud_flow as cf
     N = 5000; d = np.linspace(0, 1, N)
     A0 = sp.diags([d, 0.1 * np.ones(N - 1), 0.1 * np.ones(N - 1)], [0, 1, -1], format='csc')

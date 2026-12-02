@@ -64,8 +64,9 @@ def test_wkernel_hessian_vs_finite_differences():
 def test_hessian_sternheimer_partial_basis_matches_dense():
     """N×m eigenvectors + A0: one MINRES (Sternheimer) solve per (mode, perturbation)
     reproduces the full-basis Rayleigh–Schrödinger Hessian without any O(N³) step."""
-    import numpy as np, scipy.sparse as sp
-    from scipy.sparse.linalg import eigsh
+    import numpy as np
+    import _ref as sp
+    from resona._krylov import eigsh
     from resona import wkernel
     rng = np.random.default_rng(0); N = 600
     A0 = sp.diags([np.linspace(0, 4, N) + 0.3 * rng.standard_normal(N), -np.ones(N - 1), -np.ones(N - 1)],
@@ -73,7 +74,7 @@ def test_hessian_sternheimer_partial_basis_matches_dense():
     Bs = [sp.diags([rng.standard_normal(N)], [0], format="csr") for _ in range(3)]
     lam, V = np.linalg.eigh(A0.toarray())
     Hd = wkernel.hessian(lam, V, Bs, modes=2)
-    lm, Vm = eigsh(A0, k=2, which="SA"); o = np.argsort(lm)
+    lm, Vm = eigsh(lambda x: A0 @ x, N, k=2, which="SA"); o = np.argsort(lm)
     Hs = wkernel.hessian(lm[o], Vm[:, o], Bs, A0=A0)
     assert np.abs(Hd - Hs).max() <= 1e-9 * np.abs(Hd).max()
 
@@ -81,7 +82,7 @@ def test_hessian_sternheimer_partial_basis_matches_dense():
 def test_hessian_complex_hermitian_flux_on_real_basis():
     """Real symmetric A0 (real V) + imaginary Hermitian B = i(C − Cᵀ): first order vanishes,
     the second order is all there is.  Dense and Sternheimer paths vs finite differences
-    (4.1-dev returned 0 on the dense path and crashed in scipy minres on the partial one)."""
+    (4.1-dev returned 0 on the dense path and crashed in the MINRES of the partial path)."""
     import numpy as np
     from resona import wkernel
     rng = np.random.default_rng(0); N = 60

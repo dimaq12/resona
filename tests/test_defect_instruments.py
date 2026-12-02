@@ -36,7 +36,7 @@ def test_hard_points_finds_avoided_crossing():
 
 
 def test_hard_points_blind_omega2():
-    import scipy.sparse as sp
+    import _ref as sp
     def parts(L, hz=0.0):
         D = 2 ** L; st = np.arange(D); z = 1 - 2 * ((st[:, None] >> np.arange(L)[None, :]) & 1)
         dg = -(z[:, :-1] * z[:, 1:]).sum(1).astype(float) - hz * z.sum(1)
@@ -72,7 +72,7 @@ def test_hard_points_auto_energy_and_log_scan():
         assert k_auto == 0.0 and abs(k_zero) > 0.3
     with pytest.raises(ValueError):
         defect.hard_points(ssh, ks, B, E="centre")
-    import scipy.sparse as sp
+    import _ref as sp
     L = 8; D = 2 ** L; st = np.arange(D); z = 1 - 2 * ((st[:, None] >> np.arange(L)[None, :]) & 1)
     H0 = sp.diags(-(z * np.roll(z, -1, 1)).sum(1).astype(float)).tocsr()       # periodic ring
     X = sp.csr_matrix((-np.ones(D * L), (np.concatenate([st] * L),

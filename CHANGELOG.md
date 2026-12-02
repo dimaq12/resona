@@ -3,6 +3,102 @@
 All notable changes to resona.  The discipline throughout: every number below
 is printed by a test or a gallery stand, not asserted by hand.
 
+## [5.0.0] — 2026-12-02
+numpy is the only runtime dependency; an optional C99 kernel; every Krylov entry
+point runs on a GPU operator; four bug classes closed.  Every timing below is a
+best-of-N measurement on one machine (32-core x86, RTX 5090); agreement numbers
+are pinned in `tests/`.
+
+### Runtime: numpy only
+- `resona/_krylov.py` replaces the 16 scipy imports in 10 modules: Brent root
+  finding, Hungarian assignment, MINRES (Paige–Saunders, conjugated inner
+  products), restarted GMRES, block CG, thick-restart Lanczos `eigsh`,
+  shift-invert Arnoldi, Householder Hessenberg.  `tests/test_krylov_solvers.py`
+  checks each against independent references: dense numpy eigenvalues (eigsh
+  1e-10), exhaustive search plus a no-improving-cycle certificate (assignment),
+  residuals (MINRES / GMRES / block CG 1e-10 / 1e-10 / 1e-9), singular values
+  and log|det| (Hessenberg).
+- Beta quantile `_beta_ppf`: Lentz continued fraction + Halley; exact on the
+  closed forms (arcsine, uniform, Beta(a, 1), Beta(1, b)) to 1e-12 and on the
+  round trip I_x(a, b) = p to 1e-12; 4.4e-13 from `scipy.stats.beta.ppf` for
+  a, b ∈ [1e-3, 1e4] (measured once, outside the suite); scalars and any shape.
+- `dependencies = ["numpy>=1.20"]`, `test = ["pytest>=7"]`: neither the library
+  nor its test suite imports scipy.  The tests use `tests/_ref.py` (Padé expm, a
+  coordinate-form sparse matrix, a LinearOperator stand-in).  scipy sparse
+  matrices and LinearOperators are still accepted as operators.
+- Shift-invert on sparse input without scipy: banded LU with partial pivoting in
+  band storage (`cloud_flow`, O(n·bandwidth²), never dense).
+- Solvers report non-convergence (`RuntimeWarning`) instead of returning a
+  silently wrong number: `eigsh`, `eigs_shift_invert`, the Sternheimer MINRES.
+
+### Optional C99 kernel `resona._accel`
+- Built by `setup.py` when a compiler is present, skipped with a warning
+  otherwise (the install never fails); results agree with the numpy path.
+- Kernels: first-row Golub–Welsch (O(k²) per rule), free cumulants ↔ moments,
+  Hessenberg log|det(H − zI)| for many z, Beta quantile.
+- `brown` exact log-potential, N = 200, 41×41 grid: **4099 ms (4.0.1) → 173 ms
+  (Hessenberg, numpy) → 64 ms (C)**.  `free_cumulants` N = 30: 0.09 → 0.01 ms.
+  Beta quantile, 10⁷ points: **3.1 s vs 6.9 s for scipy**, 8e-15 apart; the
+  numpy fallback evaluates large arrays on a logit grid + Halley polish (10⁶
+  points 455 ms, 1.6e-13).
+- Portable ISO C99: complex arithmetic on (re, im) double pairs — no
+  `<complex.h>`, so MSVC builds it too.  On CPython ≥ 3.11 the extension uses
+  the stable ABI: one `cp311-abi3` wheel per platform.
+- Every error path releases its `Py_buffer`s; empty inputs are guarded.
+
+### GPU / device operators
+- CuPy operators (dense, or a matvec that speaks CuPy) now run every Krylov
+  entry point on the device; only k-sized projections visit the host:
+  `of` (lanczos, kpm, deflate), `zoom`, `apply` (vector and block), `quadform`,
+  `local_spectrum`, `local_density`, `cost.mp_rank`, `defect.sigma_min`,
+  `defect.normality`, `defect.hard_points` (resolvent and blind), `free.freeness_defect`,
+  `cloud`, `wkernel.kappa_w` / `track` (`modes=k`), `wkernel.hessian(..., A0=)`.
+  22 cases agree with numpy to 1e-9 on an RTX 5090 (`tests/test_gpu_dispatch.py`).
+  The `spectral` reads also run on torch and array-API namespaces.
+- Fixed: the device column norm was imaginary on complex blocks
+  (`colnorms` squared without conjugation); complex Hermitian device operators
+  now use the block harvest.
+- Measured CPU (numpy, 32 cores) vs RTX 5090, dense N = 10⁴ … 3·10⁴:
+
+| call (dense symmetric N×N) | N = 2 000 | N = 10 000 | N = 20 000 | N = 30 000 |
+|---|---|---|---|---|
+| `of` lanczos, k = 64, p = 16 | 0.9× | 4.4× (1433 → 329 ms) | 6.7× | 8.2× (20.0 → 2.45 s) |
+| `of` kpm, k = 64, p = 16 | 0.6× | 4.4× | 6.5× | 7.5× (71.7 → 9.6 s) |
+| `apply`, block of 8 | 0.4× | 3.8× | 6.7× | 7.9× (14.0 → 1.77 s) |
+| `local_density`, 8 sites | 0.5× | 3.9× | 6.6× | 8.4× |
+| `cost.mp_rank`, N × N/2 data | 0.7× | 2.4× | 3.8× | 3.8× (169 → 44 ms) |
+| `defect.normality`, matvec | 1.0× | 3.3× | 4.6× | 5.7× |
+| `wkernel.kappa_w`, modes = 4 | 0.7× | 19.5× | 28.0× | 31.3× (259 → 8.3 s) |
+| `cloud`, k = 48, p = 4 | 0.5× | 19.5× | 28.6× | 30.5× (27.0 → 0.88 s) |
+
+CPU: numpy/OpenBLAS on 32 cores; GPU: CuPy 14.2 on an RTX 5090; best of 2 (one run at
+N = 30 000).  Below N ≈ 2 000 the per-step host synchronisation dominates and the CPU wins.
+
+### From the 4.1 work (merged into 5.0)
+- Bugs: `defect.sigma_min` on a complex callable returned 0 (now matches the SVD;
+  half the matvecs via the shared realified operator);
+  `cloud_flow.biorthogonal_eigs(matrix_free=True)` densified (1200 MB → 3.7 MB at
+  N = 5000); `flow.shock_time(caustic=True)` followed the wrong gap.
+- Speed (each kept only at ≥ 1.5×): `brown` exact 18–24×; KPM density by one FFT
+  4.6–8.5×; `_eigh_tridiag` up to 4.6× (k ≥ 64); Golub–Meurant Radau recurrence
+  2.0–7.4×; complex block Lanczos 1.6–3.9×; block Hutchinson in
+  `free.freeness_defect` 5.6–8.1× and `defect.normality` 6.2–15.7×; batched GPU
+  reorthogonalisation 2.15×; `cumulants(with_err=True)` 8.5×; `mp_rank` 2×.
+  `zoom` uses exact Chebyshev coefficients of the window (a 2.6e-4 quadrature
+  error at the jumps is gone).
+- `wkernel.hessian(lam[:m], V[:, :m], Bs, A0=)`: Sternheimer solves from m
+  eigenpairs — N = 4000, m = 2: 7385 → 52 ms (143×), 2e-12 vs the full sum.
+- `cost.mp_rank(X, center=True)`: rank of the centred covariance without copying X.
+- `solve.catastrophe_solve` calls `mpmath.polyroots(..., asc=True)` (no
+  deprecation warning on mpmath ≥ 1.4).
+
+### Repository
+- Plain engineering tone in docstrings and docs; `## Numerical notes` in the
+  README; `## References` in `THEORY.md`.  `LICENSE` is the canonical MIT text;
+  `CITATION.cff` added.  Internal planning files removed from the root
+  (`NOVELTY.md`, `EPIC*.md`, audit and porting notes, `MIGRATION.md`,
+  `RELEASE_NOTES_4.0.0.md` — its content is the [4.0.0] entry below).
+
 ## [4.0.1] — 2026-12-01
 `cost.mp_rank` reads data matrices and Gram matrices directly (found by the JWST
 forensic study: a sub-patch covariance could not be passed in correctly).

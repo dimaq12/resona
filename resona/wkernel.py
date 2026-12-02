@@ -49,7 +49,8 @@ def _match(V, Vm):
     (Hungarian).  Row-wise argmax can send two old modes to the SAME new
     vector near a crossing and lose a branch for good; this cannot."""
     from ._krylov import linear_sum_assignment
-    _, perm = linear_sum_assignment(-np.abs(V.conj().T @ Vm) ** 2)
+    from .spectral import _host
+    _, perm = linear_sum_assignment(-_host(np.abs(V.conj().T @ Vm) ** 2))
     return perm
 
 
@@ -81,8 +82,9 @@ def hessian(eigvals, eigvecs, perturbations: Sequence, modes=None,
     `gap_tol` are dropped from the sum (degenerate perturbation theory is a
     different object), so H is meaningless for a degenerate λ_i.
     """
+    from .spectral import _asarray
     lam = np.asarray(eigvals, float)
-    V = np.asarray(eigvecs)
+    V = _asarray(eigvecs)                                     # device eigenvectors stay on the device
     if not np.issubdtype(V.dtype, np.inexact):
         V = V.astype(float)
     N = len(lam)
@@ -111,6 +113,7 @@ def hessian(eigvals, eigvecs, perturbations: Sequence, modes=None,
 def _hessian_sternheimer(lam, V, Bs, modes, gap_tol, A0, tol):
     """Second-order Jacobian from m < N eigenpairs: Dalgarno–Lewis / Sternheimer."""
     from ._krylov import minres
+    from .spectral import _asarray
     n, m = V.shape
     idx = (np.arange(m) if modes is None else
            np.arange(min(int(modes), m)) if np.ndim(modes) == 0 else np.asarray(modes, int))
@@ -120,8 +123,8 @@ def _hessian_sternheimer(lam, V, Bs, modes, gap_tol, A0, tol):
     for r, i in enumerate(idx):
         Q = V[:, np.abs(lam - lam[i]) <= gap_tol]                    # P_i: the (near-)degenerate block
         proj = lambda x: x - Q @ (Q.conj().T @ x)
-        op = lambda x: proj(np.asarray(A(proj(x))) - lam[i] * proj(x))
-        BV = [np.asarray(Bl(V[:, i])) for Bl in Bmv]
+        op = lambda x: proj(_asarray(A(proj(x))) - lam[i] * proj(x))
+        BV = [_asarray(Bl(V[:, i])) for Bl in Bmv]
         dv = []
         for bv in BV:
             x, info = minres(op, -proj(bv), rtol=tol, maxiter=10 * n)
@@ -132,7 +135,7 @@ def _hessian_sternheimer(lam, V, Bs, modes, gap_tol, A0, tol):
             dv.append(proj(x))
         for j in range(len(Bs)):
             for l in range(len(Bs)):
-                H[r, j, l] = 2.0 * np.real(np.vdot(BV[j], dv[l]))   # ⟨v_i|B_j|δv_l⟩ (B_j Hermitian)
+                H[r, j, l] = 2.0 * float(np.real(np.vdot(BV[j], dv[l])))   # ⟨v_i|B_j|δv_l⟩ (B_j Hermitian)
     return H
 
 def design(W, target_shift, reg: float = 0.0, rcond: float | None = None) -> np.ndarray:
@@ -218,6 +221,7 @@ def track(A0, perturbations: Sequence, path, steps: int = 1,
     # ── MATRIX-FREE selected-block path ──────────────────────────────────────
     import warnings
     from ._krylov import eigsh
+    from .spectral import _xp
     m = abs(int(modes)); which = "SA" if modes > 0 else "LA"
     sparse_in = hasattr(A0, 'tocsr') and hasattr(A0, 'toarray')
     N = A0.shape[0]
@@ -228,6 +232,8 @@ def track(A0, perturbations: Sequence, path, steps: int = 1,
     def build(k):
         if sparse_in:
             return (A0 + sum(float(k[j]) * Bs[j] for j in range(Mp))).tocsc()
+        if _xp(A0) is not None:                      # device family: assembled on the device
+            return A0 + sum(float(k[j]) * Bs[j] for j in range(Mp))
         return np.asarray(A0, float) + sum(float(k[j]) * np.asarray(Bs[j], float)
                                            for j in range(Mp))
 
@@ -292,6 +298,7 @@ def _selected_W(A0, perturbations: Sequence, k, modes) -> np.ndarray:
     matrix-free, O(N·k) ≪ O(N³)).  Returns W = (m, M).
     """
     from ._krylov import eigsh
+    from .spectral import _xp
     Bs = list(perturbations)
     M = len(k)
     if modes == "all":
@@ -302,6 +309,8 @@ def _selected_W(A0, perturbations: Sequence, k, modes) -> np.ndarray:
     m = abs(int(modes)); which = "SA" if modes > 0 else "LA"
     if hasattr(A0, 'tocsr') and hasattr(A0, 'toarray'):
         A = (A0 + sum(float(k[j]) * Bs[j] for j in range(M))).tocsc()
+    elif _xp(A0) is not None:                        # device family: assembled on the device
+        A = A0 + sum(float(k[j]) * Bs[j] for j in range(M))
     else:
         A = np.asarray(A0, float) + sum(float(k[j]) * np.asarray(Bs[j], float)
                                         for j in range(M))

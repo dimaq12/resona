@@ -16,7 +16,7 @@ def test_quadform_certified_log_brackets_truth():
     # vᵀlog(A)v: NO stochastics → the bracket is a TRUE certificate
     N = 500
     A = _psd(N)
-    from scipy.linalg import logm
+    from _ref import logm
     LA = np.real(logm(A))
     rng = np.random.default_rng(1)
     for k in (8, 16, 32):
@@ -53,7 +53,7 @@ def test_quadform_value_matches_apply_family():
     rng = np.random.default_rng(3)
     v = rng.standard_normal(N)
     val = quadform(lambda x: A @ x, np.exp, v, k=32)
-    from scipy.linalg import expm
+    from _ref import expm
     exact = float(v @ expm(A) @ v)
     assert abs(val - exact) / abs(exact) < 1e-8
 

@@ -37,20 +37,27 @@ def _arnoldi_ritz(matvec, v0, k):
 
     read off the Arnoldi relation A Q_m = Q_m H_m + h_{m+1,m} q_{m+1} e_mᵀ —
     zero extra matvecs (u_j = Q_m y_j / ‖y_j‖)."""
-    N = len(v0)
-    Q = np.zeros((N, k + 1), complex)
+    from .spectral import _asarray, _host
+    N = v0.shape[0]                               # v0 on a device → the basis lives there
+    q0 = v0 / np.linalg.norm(v0)
+    w0 = _asarray(matvec(q0))
+    # real operator + real probe: the whole recurrence is real — run it in real
+    # arithmetic (numpy would otherwise promote a real dense A to complex on
+    # every matvec with a complex vector)
+    dt = float if not (np.iscomplexobj(v0) or np.iscomplexobj(w0)) else complex
+    Q = np.zeros((N, k + 1), dt, like=v0)
     H = np.zeros((k + 1, k), complex)
-    Q[:, 0] = v0 / np.linalg.norm(v0)
+    Q[:, 0] = q0
     m = k
     for j in range(k):
-        w = np.asarray(matvec(Q[:, j]), complex)
-        norm_before = np.linalg.norm(w)           # RELATIVE breakdown reference
+        w = (w0 if j == 0 else _asarray(matvec(Q[:, j]))).astype(dt)
+        norm_before = float(np.linalg.norm(w))    # RELATIVE breakdown reference
         Qj = Q[:, :j + 1]
         for _ in range(2):                        # CGS2 (DGKS): twice is enough —
             c = Qj.conj().T @ w                   # keeps the Ritz cloud inside W(A)
-            H[:j + 1, j] += c
+            H[:j + 1, j] += _host(c)
             w -= Qj @ c
-        h = np.linalg.norm(w)
+        h = float(np.linalg.norm(w))
         H[j + 1, j] = h
         # breakdown is a RELATIVE loss of rank: scale by the pre-orthogonalization
         # norm so a tiny-norm operator is not truncated by an absolute floor.
@@ -125,12 +132,14 @@ def cloud(matvec, N: int | None = None, k: int = 48, probes: int = 4,
 
     `matvec` may be a callable (then N is required), or a scipy
     LinearOperator / sparse matrix / dense array (then N is read off .shape)."""
-    from .spectral import _as_operator
+    from .spectral import _as_operator, _device_ref, _put, _xp
+    ref = matvec if _xp(matvec) is not None else None           # a device matrix
     matvec, N = _as_operator(matvec, N)
+    ref = ref if ref is not None else _device_ref(matvec, N)     # …or a device matvec
     rng = np.random.default_rng(seed)
     nodes, res, sizes = [], [], []
     for _ in range(probes):
-        th, r = _arnoldi_ritz(matvec, rng.standard_normal(N), k)
+        th, r = _arnoldi_ritz(matvec, _put(rng.standard_normal(N), ref), k)
         nodes.append(th)
         res.append(r)
         sizes.append(len(th))

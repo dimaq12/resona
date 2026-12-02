@@ -186,15 +186,58 @@ def test_shim_apply_complex_hermitian():
     assert np.allclose(y_np, _u(y_sh), atol=1e-10)
 
 
-def test_device_kpm_and_deflate_refuse_honestly():
-    # device coverage today: engine="lanczos", deflate=0 — anything else raises
-    N = 64
-    A = _sym(N)
-    mv = lambda v: ShimArray(A @ _u(v))
-    with pytest.raises(ValueError):
-        Spectral.of(mv, N, engine="kpm")
-    with pytest.raises(ValueError):
-        Spectral.of(mv, N, deflate=4)
+def test_shim_kpm_deflate_zoom_match_numpy():
+    # every engine, deflation and zoom run on a device operator (the shim here)
+    N = 160
+    A = _sym(N) + 3 * np.eye(N)
+    mv_np = lambda v: A @ v
+    mv_sh = lambda v: ShimArray(A @ _u(v))
+    for kw in ({"engine": "kpm"}, {"deflate": 3}):
+        s_np = Spectral.of(mv_np, N, k=24, probes=4, **kw)
+        s_sh = Spectral.of(mv_sh, N, k=24, probes=4, **kw)
+        assert np.allclose(np.sort(s_np.nodes), np.sort(s_sh.nodes), atol=1e-9)
+        assert np.isclose(s_np.trace(np.log), s_sh.trace(np.log), rtol=1e-10)
+    z_np = Spectral.of(mv_np, N, k=24, probes=4).zoom(2.5, 3.5, k=16, probes=2, degree=40)
+    z_sh = Spectral.of(mv_sh, N, k=24, probes=4).zoom(2.5, 3.5, k=16, probes=2, degree=40)
+    assert np.allclose(z_np.nodes, z_sh.nodes, atol=1e-9)
+    assert np.allclose(z_np.weights, z_sh.weights, atol=1e-12)
+
+
+def test_shim_chosen_vector_reads_match_numpy():
+    from resona.spectral import quadform, local_spectrum, local_density
+    N = 150
+    A = _sym(N) + 3 * np.eye(N)
+    rng = np.random.default_rng(9)
+    v = rng.standard_normal(N); V = rng.standard_normal((N, 3))
+    mv_sh = lambda x: ShimArray(A @ _u(x))
+    assert np.isclose(quadform(lambda x: A @ x, np.log, v, k=30),
+                      quadform(mv_sh, np.log, ShimArray(v.copy()), k=30), rtol=1e-12)
+    th_np, w_np = local_spectrum(lambda x: A @ x, v, k=30)
+    th_sh, w_sh = local_spectrum(mv_sh, ShimArray(v.copy()), k=30)
+    assert np.allclose(th_np, th_sh, atol=1e-10) and np.allclose(w_np, w_sh, atol=1e-12)
+    xs = np.linspace(1, 5, 9)
+    assert np.allclose(local_density(lambda x: A @ x, V, xs, k=30),
+                       local_density(mv_sh, ShimArray(V.copy()), xs, k=30), atol=1e-10)
+
+
+def test_colnorms_is_a_real_norm_on_complex_blocks():
+    from resona.spectral import _XP
+    X = ShimArray(np.array([[1j, 2j], [3j, 4j]]))
+    n = _XP(_SHIM_NS).colnorms(X)
+    assert not np.iscomplexobj(n)
+    assert np.allclose(n, [np.sqrt(10), np.sqrt(20)])
+
+
+def test_shim_complex_hermitian_block_harvest():
+    # complex Hermitian device operator: block harvest (block-capable matvec) == host
+    N = 140
+    rng = np.random.default_rng(4)
+    H = rng.standard_normal((N, N)) + 1j * rng.standard_normal((N, N))
+    H = (H + H.conj().T) / (2 * np.sqrt(N))
+    s_np = Spectral.of(lambda v: H @ v, N, k=20, probes=4)
+    s_sh = Spectral.of(lambda v: ShimArray(H @ _u(v)), N, k=20, probes=4)
+    assert np.allclose(s_np.nodes, s_sh.nodes, atol=1e-10)
+    assert np.allclose(s_np.weights, s_sh.weights, atol=1e-10)
 
 
 # ── torch CPU tensors (skipped when torch is absent) ─────────────────────────
@@ -303,3 +346,70 @@ def test_torch_float32_works_with_honest_precision():
     x32 = torch.from_numpy(np.random.default_rng(0).standard_normal(N)).to(torch.float32)
     y32 = apply(lambda v: At32 @ v, np.exp, x32, k=24)
     assert y32.dtype == torch.float32
+
+
+# ── CuPy on a CUDA device (skipped without cupy / a GPU) ─────────────────────
+
+def _cupy():
+    cp = pytest.importorskip("cupy")
+    try:
+        cp.cuda.runtime.getDeviceCount()
+    except Exception:
+        pytest.skip("no CUDA device")
+    return cp
+
+
+def _gpu_cases():
+    from resona import spectral as S, cost, defect, free, wkernel as WK
+    import resona
+    N = 240
+    rng = np.random.default_rng(1)
+    A = _sym(N) + 3 * np.eye(N)
+    G = rng.standard_normal((N, N)) / np.sqrt(N)
+    B1 = _sym(N, seed=2)
+    v = rng.standard_normal(N); V = rng.standard_normal((N, 4)); X = rng.standard_normal((N, N // 2))
+    lam, Vev = np.linalg.eigh(A)
+    xs = np.linspace(1, 5, 7)
+    fam = lambda xp: (lambda t: xp.asarray(A) + t * xp.asarray(B1))
+    return N, A, {
+        "of": lambda M, xp: S.Spectral.of(M, k=30, probes=4).trace(np.log),
+        "of_kpm": lambda M, xp: S.Spectral.of(M, k=30, probes=4, engine="kpm").trace(np.log),
+        "of_deflate": lambda M, xp: S.Spectral.of(M, k=30, probes=4, deflate=2).trace(np.log),
+        "zoom": lambda M, xp: S.Spectral.of(M, k=30, probes=4).zoom(2.5, 3.5, k=16, probes=2, degree=40).weights,
+        "apply": lambda M, xp: S.apply(M, np.exp, xp.asarray(v), k=30),
+        "apply_block": lambda M, xp: S.apply(M, np.exp, xp.asarray(V), k=30),
+        "quadform": lambda M, xp: S.quadform(M, np.log, xp.asarray(v), k=30),
+        "local_spectrum": lambda M, xp: S.local_spectrum(M, xp.asarray(v), k=30)[1],
+        "local_density": lambda M, xp: S.local_density(M, xp.asarray(V), xs, k=30),
+        "mp_rank": lambda M, xp: cost.mp_rank(xp.asarray(X)),
+        "mp_rank_center": lambda M, xp: cost.mp_rank(M, center=True),
+        "sigma_min": lambda M, xp: defect.sigma_min(xp.asarray(G), 0.3 + 0.1j),
+        "sigma_min_matvec": lambda M, xp: defect.sigma_min(lambda x: xp.asarray(G) @ x, 0.3 + 0.1j, N,   # k = 2N:
+                                                           rmatvec=lambda x: xp.asarray(G).T @ x, k=2 * N),  # converged
+        "normality": lambda M, xp: defect.normality(xp.asarray(G))[0],
+        "normality_matvec": lambda M, xp: defect.normality(lambda x: xp.asarray(G) @ x, N,
+                                                           rmatvec=lambda x: xp.asarray(G).T @ x)[0],
+        "hard_points": lambda M, xp: defect.hard_points(fam(xp), np.linspace(-1, 1, 4), xp.asarray(B1),
+                                                        E=3.0, probes=2)[1],
+        "hard_points_blind": lambda M, xp: defect.hard_points(fam(xp), np.linspace(-1, 1, 12), None,
+                                                              E=None, probes=4)[1],
+        "freeness_defect": lambda M, xp: free.freeness_defect(lambda x: M @ x, lambda x: xp.asarray(B1) @ x, N),
+        "cloud": lambda M, xp: np.sort_complex(resona.cloud(xp.asarray(G), k=20, probes=2).nodes),
+        "kappa_w": lambda M, xp: WK.kappa_w(M, [xp.asarray(B1)], np.zeros(1), modes=2, probes=2),
+        "track": lambda M, xp: WK.track(M, [xp.asarray(B1)], np.linspace(0, 0.3, 4)[:, None], modes=2)[0],
+        "hessian": lambda M, xp: WK.hessian(lam[:2], xp.asarray(Vev[:, :2]), [xp.asarray(B1)], A0=M),
+    }
+
+
+@pytest.mark.parametrize("name", list(_gpu_cases()[2]))
+def test_cupy_entry_point_matches_numpy(name):
+    cp = _cupy()
+    _, A, cases = _gpu_cases()
+    f = cases[name]
+    ref = f(A, np)
+    out = f(cp.asarray(A), cp)
+    if name.startswith("apply"):
+        assert isinstance(out, cp.ndarray)              # the result stays on the device
+    out = cp.asnumpy(out) if isinstance(out, cp.ndarray) else np.asarray(out)
+    tol = 1e-6 if name == "hard_points" else 1e-9       # CG tolerance 1e-7 in hard_points
+    assert np.allclose(out, ref, rtol=tol, atol=tol)

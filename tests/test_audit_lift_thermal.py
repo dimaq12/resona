@@ -1,14 +1,12 @@
 """Regression tests for the audit-batch fixes in resona.lift and resona.thermal.
 
 Each test pins a SPECIFIC bug the audit closed, cross-checked against an
-independent ground truth (analytic, scipy.brentq, scipy.linalg.expm), not
+independent ground truth (analytic, root brackets, a dense Padé matrix exponential), not
 against "looks reasonable".
 """
 import numpy as np
 import pytest
-import pytest
-pytest.importorskip("scipy")
-from scipy.linalg import expm
+from _ref import expm
 
 import resona
 import resona.lift as lift
@@ -91,7 +89,7 @@ def test_r_transform_normal_spectrum_value():
 # ─────────────────────────────────────────────────────────────────────────────
 def _dense_correlator(H, O, beta, ts, N, probes, seed=0, k=64):
     """The SAME typicality estimator as thermal.correlator but with exact
-    matrix exponentials (scipy.expm) — isolates the t0-offset logic."""
+    matrix exponentials (dense Padé expm) — isolates the t0-offset logic."""
     tiny = np.finfo(float).tiny
     Eh = expm(-0.5 * beta * H)
     out = np.zeros((probes, len(ts)), complex)

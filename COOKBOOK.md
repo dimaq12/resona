@@ -129,7 +129,16 @@ longer shrunk by its own self-term, and the bulk keeps its η-smoothing
 from resona import cost, free
 sketch_rank, eff_rank = cost.mp_rank(A, probes=128)       # A: N×N, rank 60
 xi = free.rie_clean(eigvals_of_sample_cov, q=N / T)
+
+# 5.0 — a DATA matrix X (rows = samples): rank of the centred covariance
+sketch_rank, eff_rank = cost.mp_rank(X, center=True)      # X never copied; sparse stays sparse
 ```
+
+`center=True` removes the column mean inside the sketch: `(X − 1x̄)G = XG −
+mean₀(XG)`, two lines, no copy of X.  Verified (`tests/test_cost_dials.py`):
+rank-8 signal plus a mean of 3 — **3.34 without centring, 6.87 with** (exact
+6.91, and identical to sketching the explicitly centred copy); sparse 39.35 =
+exact 39.35.
 
 Verified (`examples/v4_showcase.py`, act 9; N = 1000, rank 60, cosine singular
 values): effective rank **42.2 vs truth 42.8 (1.5%) at p = 128**, 17% at
@@ -318,6 +327,19 @@ H = wkernel.hessian(lam, V, [B1, B2])        # (N, 2, 2)
 Verified: at an avoided-crossing apex (gap Δ = 0.05) W = 0 and **H = ∓20 =
 ∓1/Δ** (7e-15); random 30×30 vs finite differences — the mixed term converges
 as h² (1e-3 → 1e-5), complex Hermitian 3.6e-8. Needs simple λ_i.
+
+5.0 — only a few modes known (large N): pass the m eigenpairs and the operator.
+Each first-order response is one Sternheimer solve
+`(I−P)(A₀−λ_i)(I−P) δv = −(I−P) B_l v_i` (MINRES), no full eigenbasis:
+
+```python
+lam, V = eigensolver(A0, k=2)              # m = 2 eigenpairs from any eigensolver
+H = wkernel.hessian(lam[:2], V[:, :2], [B1, B2], A0=A0)      # (2, 2, 2)
+```
+
+Measured: N = 4000, m = 2 — **52 ms vs 7385 ms** for dense eigh + full sum
+(143×), max|ΔH|/max|H| = 2e-12 (agreement pinned in `tests/test_wkernel.py`); the operator may be
+a matrix, sparse, a matvec, or a CuPy array (then the solves run on the GPU).
 
 ---
 

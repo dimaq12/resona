@@ -38,9 +38,9 @@ def test_mp_rank_rectangular_tall_and_wide():
         sk, eff = cost.mp_rank(X, probes=128)
         assert sk == min(m, n)
         assert abs(eff - truth) / truth < 0.1
-    import scipy.sparse as sp
+    import _ref as sp
     S = sp.random(800, 200, density=0.05, random_state=1, format="csr")
-    assert abs(cost.mp_rank(S, probes=128)[1] - _pr((S.T @ S).toarray())) / _pr((S.T @ S).toarray()) < 0.1
+    assert abs(cost.mp_rank(S, probes=128)[1] - _pr(S.toarray().T @ S.toarray())) / _pr(S.toarray().T @ S.toarray()) < 0.1
 
 
 def test_mp_rank_complex_rectangular():
@@ -92,7 +92,7 @@ def test_mp_rank_low_rank_exact_sketch():
 
 
 def test_mp_rank_callable_and_square_backcompat():
-    from scipy.sparse.linalg import aslinearoperator
+    from _ref import aslinearoperator
     rng = np.random.default_rng(6)
     A = rng.standard_normal((200, 200))
     G = np.random.default_rng(0).standard_normal((200, 32))           # the 4.0.0 recipe, by hand
@@ -121,7 +121,8 @@ def test_mp_rank_rank_one_and_zero_edge_cases():
 def test_mp_rank_center_removes_the_mean_spike():
     """A rank-8 signal with a large column mean: the uncentred read collapses toward 1,
     center=True matches the read of an explicitly centred copy (and the exact PR)."""
-    import numpy as np, scipy.sparse as sp
+    import numpy as np
+    import _ref as sp
     from resona import cost
     rng = np.random.default_rng(0); m, n = 5000, 64
     L = rng.standard_normal((n, 8))

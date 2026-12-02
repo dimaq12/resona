@@ -3,8 +3,7 @@ import sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import numpy as np
 import pytest
-pytest.importorskip("scipy")
-from scipy import linalg
+from _ref import linalg
 from resona import Spectral, apply
 
 rng = np.random.default_rng(7)

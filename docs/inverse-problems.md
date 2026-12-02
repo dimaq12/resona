@@ -70,8 +70,10 @@ the observed prefix, and the tail is only as good as its Weyl-shift model.
 eigenbasis you already have — zero extra eigensolves.  Verified (act 10): at an
 avoided-crossing apex (gap Δ = 0.05) W = 0 and **H = ∓20 = ∓1/Δ** (7e-15);
 random 30×30 vs finite differences — the mixed term converges as h² (1e-3 →
-1e-5), complex Hermitian 3.6e-8.  Note: needs simple λ_i and the FULL (N, N)
-eigenbasis.
+1e-5), complex Hermitian 3.6e-8.  Note: needs simple λ_i.  With only m < N
+eigenpairs pass the operator too — `hessian(lam[:m], V[:, :m], Bs, A0=A0)` — and
+each response is one Sternheimer (MINRES) solve instead of the full sum (5.0;
+143× at N = 4000, m = 2, agreement 2e-12).
 
 ## How it works
 

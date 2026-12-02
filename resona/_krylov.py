@@ -1,7 +1,8 @@
 """Small numpy-only solvers that replace the few scipy entry points resona used.
 
 Every routine takes plain callables (x ↦ A·x) and numpy arrays; nothing here imports
-scipy.  Each one is checked against its scipy counterpart in the test suite.
+scipy.  The test suite checks each one against dense numpy, closed forms or optimality
+certificates.
 
     brentq                 bracketed scalar root (Brent 1973)
     linear_sum_assignment  minimum-cost assignment (shortest augmenting path, O(n³))
@@ -113,10 +114,12 @@ def linear_sum_assignment(cost):
 def minres(op, b, rtol: float = 1e-12, maxiter: int | None = None):
     """MINRES (Paige–Saunders) for Hermitian, possibly indefinite op with CONJUGATED
     inner products (complex right-hand sides are exact).  Returns (x, info):
-    info = 0 converged, 1 maxiter reached."""
-    b = np.asarray(b)
+    info = 0 converged, 1 maxiter reached.  A device b (CuPy) keeps every vector
+    on the device."""
+    from .spectral import _asarray
+    b = _asarray(b)
     n = b.shape[0]; maxiter = maxiter or 5 * n
-    x = np.zeros(n, complex if np.iscomplexobj(b) else float)
+    x = np.zeros_like(b, dtype=complex if np.iscomplexobj(b) else float)
     beta1 = float(np.linalg.norm(b))
     if beta1 == 0:
         return x, 0
@@ -124,7 +127,7 @@ def minres(op, b, rtol: float = 1e-12, maxiter: int | None = None):
     w_old = np.zeros_like(x); w = np.zeros_like(x)
     c_old = c = 1.0; s_old = s = 0.0; eta = beta1
     for _ in range(maxiter):
-        Av = np.asarray(op(v)); alpha = float(np.real(np.vdot(v, Av)))
+        Av = _asarray(op(v)); alpha = float(np.real(np.vdot(v, Av)))
         u = Av - alpha * v - beta * v_old
         beta_new = float(np.linalg.norm(u))
         d0 = c * alpha - c_old * s * beta
@@ -193,19 +196,21 @@ def gmres(op, b, restart: int = 32, rtol: float = 1e-12, maxiter: int | None = N
 def block_cg(op, B, X0=None, rtol: float = 1e-7, maxiter: int = 2000):
     """Conjugate gradients on every column of B at once (one block op per step);
     converged columns leave the block.  op must accept (N, p) blocks.
-    Returns (X, n_unconverged)."""
-    B = np.asarray(B); vec = B.ndim == 1
+    Returns (X, n_unconverged).  A device B (CuPy) keeps the block on the device."""
+    from .spectral import _asarray
+    B = _asarray(B); vec = B.ndim == 1
     if vec:
         B = B[:, None]
-    X = np.zeros_like(B, dtype=np.result_type(B, float)) if X0 is None else np.array(X0, dtype=np.result_type(B, float)).reshape(B.shape)
-    R = B - np.asarray(op(X)).reshape(B.shape); P = R.copy()
+    dt = np.result_type(B.dtype, float)
+    X = np.zeros_like(B, dtype=dt) if X0 is None else _asarray(X0).astype(dt, copy=True).reshape(B.shape)
+    R = B - _asarray(op(X)).reshape(B.shape); P = R.copy()
     rr = np.einsum('np,np->p', R.conj(), R).real
     tol = rtol * np.linalg.norm(B, axis=0)
     act = np.nonzero(np.sqrt(rr) > tol)[0]
     for _ in range(maxiter):
         if act.size == 0:
             break
-        Pa = P[:, act]; AP = np.asarray(op(Pa)).reshape(Pa.shape)
+        Pa = P[:, act]; AP = _asarray(op(Pa)).reshape(Pa.shape)
         alpha = rr[act] / np.einsum('np,np->p', Pa.conj(), AP).real
         X[:, act] += alpha * Pa; R[:, act] -= alpha * AP
         rr_new = np.einsum('np,np->p', R[:, act].conj(), R[:, act]).real
@@ -223,54 +228,58 @@ def eigsh(op, N: int, k: int = 1, which: str = "SA", v0=None, tol: float = 1e-10
     basis V and its image AV are stored, T = Vᴴ(AV) is formed exactly, and at a
     restart the k + 4 wanted Ritz vectors (and their images) are kept and the
     Krylov expansion continues from the last residual — thick restart in the
-    Wu–Simon sense, deterministic, no ARPACK.  Returns (vals, vecs), ascending."""
+    Wu–Simon sense, deterministic, no ARPACK.  Returns (vals, vecs), ascending.
+    A device operator or v0 (CuPy) keeps V and AV on the device; only the m×m
+    Rayleigh quotient visits the host."""
+    from .spectral import _asarray, _device_ref, _host, _put
     k = int(k)
     if k >= N:
         raise ValueError("eigsh needs k < N")
     m = min(N, int(ncv)) if ncv is not None else min(N, max(2 * k + 16, 36))
     m = max(m, min(N, k + 2))
     rng = np.random.default_rng(0)
-    q = np.asarray(v0, complex if (v0 is not None and np.iscomplexobj(v0)) else float) if v0 is not None \
-        else rng.standard_normal(N)
-    probe = np.asarray(op(q))
+    ref = _device_ref(op, N, v0)
+    put = lambda a: _put(a, ref)
+    q = put(np.asarray(rng.standard_normal(N) if v0 is None else _host(v0)))
+    probe = _asarray(op(q))
     dt = np.result_type(q.dtype, probe.dtype, float)
     q = q.astype(dt) / np.linalg.norm(q)
-    V = np.zeros((N, 0), dt); AV = np.zeros((N, 0), dt)
+    V = np.zeros((N, m), dt, like=q); AV = np.zeros((N, m), dt, like=q); j = 0
     sign = 1.0 if which == "SA" else -1.0
     keep = max(k, min(k + 4, m - 2))
     th = None
     for outer in range(maxiter):
-        while V.shape[1] < m:
+        while j < m:
             for _ in range(2):                                   # full reorthogonalization
-                q = q - V @ (V.conj().T @ q)
-            nq = np.linalg.norm(q)
+                q = q - V[:, :j] @ (V[:, :j].conj().T @ q)
+            nq = float(np.linalg.norm(q))
             if nq < 1e-13:                                       # invariant subspace: random direction
-                q = rng.standard_normal(N).astype(dt)
+                q = put(rng.standard_normal(N)).astype(dt)
                 for _ in range(2):
-                    q = q - V @ (V.conj().T @ q)
-                nq = np.linalg.norm(q)
+                    q = q - V[:, :j] @ (V[:, :j].conj().T @ q)
+                nq = float(np.linalg.norm(q))
             q = q / nq
-            Aq = np.asarray(op(q), dt)
-            V = np.column_stack([V, q]); AV = np.column_stack([AV, Aq])
+            Aq = _asarray(op(q)).astype(dt, copy=False)
+            V[:, j] = q; AV[:, j] = Aq; j += 1
             q = Aq
-        T = V.conj().T @ AV; T = 0.5 * (T + T.conj().T)
+        T = _host(V.conj().T @ AV); T = 0.5 * (T + T.conj().T)
         th, Y = np.linalg.eigh(T)
         o = np.argsort(sign * th); th, Y = th[o], Y[:, o]
-        X = V @ Y[:, :k]; AX = AV @ Y[:, :k]
-        res = np.linalg.norm(AX - X * th[:k], axis=0)
+        Yk = put(Y[:, :k]); X = V @ Yk; AX = AV @ Yk
+        res = _host(np.linalg.norm(AX - X * put(th[:k]), axis=0))
         scale = max(1.0, float(np.abs(th).max()))
-        if np.all(res <= tol * scale) or V.shape[1] >= N:          # m = N: the projection is exact
+        if np.all(res <= tol * scale) or m >= N:                    # m = N: the projection is exact
             o2 = np.argsort(th[:k])
             return th[:k][o2], X[:, o2]
-        V = V @ Y[:, :keep]; AV = AV @ Y[:, :keep]                # thick restart: keep wanted Ritz pairs
-        q = AV[:, 0] - V[:, 0] * th[0]                           # continue from the worst wanted residual
-        r_all = AV[:, :k] - V[:, :k] * th[:k]
-        q = r_all[:, int(np.argmax(np.linalg.norm(r_all, axis=0)))]
+        Yk = put(Y[:, :keep])                                      # thick restart: keep wanted Ritz pairs
+        V[:, :keep] = V @ Yk; AV[:, :keep] = AV @ Yk; j = keep
+        r_all = AV[:, :k] - V[:, :k] * put(th[:k])                 # continue from the worst wanted residual
+        q = r_all[:, int(np.argmax(_host(np.linalg.norm(r_all, axis=0))))]
     import warnings
     warnings.warn(f"eigsh: {k} Ritz pairs not converged to tol={tol:g} after {maxiter} restarts "
                   "(max residual returned as-is); raise maxiter or ncv", RuntimeWarning, stacklevel=2)
     o2 = np.argsort(th[:k])
-    return th[:k][o2], (V @ np.eye(V.shape[1], k))[:, o2]
+    return th[:k][o2], V[:, :k][:, o2]
 
 
 def eigs_shift_invert(solve, matvec, N: int, sigma: complex, nev: int, tol: float = 1e-12,

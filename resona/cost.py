@@ -224,7 +224,8 @@ def mp_rank(A, N: int | None = None, probes: int = 32, rtol: float = 1e-8,
     is what it measures).  It is a ratio of noisy estimates: raise `probes`
     for a tighter read.
     """
-    from .spectral import _as_operator, _supports_block
+    from .spectral import (_as_operator, _supports_block, _supports_block_xp, _asarray,
+                           _host, _put, _probe_operator, _xp)
     p = int(probes)
     if p < 2:
         raise ValueError("mp_rank needs probes ≥ 2 (the U-statistic uses distinct pairs)")
@@ -237,28 +238,39 @@ def mp_rank(A, N: int | None = None, probes: int = 32, rtol: float = 1e-8,
         if gram:
             raise ValueError("gram=True expects a square PSD Gram/covariance matrix")
         m, n = int(shape[0]), int(shape[1])
-        X = A if hasattr(A, "tocsr") else np.asarray(A)
+        X = A if hasattr(A, "tocsr") else _asarray(A)          # a device X stays on its device
         if n <= m:                                   # sketch the column side: B = XᴴX
-            Y = np.asarray(X @ rng.standard_normal((n, p)))
+            Y = _asarray(X @ _put(rng.standard_normal((n, p)), X))
             if center:                               # (I − 11ᵀ/m) X G  =  Y − mean₀(Y)
                 Y = Y - Y.mean(axis=0, keepdims=True)
         else:                                        # sketch the row side: X Xᴴ, same spectrum
             G = rng.standard_normal((m, p))
             if center:                               # Xᴴ (I − 11ᵀ/m) G  =  Xᴴ (G − mean₀(G))
                 G = G - G.mean(axis=0, keepdims=True)
-            Y = np.asarray(X.conj().T @ G)
+            Y = _asarray(X.conj().T @ _put(G, X))
         dim = min(m, n)
         Gm = Y.conj().T @ Y
     else:
         matvec, dim = _as_operator(A, N)
         G = rng.standard_normal((dim, p))
-        explicit = isinstance(A, np.ndarray) or hasattr(A, "tocsr")    # matrices always take a block
-        Y = (np.asarray(matvec(G)) if explicit or _supports_block(matvec, dim)
-             else np.column_stack([np.asarray(matvec(G[:, j])) for j in range(p)]))
+        explicit = isinstance(A, np.ndarray) or hasattr(A, "tocsr") or _xp(A) is not None
+        xp = ref = None
+        if _xp(A) is not None:                       # device matrix: the sketch goes to it once
+            xp, ref = _xp(A), A
+        elif not explicit:
+            _, xp, ref = _probe_operator(matvec, dim)   # a matvec that speaks device arrays
+        if xp is not None:
+            G = _put(G, ref)
+            Y = (matvec(G) if explicit or _supports_block_xp(matvec, dim, xp, ref)
+                 else xp.mod.stack([matvec(G[:, j]) for j in range(p)], 1))
+        else:
+            Y = (np.asarray(matvec(G)) if explicit or _supports_block(matvec, dim)
+                 else np.column_stack([np.asarray(matvec(G[:, j])) for j in range(p)]))
         if center:                                   # square data matrix: centre its rows
             Y = Y - Y.mean(axis=0, keepdims=True)
         Gm = (G.T @ Y) if gram else (Y.conj().T @ Y)  # (gᵢᵀ C gⱼ)  vs  (gᵢᵀ AᴴA gⱼ)
-    sv = np.linalg.svd(Y, compute_uv=False)
+    sv = _host(np.linalg.svd(Y, compute_uv=False))   # device sketch: only p numbers and
+    Gm = _host(Gm)                                   # the p×p Gram cross to the host
     if sv.size == 0 or sv[0] == 0.0:
         return 0.0, 0.0
     sketch = float(np.sum(sv > rtol * sv[0]))

@@ -83,7 +83,10 @@ comes from U-statistics over distinct probe pairs — the naive `‖Y‖⁴/‖Y
 inflated by the probes' self-contractions.  Verified (`examples/v4_showcase.py`,
 act 9; N = 1000, rank 60, truth 42.8): **42.2 (1.5%) at p = 128**, 50.0 (17%) at
 p = 32; naive sketch PR 56% off.  Note: unbiased, but its scatter shrinks
-only with probes — at p = 32 expect ~17%.
+only with probes — at p = 32 expect ~17%.  For a data matrix X (rows =
+samples) `mp_rank(X, center=True)` reads the centred covariance — the mean is
+removed inside the sketch (5.0); without it a non-zero mean adds a rank-one
+spike that drags the read toward 1.
 
 `weyl_exponent` reads α of λ_n ~ n^α from a 4-point quantile cross-ratio,
 `CR_k → 2 + 2cosh(α ln k)`, invariant under every Möbius map — an unknown energy

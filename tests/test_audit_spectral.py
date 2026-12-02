@@ -7,9 +7,7 @@ import warnings
 
 import numpy as np
 import pytest
-import pytest
-pytest.importorskip("scipy")
-import scipy.linalg as sla
+from _ref import linalg as sla
 
 import resona
 from resona.spectral import (

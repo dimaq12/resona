@@ -85,8 +85,10 @@ def sigma_min(A, z, N: int | None = None, rmatvec: Callable | None = None,
     Matrix-free path: Lanczos extreme of the realified PSD operator
     (A−zI)^*(A−zI) on R^{2N} (shared with `brown`; correct for complex A and z).
     """
+    from .spectral import _asarray, _put, _probe_operator
     if not callable(A):
-        M = np.asarray(A, complex) - z * np.eye(len(A))
+        M = _asarray(A).astype(complex)                      # a device matrix: SVD on its device
+        M = M - z * _put(np.eye(M.shape[0]), M)
         return float(np.linalg.svd(M, compute_uv=False)[-1])
     if N is None:
         raise ValueError("sigma_min(matvec, ...) needs N")
@@ -94,7 +96,9 @@ def sigma_min(A, z, N: int | None = None, rmatvec: Callable | None = None,
     from .spectral import _lanczos, _eigh_tridiag
     AHA = _realified_AHA(A, rmatvec or A, N, z)          # one complex A and one A* call per step (C-linear)
     rng = np.random.default_rng(seed)
-    al, be = _lanczos(AHA, rng.standard_normal(2 * N), k)
+    _, xp, ref = _probe_operator(A, N)                   # device operator → real device start
+    v0 = rng.standard_normal(2 * N)
+    al, be = _lanczos(AHA, v0 if xp is None else _put(v0, xp.mod.real(ref)), k)
     lam_min = float(_eigh_tridiag(al, be, vectors=False)[0])
     return float(np.sqrt(max(lam_min, 0.0)))
 
@@ -123,8 +127,9 @@ def normality(A, N: int | None = None, rmatvec: Callable | None = None,
     Returns (value, stderr) — the energy and the spread of the group means / √groups.
     A STOCHASTIC estimate; never labelled exact.  The =0-iff-normal property is exact.
     """
+    from .spectral import _asarray, _supports_block, _supports_block_xp, _probe_operator
     if not callable(A):
-        M = np.asarray(A, complex)
+        M = _asarray(A).astype(complex)                       # device matrix: two matmuls there
         C = M @ M.conj().T - M.conj().T @ M
         return float(np.linalg.norm(C) ** 2), 0.0
     if N is None:
@@ -132,9 +137,15 @@ def normality(A, N: int | None = None, rmatvec: Callable | None = None,
     rmv = rmatvec or A                                    # symmetric default → 0
     g = max(1, int(groups)); probes = max(probes, g) - (max(probes, g) % g)
     rng = np.random.default_rng(seed)
-    from .spectral import _supports_block
     Z = rng.integers(0, 2, (probes, N)).astype(float) * 2.0 - 1.0   # Rademacher ±1 (same draws)
-    if probes > 1 and _supports_block(A, N) and _supports_block(rmv, N):
+    _, xp, ref = _probe_operator(A, N)
+    if xp is not None:                                    # device operator: probes moved once
+        Zd = xp.asarray(Z.T, like=ref)
+        if probes > 1 and _supports_block_xp(A, N, xp, ref) and _supports_block_xp(rmv, N, xp, ref):
+            vals = xp.colnorms(A(rmv(Zd)) - rmv(A(Zd))) ** 2
+        else:
+            vals = np.array([xp.norm(A(rmv(Zd[:, p])) - rmv(A(Zd[:, p]))) ** 2 for p in range(probes)])
+    elif probes > 1 and _supports_block(A, N) and _supports_block(rmv, N):
         C = np.asarray(A(rmv(Z.T))) - np.asarray(rmv(A(Z.T)))        # [A, A*] Z, one block
         vals = np.einsum('np,np->p', C.conj(), C).real
     else:
@@ -152,6 +163,7 @@ def _omega2_curvature(family, ks, N, probes, seed):
     """E=None branch of `hard_points`: |d²Ω₂/dk²| from one block matvec and
     the two spectral edges per k — no resolvent, no CG, no energy."""
     from ._krylov import eigsh
+    from .spectral import _asarray, _device_ref, _put
     if len(ks) < 11:
         raise ValueError("hard_points(E=None) needs ≥ 11 scan points (curvature + smoothing)")
     Z = None
@@ -164,17 +176,19 @@ def _omega2_curvature(family, ks, N, probes, seed):
             raise ValueError("hard_points(family→matvec, ...) needs N")
         if Z is None:
             Z = np.random.default_rng(seed).choice([-1.0, 1.0], size=(n, probes))
+            Z = _put(Z, _device_ref(Hk if callable(Hk) else (lambda x, M=Hk: M @ x), n,
+                                    None if callable(Hk) else Hk))
         op = Hk if callable(Hk) else (lambda x, M=Hk: M @ x)
         if n <= 64:
-            ev = np.linalg.eigvalsh(np.column_stack([np.asarray(Hk(c)) for c in np.eye(n)]) if callable(Hk)
+            ev = np.linalg.eigvalsh(np.column_stack([_asarray(Hk(c)) for c in _put(np.eye(n), Z)]) if callable(Hk)
                                     else (Hk.toarray() if hasattr(Hk, 'toarray') else Hk))
             e0, em = float(ev[0]), float(ev[-1])
         else:
             e0, w0 = eigsh(op, n, k=1, which="SA", tol=1e-8, v0=v0)
             em, wm = eigsh(op, n, k=1, which="LA", tol=1e-8)          # eigsh warns if not converged
             e0, em, v0 = float(e0[0]), float(em[0]), w0[:, 0]
-        HZ = (np.column_stack([np.asarray(Hk(Z[:, j])) for j in range(probes)])
-              if callable(Hk) else np.asarray(Hk @ Z))
+        HZ = (np.column_stack([_asarray(Hk(Z[:, j])) for j in range(probes)])
+              if callable(Hk) else _asarray(Hk @ Z))
         W = (HZ - e0 * Z) / max(em - e0, 1e-300)
         m1 = float(np.sum(Z * W)) / (n * probes)
         m2 = float(np.sum(W * W)) / (n * probes)
@@ -235,6 +249,7 @@ def hard_points(family: Callable, ks, B, N: int | None = None, E: float | str | 
     if E is None:
         return _omega2_curvature(family, np.atleast_1d(np.asarray(ks, float)), N,
                                  max(int(probes), 1), seed)
+    from .spectral import _asarray, _device_ref, _put
     if isinstance(E, str):
         if E != "auto":
             raise ValueError(f"E must be a float, None or 'auto'; got {E!r}")
@@ -244,10 +259,11 @@ def hard_points(family: Callable, ks, B, N: int | None = None, E: float | str | 
         if n is None:
             raise ValueError("hard_points(family→matvec, ...) needs N")
         if hasattr(Hm, "diagonal"):                 # explicit matrix: exact trace
-            E = float(np.mean(np.asarray(Hm.diagonal())))
+            E = float(np.mean(_asarray(Hm.diagonal())))
         else:                                       # matvec: Hutchinson estimate
             Zr = np.random.default_rng(seed).choice([-1.0, 1.0], size=(n, max(int(probes), 1)))
-            HZ = np.column_stack([np.asarray(Hm(Zr[:, j])) for j in range(Zr.shape[1])])
+            Zr = _put(Zr, _device_ref(Hm, n))
+            HZ = np.column_stack([_asarray(Hm(Zr[:, j])) for j in range(Zr.shape[1])])
             E = float(np.sum(Zr * HZ)) / Zr.size
     import warnings
     from ._krylov import block_cg
@@ -269,8 +285,8 @@ def hard_points(family: Callable, ks, B, N: int | None = None, E: float | str | 
             raise ValueError("hard_points(family→matvec, ...) needs N")
 
         def AzA(v):                                     # ((H−E)² + η²) v
-            w = np.asarray(Hmv(v)) - E * v
-            return np.asarray(Hmv(w)) - E * w + eta ** 2 * v
+            w = _asarray(Hmv(v)) - E * v
+            return _asarray(Hmv(w)) - E * w + eta ** 2 * v
 
 
         def R(z, key):
@@ -287,6 +303,7 @@ def hard_points(family: Callable, ks, B, N: int | None = None, E: float | str | 
         nonlocal X
         if X is None or X.shape[1] != n:
             X = rng.choice([-1.0, 1.0], size=(probes, n))   # Rademacher probes
+            X = _put(X, _device_ref(Hmv, n, None if callable(Hk) else Hk))   # device family → device probes
         acc = 0.0
         for p in range(probes):
             x = X[p]

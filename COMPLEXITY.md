@@ -15,7 +15,7 @@ slopes (measured `time ∝ N^s` on tridiagonal operators, N=64…512) are in **b
 | `of(..., deflate=K)` | + one padded Lanczos `O((K+16)·C)` | matvec | ✓ | Hutch++ at the measure level: top-K exact atoms + complement probes.  Measured variance drop on spiked operators: **63× (Tr A²), 724× (Tr e^A)**; ~1× for log-flattened f — `effective_rank` predicts the gain |
 | `of(..., engine="kpm")` | `O(p·4k·C)` matvecs, **no reorth** (the `p·k²·N` term vanishes) | matvec | ✓ | Chebyshev/Jackson harvest → same `Spectral` via the measure's recurrence.  Wins at high resolution: **2.7× at k=256** with equal-or-better moments; edges smoothed ~span/(4k); no certificates |
 | `apply(matvec,f,v,k)` | `O(k·C + k²·N)` (+`k³` Arnoldi) — **N^0.2** | matvec | ✓ | f(A)·v; solve/evolve |
-| `of`/`apply` with torch/cupy/array-API matvecs | unchanged, on the user's device | matvec | ✓ | invisible dispatch on the array namespace of the matvec's output (`of`) / the input vector (`apply`); vectors never leave the device — only (α,β) and the k×k eigh visit the host.  COVERAGE: `of(engine="lanczos", deflate=0)` (real & complex-Hermitian; certificates work — the harvested (α,β) are host-side) and `apply` (incl. the complex-Hermitian branch; a backend that rejects complex vectors on a real operator is handled by linearity, 2 matvecs/step); `engine="kpm"` / `deflate` **raise** on device operators, `zoom` / `quadform` are host-only for now.  The numpy path is bit-identical with the same matvec count (measured; the dispatch check is ~0.4 µs against ~170 ms per `of`).  fp32 precision: torch's default float32 caps SLQ at single precision — measured 3e-8 rel. err on Tr A², expect 2–3 digits for stiff f (log-det near a small λ_min); build the operator on float64 tensors for ~1e-12 agreement with numpy (measured, torch CPU).  GPU speedup not yet measured (this dev box has no CUDA); torch **CPU** float64 is ~2.8× slower than numpy BLAS at N=2000 — the device path pays off only when the operator already lives on an accelerator |
+| GPU / device operators (CuPy; torch & array-API for the `spectral` reads) | unchanged, on the operator's device | matvec | ✓ | invisible dispatch on the array namespace of the operator's output / the input vector; vectors never leave the device — only (α,β), k×k projections and per-probe scalars visit the host.  COVERAGE (5.0): `of` (lanczos, kpm, deflate; real and complex-Hermitian), `zoom`, `apply` (vector and block), `quadform`, `local_spectrum`, `local_density`, `cost.mp_rank`, `defect.sigma_min` / `normality` / `hard_points`, `free.freeness_defect`, `cloud`, `wkernel.kappa_w` / `track` (`modes=k`), `wkernel.hessian(..., A0=)`; the dense `modes='all'` paths stay on the host.  The numpy path is unchanged.  Measured on an RTX 5090 vs numpy on 32 cores (dense symmetric): N = 2·10³ 0.4–1.0× (host syncs dominate); N = 10⁴ 2.4–4.4×, `kappa_w` / `cloud` 19.5×; N = 3·10⁴ SLQ 8.2×, kpm 7.5×, block `apply` 7.9×, `mp_rank` 3.8×, `kappa_w` 31×, `cloud` 30× (table in `CHANGELOG.md`, 5.0.0).  fp32 precision: float32 operators cap SLQ at single precision (3e-8 rel. err on Tr A², 2–3 digits for stiff f); build the operator in float64 for ~1e-12 agreement |
 | `local_spectrum / local_density` | `O(k·C + k²·N)` | matvec, one probe | ✓ | one Lanczos from a chosen v |
 | `local_density(mv, V(N,S), xs, typical=)` | one block Lanczos: `O(k·C_block + k·S²·N)` | matvec, S probe vectors | ✓ | all S local densities harvested together (block vs per-site 9e-16); `typical=True` → geometric mean |
 | `moment / trace / extreme / effective_rank / density` | `O(p·k)` | the nodes/weights | ✓ | reads of's output |
@@ -26,7 +26,7 @@ slopes (measured `time ∝ N^s` on tridiagonal operators, N=64…512) are in **b
 | `subordination.pastur_grid / averaged_dos / flow.burgers_density` | `O(iters·n_x·p·k)` vectorized | spectrum | ✓* | whole x-grid in ONE damped iteration with an active mask (~10× the scalar loop), same fixed point & tol |
 | `flow.shock_time` | `O(n_t · averaged_dos)` | spectrum | ✓* | default fill read: 32-point bracket + 18 bisections on the vectorized grid |
 | `flow.shock_time(caustic=True)` | one 1-D root solve in the widest gap, `O(iters·#atoms)` — **~0.2 ms** | spectrum (nodes,w) | ✓* | exact gap-closing time (Biane); no density scan |
-| `defect.sigma_min(matvec,z)` | `O(k·C)` (2N realified Lanczos) | matvec (+rmatvec) | ✓ | dense path: one SVD `O(N³)`, exact |
+| `defect.sigma_min(matvec,z)` | `O(k·C)` (2N realified Lanczos) | matvec (+rmatvec) | ✓ | dense path: one SVD `O(N³)`, exact (on the GPU for a CuPy matrix) |
 | `defect.pseudospectrum_radius` | `O(iters·sigma_min)` | matvec (+rmatvec) | ✓ | log-bisection on the bloom, ~60 σ_min calls |
 | `defect.normality(matvec,N,rmatvec)` | `O(p·C)` (p probes × matvec+rmatvec) | matvec (+rmatvec) | ✓ | global `‖[A,A*]‖²_F` by Hutchinson; the non-normality flag, no `eig` |
 | `defect.hard_points(family,ks,B)` | `O(\|ks\|·p·k_cg·C)` | matvec (+B matvec) | ✓ | EP / avoided-crossing locator: `argmax_k Φ_η` via Hutchinson+CG (shared probes, warm-started CG), never diagonalizes |
@@ -55,6 +55,18 @@ slopes (measured `time ∝ N^s` on tridiagonal operators, N=64…512) are in **b
 | `thermal.expect/correlator` | `O(probes·k·C)`; correlator `O(probes·k)` matvecs (one Lanczos basis per vector for the whole t-grid) when the a-posteriori Krylov check passes, else `·len(ts)·2` stepping | matvec | ✓ | typicality error ~1/√D_eff, stderr reported; L=8, t≤5: 10.9 → 0.16 s |
 
 `✓*` = matrix-free given the spectrum, which `of` reads matrix-free.
+
+## Optional C99 kernel `resona._accel` (5.0)
+
+Built at install time when a compiler is present; otherwise the numpy paths run
+with the same results.  `import resona._accel` tells which one you have.
+
+| kernel | used by | cost | measured (best of N) |
+|--------|---------|------|----------------------|
+| first-row Golub–Welsch (implicit QL, first eigenvector row only) | every Gauss rule (`of` reads) | `O(k²)` per rule vs `O(k³)` eigh | 2–6× per rule; end to end ≈ 1× (matvecs dominate) |
+| free cumulants ↔ moments (power-series recursion) | `free.free_cumulants`, `moments_from_cumulants`, `cumulants` | `O(n³)` scalar, no allocation | n = 30: 0.09 → 0.01 ms; `cumulants(with_err)` 3.5 → 2.4 ms |
+| log\|det(H − zI)\| for an upper-Hessenberg H, many z | `brown` exact log-potential | `O(N²)` per z after one `O(N³)` Hessenberg | N = 200, 41×41 grid: 4099 ms (4.0.1) → 187 ms (numpy) → 64 ms (C) |
+| Beta quantile (Lentz continued fraction + Halley) | `beta` | `O(iters)` per point | 10⁷ points: 3.1 s (scipy 6.9 s); numpy fallback 10⁶ points 455 ms |
 
 ## Inverse — recover the operator (the DATA ↔ CONDITIONING hierarchy)
 

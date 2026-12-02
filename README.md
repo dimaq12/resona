@@ -20,7 +20,7 @@ apply functions of them to vectors, measure how *hard* your problem truly is —
 and even design new operators to order.
 
 ```bash
-pip install resona          # numpy + scipy only
+pip install resona          # numpy only; an optional C99 kernel builds when a compiler is present
 ```
 
 ## 60 seconds
@@ -107,6 +107,11 @@ each entry verified in `tests/` and `examples/` against dense ground truth:
 | **4.0** `wkernel.hessian` | Rayleigh–Schrödinger ∂²λ/∂k∂k from the eigenbasis, zero extra eigensolves | ±1/Δ at an avoided crossing (W=0) |
 | **4.0** `from_measure(ref_measure=)` | Weyl-shifted tail completion of a truncated Jacobi measure | inverse Sturm–Liouville from 12/40 modes: 17× vs naive |
 | **4.0** `local_density(V, typical=True)` | block LDOS; geometric mean = Anderson's typical DOS | ρ_typ/ρ_mean 0.88 → 0.02 across W_c |
+| **5.0** numpy-only runtime | `resona._krylov`: Brent, Hungarian assignment, MINRES, GMRES, block CG, thick-restart Lanczos `eigsh`, shift-invert Arnoldi, Householder Hessenberg; the test suite needs no scipy either | each solver vs dense numpy, closed forms and optimality certificates |
+| **5.0** `resona._accel` (optional C99) | first-row Golub–Welsch, free cumulants, Hessenberg log\|det\|, Beta quantile; numpy fallback with the same results | `brown` exact N=200: 4099 → 64 ms; Beta ppf 10⁷ points 3.1 s (scipy 6.9 s) |
+| **5.0** `wkernel.hessian(λ[:m], V[:, :m], Bs, A0=)` | Sternheimer / Dalgarno–Lewis: second-order response from m eigenpairs, one MINRES per mode | 143× at N=4000, m=2; 2e-12 vs the full sum |
+| **5.0** `cost.mp_rank(X, center=True)` | rank of the CENTRED covariance, mean removed inside the sketch (X never copied) | rank-8 + mean: 3.34 → 6.87 (exact 6.91) |
+| **5.0** GPU (CuPy; the `spectral` reads also torch / array-API) | every Krylov entry point runs on the operator's device; only k-sized projections visit the host | RTX 5090: 22 cases agree with numpy to 1e-9; 7.5–8.4× SLQ, 31× `kappa_w` at N = 3·10⁴ |
 
 🔧 **Have a task right now?** The **[cookbook](https://github.com/dimaq12/resona/blob/main/docs/README.md)**: find your task
 in the "I want to…" table, copy the recipe.
