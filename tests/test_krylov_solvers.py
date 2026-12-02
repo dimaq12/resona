@@ -110,3 +110,14 @@ def test_beta_ppf_accepts_scalars_and_any_shape():
     P = np.array([[0.1, 0.5], [0.9, 0.99]])
     assert _beta_ppf(P, 2.5, 3.5).shape == (2, 2)
     assert np.allclose(_beta_ppf(P, 0.5, 0.5), np.sin(np.pi * P / 2) ** 2, atol=1e-13)
+
+
+def test_gmres_reports_breakdown_on_singular_operators():
+    x, info = K.gmres(lambda v: np.zeros_like(v), np.ones(5))
+    assert info < 0 and np.all(np.isfinite(x))
+    D = np.array([2.0, 3.0, 0.0]); b = np.ones(3)                     # inconsistent: no solution
+    x, info = K.gmres(lambda v: D * v, b)
+    assert info < 0 and np.all(np.isfinite(x))
+    assert np.linalg.norm(D * x - b) <= np.linalg.norm(b) + 1e-12      # never worse than x = 0
+    x, info = K.gmres(lambda v: D * v, np.array([2.0, 3.0, 0.0]))     # consistent, singular
+    assert np.allclose(D * x, [2.0, 3.0, 0.0], atol=1e-10) and np.all(np.isfinite(x))

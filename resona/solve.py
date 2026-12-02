@@ -122,6 +122,10 @@ def rayleigh_polish(A, sigma: float, N: int | None = None, iters: int = 6,
     lam = float(sigma)
     I = np.eye(N) if dense else None
     for _ in range(iters):
+        # the pair is already exact to rounding: the shifted operator is singular,
+        # another solve can only fail — stop here
+        if np.linalg.norm(mv(v) - lam * v) <= 1e-14 * max(1.0, abs(lam)):
+            break
         if dense:
             try:
                 v = np.linalg.solve(A - lam * I, v)

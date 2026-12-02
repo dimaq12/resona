@@ -100,8 +100,8 @@ def sigma_min(A, z, N: int | None = None, rmatvec: Callable | None = None,
     rng = np.random.default_rng(seed)
     _, xp, ref = _probe_operator(A, N)                   # device operator → real device start
     v0 = rng.standard_normal(2 * N)
-    lam, _ = eigsh(AHA, 2 * N, k=1, which="SA", v0=v0 if xp is None else _put(v0, xp.mod.real(ref)),
-                   tol=1e-12, ncv=min(max(int(k), 36), 2 * N), maxiter=60)
+    lam, vec = eigsh(AHA, 2 * N, k=1, which="SA", v0=v0 if xp is None else _put(v0, xp.mod.real(ref)),
+                   tol=1e-12, ncv=min(max(int(k), 36), 2 * N), maxiter=60)   # eigsh warns if not converged
     return float(np.sqrt(max(float(lam[0]), 0.0)))
 
 

@@ -150,7 +150,9 @@ def minres(op, b, rtol: float = 1e-12, maxiter: int | None = None):
 
 def gmres(op, b, restart: int = 32, rtol: float = 1e-12, maxiter: int | None = None):
     """Restarted GMRES(m) with Givens rotations for a general operator.
-    Returns (x, info): info = 0 converged, 1 maxiter (outer restarts × m) reached."""
+    Returns (x, info): info = 0 converged, 1 maxiter (outer restarts × m) reached,
+    -1 breakdown on a (numerically) singular operator — x is then the best iterate
+    from the non-singular part of the Krylov space, never inf/nan."""
     b = np.asarray(b)
     n = b.shape[0]; maxiter = maxiter or 10 * n
     dt = np.result_type(b.dtype, np.asarray(op(np.zeros_like(b))).dtype, float)
@@ -180,7 +182,15 @@ def gmres(op, b, restart: int = 32, rtol: float = 1e-12, maxiter: int | None = N
                 t = cs[i].conj() * H[i, j] + sn[i].conj() * H[i + 1, j]
                 H[i + 1, j] = -sn[i] * H[i, j] + cs[i] * H[i + 1, j]; H[i, j] = t
             den = np.hypot(abs(H[j, j]), abs(H[j + 1, j]))
-            cs[j] = H[j, j] / den if den else 1.0; sn[j] = H[j + 1, j] / den if den else 0.0
+            if den <= 1e-14 * max(float(np.abs(H[:j + 1, :j + 1]).max()), 1e-300):
+                # the new column adds no rank: the operator is singular on this Krylov
+                # space — keep the non-singular prefix, report a breakdown
+                if j_done:
+                    y = np.linalg.solve(np.triu(H[:j_done, :j_done]), g[:j_done])
+                    if np.all(np.isfinite(y)):
+                        x = x + V[:, :j_done] @ y
+                return x, -1
+            cs[j] = H[j, j] / den; sn[j] = H[j + 1, j] / den
             H[j, j] = den; H[j + 1, j] = 0
             g[j + 1] = -sn[j] * g[j]; g[j] = cs[j].conj() * g[j]
             j_done = j + 1

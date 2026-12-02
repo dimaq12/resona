@@ -137,3 +137,14 @@ def test_shock_time_two_atoms_finite_and_pinned():
     assert shock_time(s, caustic=True) == pytest.approx(1.0, abs=1e-3)
     exact = resona.Spectral(np.array([-1.0, 1.0]), np.array([0.5, 0.5]))
     assert shock_time(exact, caustic=True) == pytest.approx(1.0, abs=1e-14)
+
+
+def test_rayleigh_polish_starting_on_an_exact_eigenpair():
+    """Seeded exactly on (15, v): no shifted solve of the singular A − 15 I is attempted."""
+    d = np.array([1.0, 3.0, 6.0, 10.0, 15.0, 21.0]); n = len(d)
+    A = np.diag(d) + np.triu(np.full((n, n), 4.0), 1)
+    w, V = np.linalg.eig(A); v = np.real(V[:, np.argmin(np.abs(w - 15.0))])
+    for sym in (False, True):
+        lam = rayleigh_polish(lambda x: A @ x, 15.0, N=n, iters=30, symmetric=sym, v0=v)
+        assert abs(lam - 15.0) < 1e-12
+    assert abs(rayleigh_polish(A, 15.0, iters=30, v0=v) - 15.0) < 1e-12   # dense path too
