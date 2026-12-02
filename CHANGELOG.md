@@ -3,7 +3,7 @@
 All notable changes to resona.  The discipline throughout: every number below
 is printed by a test or a gallery stand, not asserted by hand.
 
-## [5.0.3] — 2026-12-02
+## [5.0.4] — 2026-12-02
 The macOS wheel.  Library code is the same as 5.0.1.
 - Wheels for Linux (manylinux_2_17 x86_64), Windows (win_amd64) and macOS (arm64),
   one `cp311-abi3` wheel each.
@@ -11,10 +11,12 @@ The macOS wheel.  Library code is the same as 5.0.1.
   comparisons for `deflate`, `engine="kpm"` and `zoom` checked node positions.
   Unconverged interior Ritz and KPM nodes amplify the different summation order
   (identical with OpenBLAS, ~1e-7 apart with Apple Accelerate), while the traces
-  of log, sqrt, x² and exp agree to 1e-16.  The tests now compare those reads.
+  of log, sqrt, x² and exp agree to 1e-16.  The tests now compare traces and
+  moments only; the deflated harvest also drops massless nodes, so node lists
+  need not have the same length.
 
-## [5.0.2] — 2026-12-02 — tagged, not published
-Fixed the KPM half of that test only; the macOS build then stopped on `deflate`.
+## [5.0.2], [5.0.3] — 2026-12-02 — tagged, not published
+Each fixed only part of that test; the macOS build stopped on the rest.
 
 ## [5.0.1] — 2026-12-02
 Binary wheels for Linux and Windows, and two solver fixes found by the Windows
