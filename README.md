@@ -2,6 +2,16 @@
 
 <p align="center"><img src="https://raw.githubusercontent.com/dimaq12/resona/main/docs/assets/hero.png" alt="resona — matrix-free operator spectroscopy: probe, compose, read" width="820"></p>
 
+<p align="center">
+  <a href="https://pypi.org/project/resona/"><img src="https://img.shields.io/pypi/v/resona?color=007ec6&label=PyPI" alt="PyPI version"></a>
+  <a href="https://github.com/dimaq12/resona/actions/workflows/wheels.yml"><img src="https://github.com/dimaq12/resona/actions/workflows/wheels.yml/badge.svg" alt="Wheels CI"></a>
+  <a href="https://doi.org/10.5281/zenodo.24735154"><img src="https://zenodo.org/badge/DOI/10.5281/zenodo.24735154.svg" alt="Zenodo DOI"></a>
+  <a href="https://pypi.org/project/resona/"><img src="https://img.shields.io/badge/python-%3E%3D3.10%20%C2%B7%20abi3-blue" alt="Python >=3.10 abi3"></a>
+  <a href="https://github.com/dimaq12/resona/blob/main/pyproject.toml"><img src="https://img.shields.io/badge/dependencies-numpy%20only-2ea44f" alt="Dependencies: NumPy only"></a>
+  <a href="https://github.com/dimaq12/resona"><img src="https://img.shields.io/badge/GPU-CuPy%20%7C%20PyTorch-76b900" alt="GPU: CuPy | PyTorch"></a>
+  <a href="https://github.com/dimaq12/resona/blob/main/LICENSE"><img src="https://img.shields.io/pypi/l/resona" alt="License: MIT"></a>
+</p>
+
 > **Matrix-free operator spectroscopy, free resolvent calculus, and defect
 > geometry.** `resona.of(A)` needs only the action `v ↦ Av` and returns the
 > spectral measure μ_A from O(k) matvecs per probe — no matrix is formed, `eig`
