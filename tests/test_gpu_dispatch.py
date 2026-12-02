@@ -384,8 +384,8 @@ def _gpu_cases():
         "mp_rank": lambda M, xp: cost.mp_rank(xp.asarray(X)),
         "mp_rank_center": lambda M, xp: cost.mp_rank(M, center=True),
         "sigma_min": lambda M, xp: defect.sigma_min(xp.asarray(G), 0.3 + 0.1j),
-        "sigma_min_matvec": lambda M, xp: defect.sigma_min(lambda x: xp.asarray(G) @ x, 0.3 + 0.1j, N,   # k = 2N:
-                                                           rmatvec=lambda x: xp.asarray(G).T @ x, k=2 * N),  # converged
+        "sigma_min_matvec": lambda M, xp: defect.sigma_min(lambda x: xp.asarray(G) @ x, 0.3 + 0.1j, N,
+                                                           rmatvec=lambda x: xp.asarray(G).T @ x),
         "normality": lambda M, xp: defect.normality(xp.asarray(G))[0],
         "normality_matvec": lambda M, xp: defect.normality(lambda x: xp.asarray(G) @ x, N,
                                                            rmatvec=lambda x: xp.asarray(G).T @ x)[0],

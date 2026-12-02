@@ -27,7 +27,8 @@ are pinned in `tests/`.
   coordinate-form sparse matrix, a LinearOperator stand-in).  scipy sparse
   matrices and LinearOperators are still accepted as operators.
 - Shift-invert on sparse input without scipy: banded LU with partial pivoting in
-  band storage (`cloud_flow`, O(n·bandwidth²), never dense).
+  band storage (`cloud_flow`, O(n·bandwidth²), never dense).  A zero pivot (including
+  the last one) raises `LinAlgError` instead of returning inf/nan.
 - Solvers report non-convergence (`RuntimeWarning`) instead of returning a
   silently wrong number: `eigsh`, `eigs_shift_invert`, the Sternheimer MINRES.
 
@@ -75,6 +76,11 @@ CPU: numpy/OpenBLAS on 32 cores; GPU: CuPy 14.2 on an RTX 5090; best of 2 (one r
 N = 30 000).  Below N ≈ 2 000 the per-step host synchronisation dominates and the CPU wins.
 
 ### From the 4.1 work (merged into 5.0)
+- `defect.sigma_min(matvec)` uses the thick-restart `eigsh` (tol 1e-12, warns if it
+  stops short) instead of one unrestarted Lanczos: on a 240×240 Ginibre matrix at
+  z = 0.3 + 0.1j the default `k` read 0.0185 against the exact 0.002815 (6.6×);
+  now 1.4e-14 relative, CPU and GPU 5e-15 apart.  `examples/wild/certifying_catastrophe.py`:
+  matrix-free σ_min error 7e-5 … 3e-13 → 5e-14 … 2e-15.
 - Bugs: `defect.sigma_min` on a complex callable returned 0 (now matches the SVD;
   half the matvecs via the shared realified operator);
   `cloud_flow.biorthogonal_eigs(matrix_free=True)` densified (1200 MB → 3.7 MB at

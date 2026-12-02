@@ -96,9 +96,9 @@ def _band_solver(M, s, n):
         if p:                                        # swap rows j and j+p in columns cs
             a, b = AB[d - (cs - j), cs].copy(), AB[d + p - (cs - j), cs].copy()
             AB[d - (cs - j), cs], AB[d + p - (cs - j), cs] = b, a
+        if AB[d, j] == 0:                            # includes the last column (lo = 0)
+            raise np.linalg.LinAlgError("shift-invert: M − σI is singular")
         if lo:
-            if AB[d, j] == 0:
-                raise np.linalg.LinAlgError("shift-invert: M − σI is singular")
             l = AB[d + 1:d + 1 + lo, j] / AB[d, j]
             AB[d + 1:d + 1 + lo, j] = l
             I = (j + 1 + np.arange(lo))[:, None]; Cc = cs[None, 1:]

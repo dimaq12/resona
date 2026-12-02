@@ -140,3 +140,23 @@ def test_pseudospectrum_no_false_negative_on_hidden_small_singular_mode():
     A = U @ np.diag(s) @ W.conj().T + z0 * np.eye(N)
     assert defect.pseudospectrum(A, np.array([z0]), eps)[0]
     assert not defect.pseudospectrum(A, np.array([z0]), 0.8 * eps)[0]
+
+
+def test_sigma_min_matvec_converges_at_default_k():
+    """Ginibre N = 240, z inside the unit disc: σ_min is small and clustered — a single
+    96-step Lanczos read 0.0185 against the exact 0.00282; the restarted solver matches SVD."""
+    rng = np.random.default_rng(1)
+    N = 240
+    rng.standard_normal((N, N))                       # same draw order as the GPU cases
+    G = rng.standard_normal((N, N)) / np.sqrt(N)
+    z = 0.3 + 0.1j
+    exact = np.linalg.svd(G - z * np.eye(N), compute_uv=False)[-1]
+    got = defect.sigma_min(lambda x: G @ x, z, N, rmatvec=lambda x: G.T @ x)
+    assert abs(got - exact) < 1e-9 * exact
+
+
+def test_band_solver_flags_a_singular_last_pivot():
+    import _ref
+    from resona.cloud_flow import _band_solver
+    with pytest.raises(np.linalg.LinAlgError):
+        _band_solver(_ref.diags([1.0, 1.0, 0.0]), 0.0, 3)

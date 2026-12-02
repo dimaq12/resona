@@ -82,8 +82,10 @@ def sigma_min(A, z, N: int | None = None, rmatvec: Callable | None = None,
 
     A : square ndarray (exact, via SVD) OR a matvec callable (then pass N and,
     for a NON-symmetric operator, `rmatvec` for Aᵀx — σ_min needs both actions).
-    Matrix-free path: Lanczos extreme of the realified PSD operator
-    (A−zI)^*(A−zI) on R^{2N} (shared with `brown`; correct for complex A and z).
+    Matrix-free path: the smallest eigenvalue of the realified PSD operator
+    (A−zI)^*(A−zI) on R^{2N} (shared with `brown`; correct for complex A and z),
+    by thick-restart Lanczos (`k` = basis size per restart) to tol 1e-12; a
+    RuntimeWarning is raised if it stops short.
     """
     from .spectral import _asarray, _put, _probe_operator
     if not callable(A):
@@ -93,14 +95,14 @@ def sigma_min(A, z, N: int | None = None, rmatvec: Callable | None = None,
     if N is None:
         raise ValueError("sigma_min(matvec, ...) needs N")
     from .brown import _realified_AHA
-    from .spectral import _lanczos, _eigh_tridiag
+    from ._krylov import eigsh
     AHA = _realified_AHA(A, rmatvec or A, N, z)          # one complex A and one A* call per step (C-linear)
     rng = np.random.default_rng(seed)
     _, xp, ref = _probe_operator(A, N)                   # device operator → real device start
     v0 = rng.standard_normal(2 * N)
-    al, be = _lanczos(AHA, v0 if xp is None else _put(v0, xp.mod.real(ref)), k)
-    lam_min = float(_eigh_tridiag(al, be, vectors=False)[0])
-    return float(np.sqrt(max(lam_min, 0.0)))
+    lam, _ = eigsh(AHA, 2 * N, k=1, which="SA", v0=v0 if xp is None else _put(v0, xp.mod.real(ref)),
+                   tol=1e-12, ncv=min(max(int(k), 36), 2 * N), maxiter=60)
+    return float(np.sqrt(max(float(lam[0]), 0.0)))
 
 
 def normality(A, N: int | None = None, rmatvec: Callable | None = None,
