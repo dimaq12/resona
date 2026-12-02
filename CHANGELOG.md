@@ -3,6 +3,90 @@
 All notable changes to resona.  The discipline throughout: every number below
 is printed by a test or a gallery stand, not asserted by hand.
 
+## [5.1.0] — 2026-12-03
+torch.cuda runs every public entry point; a memory-lean SLQ; exact deflation
+atoms; `cost.mp_spikes`.  Device numbers are from one RTX 5090 shared with
+another job (timings are indicative only); agreement numbers are pinned in tests.
+
+### torch.cuda: 2 → 30 of 30 entry points (CuPy 26 → 30)
+- `tests/test_gpu_dispatch.py` runs 30 public entry points on both CuPy and
+  torch.cuda against numpy (1e-9; `hard_points` 1e-6, its CG tolerance).  On 5.0.4
+  torch.cuda passed 2 (`apply`, `apply_block`), CuPy 26 (failing `grad_trace`,
+  `pseudospectrum`, `log_potential` dense and matvec).  Now 30 / 30 on each.
+- Root cause: the operator probe sent a numpy vector, then retried with
+  `torch.asarray`, i.e. on the CPU, so every CUDA operator was taken for a complex
+  host operator.  The probe now starts on the device of the array the operator is
+  built from (tagged by `_as_operator`; found in closures, default arguments, module
+  globals the function names, or behind a bound method), and opaque callables are
+  retried on each torch device (cuda, mps, cpu), single precision first, so the
+  operator's own output fixes the precision.
+- `np.*`, `.astype`, `.copy` on device arrays (CuPy forgave them, torch does not)
+  replaced in `minres`, `block_cg`, `eigsh`, the `cloud` Arnoldi, `sigma_min`,
+  `normality`, `pseudospectrum`, `hard_points`, `brown.log_potential`,
+  `wkernel.hessian` / `track`, `grad_trace`, `cost.mp_rank`, by a dozen helpers that
+  take the exact numpy call for numpy input (the host path is unchanged).
+- float32 device input runs all 30 (`test_device_entry_point_runs_in_float32`); the
+  device solvers keep the input precision and clamp tolerances to 10·eps of it
+  (float32: 1.2e-6) instead of iterating to unreachable 1e-12.
+- `wkernel.track` no longer reports every exception as "eigsh failed to converge"
+  (that message hid the torch `TypeError`; `eigsh` warns on non-convergence).
+
+### `of(reorth=False)` and a memory-bounded harvest
+- `reorth=False`: the bare three-term Lanczos recurrence, O(probes·N) memory and no
+  O(N·k²) reorthogonalization.  Against exact per-probe quadratic forms on a stiff
+  spectrum (N = 2000, λ₁ = 1e4, bulk in [0.1, 2], k = 80) the trace error is the
+  reorthogonalized one: Tr √A 3.9e-13 (2.1e-13), Tr log A 1.8e-11 (3.4e-12),
+  Tr e^{−A} 5.9e-13 (3.7e-13) (`tests/test_reorth.py`).  Each probe carries 18–19
+  copies of the converged 1e4 (Paige); they are merged into one node (weights summed,
+  zero-weight copies dropped), so the weights still sum to 1 to 1e-12 and
+  `extreme()` reads λ_max to 3e-11.  Not certifiable.
+- The default harvest stores each probe's k Krylov vectors; probes now go in chunks
+  so the stored bases stay under 1 GiB (fixed: results never depend on free
+  memory; same draws, same math — chunked equals unchunked to 1e-12).
+- Device harvest, float32 diagonal operator, k = 36, 12 probes (peak allocation
+  above the operator):
+  | N, k, probes (float32) | 5.0.4 | 5.1 default (full reorth, chunked) | 5.1 `reorth=False` |
+  |---|---|---|---|
+  | 1e6, 36, 12 — CuPy | 7057 MB (promoted to float64) | 2033 MB | 233 MB |
+  | 1e6, 36, 12 — torch.cuda | crash | 1108 MB | 234 MB |
+  | 13 762 560, 24, 8 — torch.cuda | crash (basis alone: 21.1 GB float64) | 1585 MB | 424 MB |
+  | 3e7, 36, 12 — torch.cuda | crash (basis alone: 51.8 GB float32) | — | 916 MB |
+
+  Tr A and Tr e^{−A} against the closed form: 3.4e-5 (N = 13.8 M), 2.4e-6 (N = 3e7), the
+  same with and without reorthogonalization.  CuPy's full-reorth peak is ~2× the 1 GiB budget:
+  its batched matmul copies the non-contiguous basis slice.
+- On the device the basis slab is no longer copied each step (`conj` of a real
+  array) and the probes are drawn one vector at a time (no (probes, N) host array).
+
+### `deflate=K`: exact atoms
+- One unrestarted Lanczos left clustered or near-bulk top eigenpairs unconverged.
+  When the free residual bound β_k·|S[−1, i]| exceeds 1e-8·scale, the restarted
+  `eigsh` takes over (converged cases are unchanged).  Dense truth
+  (`tests/test_deflate_topk.py`): 8 top eigenvalues within 7e-4 — Ritz residual
+  0.73 → 8.9e-15, atom error 4.0 → 7.1e-15; four tops at 1.02…1.08 above a [0, 1]
+  bulk — 4.1e-2 → 7.7e-11 and 4.5e-2 → 8.9e-16.
+
+### `cost.mp_spikes(X, center=False)`
+- The number of singular directions of a data matrix above the Marchenko–Pastur
+  bulk, noise level unknown: σ̂² from the bulk median and the exact MP median
+  (64-point Gauss–Legendre, matches 4000-dim Wisharts to 1e-3), refined to a fixed
+  point that reads the bulk as the noise on the complement of the counted spikes;
+  also the Gavish–Donoho hard-threshold rank.  One Gram + one `eigvalsh`, on the
+  device of X.  Planted ranks (`tests/test_mp_spikes.py`): 120 in 1500×1000 reads
+  120 / 120 / 120 (plain GD median 119 / 118 / 119; `mp_rank`'s sketch saturates at
+  32); 180 incl. 3 giant and 177 near-edge spikes in 3200×2400 reads 180 / 180 / 180
+  (plain median 142 / 141 / 141); pure noise reads 0.
+- 8960×1536 float32 on the RTX 5090 (best of 5): `mp_spikes` 109 ms on
+  torch (115 ms CuPy) against 703 ms (402 ms) for the singular values alone.
+
+### Not added
+- `free.rie_clean_matrix` (SVD + `rie_clean` on σ²): on signal-plus-noise matrices it
+  is worse than the raw matrix (relative error to the planted signal 0.83 vs 0.78 on
+  400×150 rank 10; Gavish–Donoho truncation 0.24) — RIE models a multiplicative
+  covariance, where `rie_clean` on the Gram eigenvalues already applies.
+- Batched host reorthogonalization in `_lanczos_block`: 1.04× / 1.44× / 1.08× faster
+  (N = 4000 dense / 50 000 / 200 000 sparse), below the 1.5× bar for a pure-speed change.
+
 ## [5.0.4] — 2026-12-02
 The macOS wheel.  Library code is the same as 5.0.1.
 - Wheels for Linux (manylinux_2_17 x86_64), Windows (win_amd64) and macOS (arm64),
