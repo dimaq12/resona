@@ -22,17 +22,57 @@ import numpy as np
 __all__ = ["wkernel", "hessian", "design", "track", "kappa_w"]
 
 
-def wkernel(eigvecs, perturbations: Sequence) -> np.ndarray:
+def _clusters(lam, gap_tol):
+    """Index groups of (near-)degenerate eigenvalues: chains of sorted values
+    with consecutive gaps ≤ gap_tol.  Each group is in ascending λ order."""
+    order = np.argsort(lam, kind="stable")
+    groups, cur = [], [order[0]]
+    for a, b in zip(order[:-1], order[1:]):
+        if abs(lam[b] - lam[a]) <= gap_tol:
+            cur.append(b)
+        else:
+            groups.append(cur); cur = [b]
+    groups.append(cur)
+    return [np.asarray(g) for g in groups if len(g) > 1]
+
+
+def wkernel(eigvecs, perturbations: Sequence, eigvals=None,
+            gap_tol: float = 1e-12) -> np.ndarray:
     """W[i,j] = v_iᵀ B_j v_i = ∂λ_i/∂k_j.
 
     eigvecs       : (N, m) array, columns are the eigenvectors of interest.
     perturbations : list of the B_j (each a dense/sparse matrix OR a matvec callable).
+    eigvals       : optional (m,) eigenvalues of the columns.  When given,
+                    (near-)degenerate groups |λ_i − λ_p| ≤ gap_tol are treated
+                    by degenerate perturbation theory: the slopes of the
+                    branches leaving the level along k_j are the eigenvalues
+                    of the projected block V_degᴴ B_j V_deg, assigned in
+                    ascending order to the group's members in ascending λ
+                    (i.e. W[:, j] is the one-sided derivative at k_j = 0⁺ of
+                    the ordered eigenvalues).  Without it the diagonal
+                    v_iᵀ B_j v_i is returned, which inside a degenerate
+                    eigenspace depends on the arbitrary basis chosen there
+                    (e.g. [0, 0] instead of [−1, +1] for B = diag(1, −1) on
+                    a doubly degenerate level).
+    gap_tol       : degeneracy threshold used with ``eigvals``.
     returns       : (m, M) spectral Jacobian.
     """
     V = np.asarray(eigvecs)
     if not np.issubdtype(V.dtype, np.inexact):
         V = V.astype(float)
+    if V.ndim != 2:
+        raise ValueError(f"eigvecs must be an (N, m) array; got shape {V.shape}")
     m = V.shape[1]
+    groups = []
+    if eigvals is not None:
+        lam = np.asarray(eigvals, float).ravel()
+        if lam.shape != (m,):
+            raise ValueError(f"eigvals must have one entry per eigenvector column ({m}); "
+                             f"got {lam.size}")
+        if not gap_tol >= 0.0:
+            raise ValueError(f"gap_tol must be non-negative; got {gap_tol}")
+        if m > 1:
+            groups = _clusters(lam, float(gap_tol))
     W = np.empty((m, len(perturbations)))
     for j, B in enumerate(perturbations):
         if callable(B):
@@ -41,6 +81,12 @@ def wkernel(eigvecs, perturbations: Sequence) -> np.ndarray:
                 W[i, j] = float(np.real(np.vdot(v, B(v))))
         else:                                   # one block product per B_j
             W[:, j] = np.real(np.einsum('ni,ni->i', V.conj(), B @ V))
+        for g in groups:                        # degenerate levels: eigvalsh of the block
+            Vg = V[:, g]
+            BVg = (np.column_stack([np.asarray(B(Vg[:, c])) for c in range(len(g))])
+                   if callable(B) else np.asarray(B @ Vg))
+            Mg = Vg.conj().T @ BVg
+            W[g, j] = np.linalg.eigvalsh(0.5 * (Mg + Mg.conj().T))
     return W
 
 
@@ -83,6 +129,10 @@ def hessian(eigvals, eigvecs, perturbations: Sequence, modes=None,
     different object), so H is meaningless for a degenerate λ_i.
     """
     from .spectral import _asarray, _astype, _dtype_of, _host
+    if not gap_tol >= 0.0:
+        raise ValueError(f"gap_tol must be non-negative; got {gap_tol}")
+    if not tol >= 0.0:
+        raise ValueError(f"tol must be non-negative; got {tol}")
     lam = np.asarray(eigvals, float)
     V = _asarray(eigvecs)                                     # device eigenvectors stay on the device
     if not np.issubdtype(_dtype_of(V), np.inexact):
@@ -152,6 +202,8 @@ def design(W, target_shift, reg: float = 0.0, rcond: float | None = None) -> np.
     rank-deficient / under-determined W); reg>0 is bounded and ROBUST, recovering a
     SMOOTHED solution — the trade-off a regularized full-response inverse makes.
     """
+    if not reg >= 0.0:
+        raise ValueError(f"reg (Tikhonov weight) must be non-negative; got {reg}")
     W = np.asarray(W, float); y = np.asarray(target_shift, float)
     if reg <= 0:
         return np.linalg.lstsq(W, y, rcond=rcond)[0]
@@ -191,6 +243,8 @@ def track(A0, perturbations: Sequence, path, steps: int = 1,
     than frozen-W per eigh, 44–302× fewer eigh than finite-difference); frozen-W
     error grows as C_H·‖dk‖² between refreshes (Theorem E) — `kappa_w` is that dial.
     """
+    if int(steps) < 1:
+        raise ValueError(f"steps (sub-steps per segment) must be >= 1; got {steps}")
     path = np.asarray(path, float)
     Bs = list(perturbations)
 
@@ -346,6 +400,10 @@ def kappa_w(A0, perturbations: Sequence, k0, eps: float = 1e-5, probes: int = 8,
 
     Family: wkernel owns W; this is W's local Lipschitz read.
     """
+    if not eps > 0.0:
+        raise ValueError(f"eps (difference step) must be positive; got {eps}")
+    if int(probes) <= 0:
+        raise ValueError(f"probes must be positive; got {probes}")
     k0 = np.asarray(k0, float)
     rng = np.random.default_rng(seed)
     W0 = _selected_W(A0, perturbations, k0, modes)

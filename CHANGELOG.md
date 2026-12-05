@@ -3,6 +3,54 @@
 All notable changes to resona.  The discipline throughout: every number below
 is printed by a test or a gallery stand, not asserted by hand.
 
+## [5.2.0] — 2026-12-05
+Three new spectral-algebra functions (batched, on the input's device), a
+memoised `mp_spikes`, and fixes to edge cases found in 5.1.  Local suite: 464
+passed / 152 skipped (no GPU); RTX 5090: 545 passed / 71 skipped, torch.cuda
+33 / 33 entry points in float64 and float32.
+
+### New
+- `cost.mp_shrink(X, mode="optshrink" | "gavish_donoho" | "hard" | "soft",
+  center=False, sigma=None)` — singular-value shrinkage of (m, n) or (..., m, n)
+  input; σ estimated per matrix from the Marchenko–Pastur median.  One batched
+  compact SVD on the input's device; same dtype and device out.  400×200 rank 10:
+  raw 1.543, oracle 0.396, optshrink 0.396, Gavish–Donoho 0.397.
+- `solve.joint_diag(ops, unitary=False, tol, max_iter)` — Cardoso–Souloumiac
+  Jacobi rotations over disjoint pair rounds; real orthogonal or complex unitary
+  U, monotone objective, lifts degeneracies of the individual matrices
+  (common basis recovered to 2e-16).
+- `solve.polar(X, denoise=False, rtol)` — polar factor UVᴴ, batched; Gram-eigh
+  when well conditioned, compact SVD otherwise, per-slice scaling (no
+  overflow at 1e20 or underflow at 1e-25 in float32); float32 κ = 1e7:
+  orthogonality defect 1.9e-6 (CPU), 5.1e-6 (CUDA).  No Newton–Schulz.
+
+### Faster
+- `cost.mp_spikes`: Gauss–Legendre nodes at module level and a memoised MP
+  median; 200 calls on 64×64 in 0.024–0.05 s (was 17 s), bitwise identical.
+
+### Fixed
+- `cost.mp_spikes`: noiseless low-rank input returned σ² < 0 and phantom
+  spikes; the machine-zero floor was scaled by D twice; float32 input formed a
+  Gram matrix that squared the condition number and lost the bulk (3200×2400
+  with 3×1e4 + 177×1.6: 3 spikes → 180).  Single precision now goes through
+  singular values.  1×n, m×1, empty and non-finite input handled.
+- `solve.rayleigh_polish`: `symmetric=True` on a non-Hermitian operator raises
+  (was a silent 0.0 on skew-symmetric input); a final residual above 1e-3
+  warns; complex Hermitian matrices accepted; probes on the operator's device.
+- `free.rie_clean`: `preserve_trace=True` (new default) keeps Tr for PSD
+  spectra (leave-one-out leak was +5 … +67 %); q > 1 supported with structural
+  zeros kept exactly; `preserve_trace=False` reproduces 5.1.
+- `defect.sigma_min` / `normality`: the adjoint is taken from `.rmatvec` / `.H`;
+  a non-Hermitian bare callable without `rmatvec` raises instead of silently
+  using A as A*.
+- `wkernel.wkernel(..., eigvals=None, gap_tol=1e-12)`: degenerate levels use the
+  projected block (a doubly degenerate pair gives −1, +1, not 0, 0).
+- `Spectral.of` keeps its own copy of a dense input, so a later in-place
+  `A *= 2` does not change an existing object.
+- Domain checks (ValueError) for negative or non-finite parameters across
+  `spectral`, `defect`, `wkernel`, `subordination.pastur`, `Cloud.certify`.
+  `flow` with t < 0 now raises (was clamped to 0).
+
 ## [5.1.0] — 2026-12-03
 torch.cuda runs every public entry point; a memory-lean SLQ; exact deflation
 atoms; `cost.mp_spikes`.  Device numbers are from one RTX 5090 shared with

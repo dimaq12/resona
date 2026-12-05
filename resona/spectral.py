@@ -1007,6 +1007,33 @@ def _as_operator(A, N=None):
     return mv, n
 
 
+def _positive(name, value):
+    """Refuse a non-positive (or NaN) real parameter with a clear message."""
+    if not (np.ndim(value) == 0 and float(value) > 0.0):
+        raise ValueError(f"{name} must be positive; got {value!r}")
+
+
+def _count(name, value, lo=1):
+    """Refuse an integer parameter below ``lo``."""
+    if int(value) < lo:
+        raise ValueError(f"{name} must be >= {lo}; got {value!r}")
+
+
+def _snapshot(A):
+    """A private copy of an explicit dense array (numpy, or a torch / cupy /
+    array-API array on its own device), so that a later in-place change of the
+    caller's array cannot alter an object already built from it.  Operator
+    objects, sparse matrices and callables are returned unchanged."""
+    if isinstance(A, np.ndarray):
+        return A.copy()
+    if _xp(A) is not None:
+        if hasattr(A, "clone"):                       # torch
+            return A.clone()
+        if hasattr(A, "copy"):                        # cupy / array-API
+            return A.copy()
+    return A
+
+
 def _lanczos_at(matvec, v, k):
     """One Lanczos from a CHOSEN vector v → (host α, host β, ‖v‖²).  Complex
     arithmetic when v or the operator is complex; the recurrence runs on v's
@@ -1050,6 +1077,7 @@ def quadform(matvec: Operator, f: Func, v: ArrayLike, k: int = 48,
 
     Money case: GP posterior variance kᵀ(K+σ²I)⁻¹k with support=(σ², None).
     """
+    _count("k", k)
     func, fam = _resolve_f(f)
     matvec, _ = _as_operator(matvec, int(np.shape(v)[0]) if _xp(v) is None else int(v.shape[0]))
     al, be, nv2 = _lanczos_at(matvec, v, k)
@@ -1142,7 +1170,10 @@ class Spectral:
 
         `matvec` may equally be a scipy LinearOperator, a sparse matrix, or a
         dense array — then N is read off `.shape` and may be omitted
-        (``resona.of(L)``).  A bare callable still needs N.
+        (``resona.of(L)``).  A bare callable still needs N.  An explicit dense
+        array (numpy, torch, cupy) is copied once on its own device, so the
+        returned object is immune to later in-place changes of the caller's
+        array (``A *= 2``); callables and operator objects are kept as given.
 
         Stochastic Lanczos quadrature: `probes` random vectors, `k` Lanczos steps
         each.  Cost O(probes * k) matvecs.  No matrix is formed, no eig is called.
@@ -1191,7 +1222,9 @@ class Spectral:
         """
         if k < 1:
             raise ValueError("k must be >= 1")
-        matvec, N = _as_operator(matvec, N)
+        _count("probes", probes)
+        _count("deflate", deflate, 0)
+        matvec, N = _as_operator(_snapshot(matvec), N)
         rng = np.random.default_rng(seed)
         is_c, xp, ref = _probe_operator(matvec, N)
         item = (_dtype_of(ref).itemsize if xp is not None else 8) * (2 if is_c and xp is None else 1)
@@ -1409,6 +1442,7 @@ class Spectral:
         ``with_err=True`` → (rho, stderr): the per-x standard error from the
         independent-probe scatter (same epistemics as `trace`; deflate atoms
         are exact and contribute no scatter)."""
+        _positive("eta", eta)
         xs = np.atleast_1d(np.asarray(xs, float))
         ker = (self.weights[None, :] * (eta / np.pi)
                / ((xs[:, None] - self.nodes[None, :]) ** 2 + eta ** 2))
@@ -1505,7 +1539,11 @@ class Spectral:
     def flow(self, t, xs, eta: float = 1e-3, g0=None):
         """Density of μ_t = μ_0 ⊞ semicircle(variance t) — the free heat flow,
         equivalently the disorder average of A + √t·GOE.  Closed form via the
-        Pastur fixed point; a shock = a spectral edge / band merger."""
+        Pastur fixed point; a shock = a spectral edge / band merger.
+        t is a variance (t >= 0) and eta > 0."""
+        if not float(t) >= 0.0:
+            raise ValueError(f"t (semicircle variance) must be >= 0; got {t!r}")
+        _positive("eta", eta)
         from .flow import burgers_density
         return burgers_density(self, t, xs, eta=eta, g0=g0)
 
@@ -1539,6 +1577,9 @@ class Spectral:
         """
         if self.matvec is None:
             raise ValueError("zoom needs the carried matvec")
+        _count("k", k)
+        _count("probes", probes)
+        _count("degree", degree)
         if not (a < b):
             raise ValueError(f"zoom window needs a < b (got a={a}, b={b})")
         lo, hi = self.extreme()
@@ -1852,6 +1893,8 @@ def grad_trace(matvec: Operator, dmatvecs: Any,
     across parameters, so component errors are correlated (a common scale,
     harmless for descent directions); raise `probes` to tighten.
     """
+    _count("k", k)
+    _count("probes", probes)
     matvec, N = _as_operator(matvec, N)
     single = callable(dmatvecs) or hasattr(dmatvecs, "shape")
     dms = [dmatvecs] if single else list(dmatvecs)
@@ -1916,6 +1959,8 @@ def local_density(matvec: Operator, v: ArrayLike, xs: ArrayLike, k: int = 48,
     fall below the Lorentzian tails, so resolve the localized phase with η
     below the local level spacing (and k large enough to resolve it).
     """
+    _positive("eta", eta)
+    _count("k", k)
     xs = np.asarray(xs, float)
     lor = lambda th, w: (w[None, :] * (eta / np.pi)
                          / ((xs[:, None] - th[None, :]) ** 2 + eta ** 2)).sum(1)

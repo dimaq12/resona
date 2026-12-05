@@ -24,6 +24,17 @@ from .lift import _nw, cauchy as _cauchy   # internal; the public read is lift.c
 __all__ = ["pastur", "pastur_grid", "averaged_dos", "contraction"]
 
 
+def _check_fixed_point_args(sigma2, iters, tol, damp):
+    if not np.isfinite(sigma2) or sigma2 < 0:
+        raise ValueError(f"sigma2 must be a finite number >= 0, got {sigma2!r}")
+    if int(iters) != iters or iters < 0:
+        raise ValueError(f"iters must be a non-negative integer, got {iters!r}")
+    if not tol >= 0:
+        raise ValueError(f"tol must be >= 0, got {tol!r}")
+    if not 0 < damp <= 1:
+        raise ValueError(f"damp must lie in (0, 1], got {damp!r}")
+
+
 def pastur(GA, z, sigma2: float, iters: int = 2000, tol: float = 1e-13,
            damp: float = 0.5):
     """Solve the subordination fixed point g = G_A(z − σ²·g) for complex z.
@@ -32,6 +43,7 @@ def pastur(GA, z, sigma2: float, iters: int = 2000, tol: float = 1e-13,
     within `iters` — near a spectral edge the iteration critically slows and the
     returned g is then only an approximation (a wrong branch would read as a
     silent ρ = 0, not an error)."""
+    _check_fixed_point_args(sigma2, iters, tol, damp)
     g = GA(z)
     res = np.inf
     for _ in range(iters):
@@ -56,6 +68,7 @@ def pastur_grid(spectral, zs, sigma2: float, iters: int = 2000,
     (converged points freeze), instead of len(zs) scalar solves.  Same fixed
     point, same tolerance, ~10× faster.  `g0` warm-starts (e.g. from the
     previous step of a t-sweep).  Returns g(zs)."""
+    _check_fixed_point_args(sigma2, iters, tol, damp)
     nodes, w = _nw(spectral)
     w = w / w.sum()
     Z = np.asarray(zs, complex)

@@ -82,12 +82,61 @@ def _cdt(A):
     return complex if _xp(A) is None else np.result_type(_dtype_of(A), np.complex64)
 
 
+def _adjoint(A, N, rmatvec, seed=0):
+    """The adjoint action x ↦ A*·x for a matrix-free operator.
+
+    An explicit ``rmatvec`` wins; otherwise an operator object carrying its
+    own adjoint (``A.rmatvec``, e.g. a scipy ``LinearOperator``, or ``A.H``)
+    supplies it.  A bare callable is taken as its own adjoint only after a
+    two-vector self-adjointness test,
+        |⟨Au, v⟩ − ⟨u, Av⟩| ≤ τ (‖Au‖‖v‖ + ‖u‖‖Av‖ + 1e-15),
+    τ = max(1e-9, 100·ε) with ε the operator's working precision; a clearly
+    non-Hermitian matvec is refused instead of being used as its own adjoint
+    (which silently returns the σ_min / ‖[A, A*]‖ of a different operator)."""
+    from .spectral import _host, _probe_operator, _put
+    if rmatvec is not None:
+        return rmatvec
+    _, xp, ref = _probe_operator(A, N)
+    rng = np.random.default_rng(seed + 7919)
+    u, v = rng.standard_normal(N), rng.standard_normal(N)
+    if xp is not None:
+        u, v = _put(u, xp.mod.real(ref)), _put(v, xp.mod.real(ref))
+    for name in ("rmatvec", "H"):
+        cand = getattr(A, name, None)
+        if cand is None or cand is A:
+            continue
+        cand = getattr(cand, "matvec", cand) if name == "H" else cand
+        if not callable(cand):
+            continue
+        try:
+            cand(u)                                       # a LinearOperator without an adjoint raises
+        except Exception:
+            continue
+        return cand
+    Au, Av = _host(A(u)), _host(A(v))
+    uh, vh = _host(u), _host(v)
+    lhs = np.vdot(np.asarray(Au).ravel(), np.asarray(vh).ravel())
+    rhs = np.vdot(np.asarray(uh).ravel(), np.asarray(Av).ravel())
+    dt = np.result_type(np.asarray(Au).dtype, np.asarray(Av).dtype)
+    eps = float(np.finfo(dt).eps) if np.issubdtype(dt, np.inexact) else float(np.finfo(float).eps)
+    tol = max(1e-9, 100.0 * eps)
+    nu, nv = float(np.linalg.norm(uh)), float(np.linalg.norm(vh))
+    bound = tol * (float(np.linalg.norm(Au)) * nv + nu * float(np.linalg.norm(Av)) + 1e-15)
+    if abs(lhs - rhs) > bound:
+        raise ValueError("non-Hermitian matvec requires rmatvec=A*·x")
+    return A
+
+
 def sigma_min(A, z, N: int | None = None, rmatvec: Callable | None = None,
               k: int = 96, seed: int = 0) -> float:
     """Smallest singular value of (A − zI).
 
     A : square ndarray (exact, via SVD) OR a matvec callable (then pass N and,
-    for a NON-symmetric operator, `rmatvec` for Aᵀx — σ_min needs both actions).
+    for a NON-symmetric operator, `rmatvec` for A*x — σ_min needs both actions).
+    An operator object with its own adjoint (``A.rmatvec`` / ``A.H``, e.g. a
+    scipy ``LinearOperator``) supplies it automatically; a bare callable
+    without ``rmatvec`` must pass a self-adjointness test, otherwise
+    ValueError (it is never silently used as its own adjoint).
     Matrix-free path: the smallest eigenvalue of the realified PSD operator
     (A−zI)^*(A−zI) on R^{2N} (shared with `brown`; correct for complex A and z),
     by thick-restart Lanczos (`k` = basis size per restart) to tol 1e-12; a
@@ -100,9 +149,15 @@ def sigma_min(A, z, N: int | None = None, rmatvec: Callable | None = None,
         return float(_svdvals(M)[-1])
     if N is None:
         raise ValueError("sigma_min(matvec, ...) needs N")
+    N = int(N)
+    if N <= 0:
+        raise ValueError(f"N must be a positive integer; got {N}")
+    if int(k) <= 0:
+        raise ValueError(f"k (Lanczos basis size) must be positive; got {k}")
     from .brown import _realified_AHA
     from ._krylov import eigsh
-    AHA = _realified_AHA(A, rmatvec or A, N, z)          # one complex A and one A* call per step (C-linear)
+    rmatvec = _adjoint(A, N, rmatvec, seed)
+    AHA = _realified_AHA(A, rmatvec, N, z)          # one complex A and one A* call per step (C-linear)
     rng = np.random.default_rng(seed)
     _, xp, ref = _probe_operator(A, N)                   # device operator → real device start
     v0 = rng.standard_normal(2 * N)
@@ -131,18 +186,28 @@ def normality(A, N: int | None = None, rmatvec: Callable | None = None,
       • MEDIAN-OF-MEANS over `groups` blocks — robust to a bad probe block.
 
     A : square ndarray (exact, two matmuls) OR a matvec callable (then pass N and
-        `rmatvec`=A*·x; a symmetric/Hermitian A with the default rmatvec=A gives 0).
+        `rmatvec`=A*·x; an operator object with ``A.rmatvec`` / ``A.H`` supplies
+        it; a bare callable without `rmatvec` is accepted only if it passes a
+        self-adjointness test — then the value is 0 — and is refused with a
+        ValueError otherwise).
     Returns (value, stderr) — the energy and the spread of the group means / √groups.
     A STOCHASTIC estimate; never labelled exact.  The =0-iff-normal property is exact.
     """
     from .spectral import _asarray, _astype, _norm, _supports_block, _supports_block_xp, _probe_operator
+    if int(probes) <= 0:
+        raise ValueError(f"probes must be positive; got {probes}")
+    if int(groups) <= 0:
+        raise ValueError(f"groups must be positive; got {groups}")
     if not callable(A):
         M = _astype(_asarray(A), _cdt(A))                     # device matrix: two matmuls there
         C = M @ M.conj().T - M.conj().T @ M
         return _norm(C) ** 2, 0.0
     if N is None:
         raise ValueError("normality(matvec, ...) needs N (and rmatvec=A*·x)")
-    rmv = rmatvec or A                                    # symmetric default → 0
+    N = int(N)
+    if N <= 0:
+        raise ValueError(f"N must be a positive integer; got {N}")
+    rmv = _adjoint(A, N, rmatvec, seed)                   # self-adjoint default → 0
     g = max(1, int(groups)); probes = max(probes, g) - (max(probes, g) % g)
     rng = np.random.default_rng(seed)
     Z = rng.integers(0, 2, (probes, N)).astype(float) * 2.0 - 1.0   # Rademacher ±1 (same draws)
@@ -254,6 +319,12 @@ def hard_points(family: Callable, ks, B, N: int | None = None, E: float | str | 
     for a matvec it is a Hutchinson estimate with noise ~‖H‖_F/(N√probes),
     which shifts k* (measured on SSH, 8 probes: k* = −0.04 vs 0.00).
     """
+    if not (np.isfinite(eta) and eta > 0.0):
+        raise ValueError(f"eta (resolvent width) must be positive; got {eta}")
+    if int(probes) <= 0:
+        raise ValueError(f"probes must be positive; got {probes}")
+    if not cg_tol >= 0.0:
+        raise ValueError(f"cg_tol must be non-negative; got {cg_tol}")
     if E is None:
         return _omega2_curvature(family, np.atleast_1d(np.asarray(ks, float)), N,
                                  max(int(probes), 1), seed)
@@ -344,7 +415,15 @@ def pseudospectrum_radius(A, eps: float, z0: complex = 0.0, N: int | None = None
     estimate; near a deep defect it is ill-conditioned — that IS the phenomenon.
     Report the resolution, never a headline.
     """
+    if not eps > 0.0:
+        raise ValueError(f"eps must be positive; got {eps}")
+    if int(iters) < 0:
+        raise ValueError(f"iters must be non-negative; got {iters}")
+    if r_max is not None and not r_max > 0.0:
+        raise ValueError(f"r_max must be positive; got {r_max}")
     direction = complex(direction)
+    if direction == 0:
+        raise ValueError("direction must be a non-zero complex number")
     direction /= abs(direction)
     sm = lambda r: sigma_min(A, z0 + r * direction, N=N, rmatvec=rmatvec, k=k)
     if r_max is None:
@@ -368,6 +447,8 @@ def pseudospectrum(A, zs, eps: float, N: int | None = None,
     """Boolean mask of the ε-pseudospectrum  Λ_ε = { z : σ_min(A − zI) < eps }
     over an array of complex grid points zs."""
     from .spectral import _astype, _eye, _svdvals, _to, _xp
+    if not eps > 0.0:
+        raise ValueError(f"eps must be positive; got {eps}")
     zs = np.asarray(zs)
     if not callable(A) and _xp(A) is not None:   # device matrix: batched SVD on its device
         M = _astype(A, _cdt(A)); n = M.shape[0]; I = _eye(n, M)

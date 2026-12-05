@@ -102,6 +102,8 @@ class Cloud:
         what the certificate does and does not prove."""
         if self.residuals is None:
             raise ValueError("this Cloud carries no Arnoldi residuals (build it with cloud())")
+        if not tol >= 0:
+            raise ValueError(f"tol must be >= 0, got {tol!r}")
         keep = self.residuals <= tol
         return Cloud(self.nodes[keep], self.matvec, self.N,
                      probe_sizes=None, residuals=self.residuals[keep])

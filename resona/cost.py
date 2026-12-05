@@ -19,12 +19,13 @@ dequantizable-vs-quantum, easy-vs-hard, from the signal itself.
 """
 from __future__ import annotations
 
+import functools
 from typing import NamedTuple, Sequence
 
 import numpy as np
 
 __all__ = ["lift_rank", "is_extractable", "level_spacing_ratio", "rmt_class", "weyl_exponent",
-           "mp_rank", "mp_spikes", "MPSpikes", "extraction_cost", "fit_law"]
+           "mp_rank", "mp_spikes", "MPSpikes", "mp_shrink", "extraction_cost", "fit_law"]
 
 
 def lift_rank(signal: Sequence, k: int = 60) -> float:
@@ -282,6 +283,9 @@ def mp_rank(A, N: int | None = None, probes: int = 32, rtol: float = 1e-8,
     return sketch, eff
 
 
+_LEGGAUSS_64 = np.polynomial.legendre.leggauss(64)
+
+
 def _mp_cdf(x: float, beta: float) -> float:
     """CDF of the Marchenko–Pastur law (ratio β ≤ 1, unit variance) at x.
     With t = λ₋ + (λ₊−λ₋)(1−cos θ)/2 the square-root edges become sin²θ — a
@@ -292,7 +296,7 @@ def _mp_cdf(x: float, beta: float) -> float:
     if x >= hi:
         return 1.0
     th1 = np.arccos(1.0 - 2.0 * (x - lo) / (hi - lo))
-    g, w = np.polynomial.legendre.leggauss(64)
+    g, w = _LEGGAUSS_64
     th = 0.5 * th1 * (g + 1.0)
     t = lo + 0.5 * (hi - lo) * (1.0 - np.cos(th))
     h = 0.5 * (hi - lo)
@@ -300,12 +304,26 @@ def _mp_cdf(x: float, beta: float) -> float:
 
 
 def _mp_median(beta: float) -> float:
-    """Median μ_β of the unit-variance Marchenko–Pastur law (bisection on the CDF)."""
+    """Median μ_β of the unit-variance Marchenko–Pastur law (bisection on the CDF).
+    Memoised on float(β): `mp_spikes` asks for the same few ratios on every call."""
+    beta = float(beta)
+    if not 0.0 < beta <= 1.0:
+        raise ValueError(f"the Marchenko–Pastur ratio β must lie in (0, 1], got {beta}")
+    return _mp_median_cached(beta)
+
+
+@functools.lru_cache(maxsize=4096)
+def _mp_median_cached(beta: float) -> float:
     a, b = (1 - np.sqrt(beta)) ** 2, (1 + np.sqrt(beta)) ** 2
     for _ in range(60):
         c = 0.5 * (a + b)
         a, b = (c, b) if _mp_cdf(c, beta) < 0.5 else (a, c)
     return 0.5 * (a + b)
+
+
+def _gd_lambda2(beta: float) -> float:
+    """λ*(β)², the Gavish–Donoho optimal hard threshold in units of σ²·max(m, n)."""
+    return 2 * (beta + 1) + 8 * beta / ((beta + 1) + np.sqrt(beta ** 2 + 14 * beta + 1))
 
 
 class MPSpikes(NamedTuple):
@@ -316,6 +334,49 @@ class MPSpikes(NamedTuple):
     gd_rank: int
     edge: float
     sigma2: float
+
+
+def _mp_fit(lam: np.ndarray, d: int, D: int, rel_floor: float) -> MPSpikes:
+    """The Marchenko–Pastur read of the d eigenvalues `lam` of XᴴX/D (host).
+
+    Eigenvalues are clamped at 0 (the Gram is PSD; eigvalsh round-off is not).
+    eps_floor = rel_floor·λ_max is the round-off level of the computed λ
+    (64ε from eigvalsh of a Gram, (32ε)² from squared singular values): a bulk
+    median at or below it means no noise is present (an exact matrix of rank < d),
+    and the read is σ̂² = 0, edge = eps_floor, spikes = gd_rank = #{λ > eps_floor}."""
+    lam = np.maximum(np.sort(np.asarray(lam, dtype=np.float64)), 0.0)
+    if not np.all(np.isfinite(lam)):
+        raise ValueError("the data matrix contains non-finite entries")
+    floor = rel_floor * float(lam[-1])
+    beta = d / D
+    r, seen = 0, set()
+    while r not in seen:                         # bulk-quantile fixed point (a few rounds)
+        seen.add(r)
+        med = float(np.median(lam[:d - r]))
+        if med <= floor:                         # noiseless: the bulk is round-off
+            k = int(np.sum(lam > floor))
+            return MPSpikes(k, k, float(floor), 0.0)
+        b_r = (d - r) / (D - r)                  # the bulk: σZ on the (D−r)×(d−r) complement
+        sigma2 = med / ((D - r) / D * _mp_median(b_r))
+        edge = sigma2 * (D - r) / D * (1 + np.sqrt(b_r)) ** 2
+        r = min(int(np.sum(lam > edge)), d - 1)
+    return MPSpikes(int(np.sum(lam > edge)), int(np.sum(lam > sigma2 * _gd_lambda2(beta))),
+                    float(edge), float(sigma2))
+
+
+def _real_eps(dtype) -> float:
+    """Machine ε of the real counterpart of a numpy or namespace dtype (float64 if not inexact)."""
+    try:
+        dt = np.dtype(dtype)
+    except TypeError:
+        dt = np.dtype(str(dtype).rpartition(".")[2])
+    return float(np.finfo(dt).eps) if np.issubdtype(dt, np.inexact) else float(np.finfo(np.float64).eps)
+
+
+def _linalg_errors(xp) -> tuple:
+    """The non-convergence exceptions of numpy and of X's namespace (torch.linalg.LinAlgError)."""
+    extra = getattr(getattr(xp.mod, "linalg", None), "LinAlgError", None) if xp is not None else None
+    return (np.linalg.LinAlgError,) + ((extra,) if isinstance(extra, type) else ())
 
 
 def mp_spikes(X, center: bool = False) -> MPSpikes:
@@ -333,7 +394,8 @@ def mp_spikes(X, center: bool = False) -> MPSpikes:
         spikes  = #{λ > the bulk edge}           (the complement's MP edge)
         gd_rank = #{λ > σ̂²·λ*(β)²}             (Gavish–Donoho optimal hard threshold)
     Truncating the SVD at ``gd_rank`` is the GD denoiser of S (measured: Frobenius
-    error to S 0.24 vs 0.78 for raw X on a 400×150 rank-10 matrix).
+    error to S 0.24 vs 0.78 for raw X on a 400×150 rank-10 matrix); `mp_shrink`
+    does this and the optimal continuous shrinkers in one call.
 
     ``spikes`` counts at the edge itself, where the top noise eigenvalue sits
     with O(max(m,n)^{-2/3}) Tracy–Widom scatter: on pure noise it reads 0 or 1;
@@ -342,32 +404,178 @@ def mp_spikes(X, center: bool = False) -> MPSpikes:
     (a sketch of rank and participation ratio, matrix-free) this needs the
     explicit matrix and has no saturation.  ``center=True`` removes the
     column means first (rows = samples).
+
+    Precision.  In double precision λ comes from eigvalsh of the smaller Gram;
+    in single precision (float32 / complex64) forming the Gram would square the
+    condition number and drown the bulk under a large outlier (ε·λ_max ≫ σ²),
+    so λ = s²/max(m, n) from the singular values of X itself, on X's device.
+
+    Degenerate inputs.  A noiseless matrix of exact rank r < min(m, n) reads
+    σ̂² = 0, edge = eps_floor and spikes = gd_rank = r, where eps_floor is the
+    round-off level of λ (64·ε·λ_max from the Gram, (32·ε)²·λ_max from singular
+    values; ε of X's dtype); the zero matrix reads (0, 0, 0.0, 0.0).
+    A 1×n or m×1 matrix has a single eigenvalue and no bulk to compare it with:
+    it reads 0 spikes unless it is noiseless.  An empty matrix or non-finite
+    entries raise ValueError.
     """
-    from .spectral import _asarray, _host, _mean0, _xp
+    from .spectral import _asarray, _host, _mean0, _svdvals, _xp
     if hasattr(X, "toarray"):
         X = X.toarray()
     X = _asarray(X)
     if len(X.shape) != 2:
         raise ValueError("mp_spikes needs a 2-D data matrix")
+    m, n = int(X.shape[0]), int(X.shape[1])
+    if m == 0 or n == 0:
+        raise ValueError(f"mp_spikes needs a non-empty data matrix, got shape {(m, n)}")
     if center:
         X = X - _mean0(X)
-    m, n = int(X.shape[0]), int(X.shape[1])
+    d, D = min(m, n), max(m, n)
+    xp = _xp(X)
+    eps = _real_eps(X.dtype)
+    try:
+        if eps > 1e-12:                          # single precision: singular values of X
+            sv = np.asarray(_svdvals(X), dtype=np.float64)
+            return _mp_fit(sv ** 2 / D, d, D, (32.0 * eps) ** 2)
+        G = (X.conj().T @ X) if n <= m else (X @ X.conj().T)
+        lam = np.linalg.eigvalsh(G) if xp is None else _host(xp.mod.linalg.eigvalsh(G))
+    except _linalg_errors(xp) as exc:
+        raise ValueError("mp_spikes: eigendecomposition failed (non-finite entries?)") from exc
+    return _mp_fit(lam / D, d, D, 64.0 * eps)
+
+
+_SHRINK_MODES = ("optshrink", "gavish_donoho", "hard", "soft")
+
+
+def _d_transform(z: np.ndarray, bulk: np.ndarray, rows: int, cols: int):
+    """Empirical D-transform of a rows×cols noise block with singular values `bulk`
+    (the remaining min(rows, cols) − len(bulk) values are zero), and its derivative:
+        φ_k(z) = (1/k)·[Σ_j z/(z² − b_j²) + (k − q)/z],   k ∈ {rows, cols},  q = len(bulk),
+        D(z) = φ_rows(z)·φ_cols(z).
+    z: (p,) points above the bulk.  Returns (D, D′) as (p,) arrays."""
+    q = bulk.size
+    z2, b2 = z[:, None] ** 2, bulk[None, :] ** 2
+    t = np.sum(z[:, None] / (z2 - b2), axis=1)
+    dt = -np.sum((z2 + b2) / (z2 - b2) ** 2, axis=1)
+    p1, p2 = (t + (rows - q) / z) / rows, (t + (cols - q) / z) / cols
+    d1, d2 = (dt - (rows - q) / z ** 2) / rows, (dt - (cols - q) / z ** 2) / cols
+    return p1 * p2, d1 * p2 + p1 * d2
+
+
+def _shrink_values(s: np.ndarray, m: int, n: int, mode: str, sigma, eps: float) -> np.ndarray:
+    """Shrunk singular values η(s) of one m×n matrix (s descending, host float64)."""
     d, D = min(m, n), max(m, n)
     beta = d / D
-    G = (X.conj().T @ X) if n <= m else (X @ X.conj().T)
-    xp = _xp(G)
-    lam = (np.linalg.eigvalsh(G) if xp is None else _host(xp.mod.linalg.eigvalsh(G))) / D
-    lam = np.sort(lam)
-    r, seen = 0, set()
-    while r not in seen:                         # bulk-quantile fixed point (a few rounds)
-        seen.add(r)
-        b_r = (d - r) / (D - r)                  # the bulk: σZ on the (D−r)×(d−r) complement
-        sigma2 = float(np.median(lam[:d - r])) / ((D - r) / D * _mp_median(b_r))
-        edge = sigma2 * (D - r) / D * (1 + np.sqrt(b_r)) ** 2
+    lam = s ** 2 / D
+    if sigma is None:
+        fit = _mp_fit(lam, d, D, (32.0 * eps) ** 2)
+        sigma2, edge, r = fit.sigma2, fit.edge, min(fit.spikes, d - 1)
+    else:
+        sigma2 = float(sigma) ** 2
+        edge = sigma2 * (1 + np.sqrt(beta)) ** 2
         r = min(int(np.sum(lam > edge)), d - 1)
-    lstar2 = 2 * (beta + 1) + 8 * beta / ((beta + 1) + np.sqrt(beta ** 2 + 14 * beta + 1))
-    return MPSpikes(int(np.sum(lam > edge)), int(np.sum(lam > sigma2 * lstar2)),
-                    float(edge), sigma2)
+    if sigma2 == 0.0:                            # noiseless: keep every mode above round-off
+        return np.where(s > 32.0 * eps * float(s.max()), s, 0.0)
+    scale = np.sqrt(sigma2 * D)                  # σ√D: the unit of the MP edge 1 + √β
+    if mode == "hard":
+        return np.where(lam > sigma2 * _gd_lambda2(beta), s, 0.0)
+    if mode == "soft":
+        return np.maximum(s - np.sqrt(edge * D), 0.0)
+    if mode == "gavish_donoho":
+        y = s / scale
+        above = y > 1 + np.sqrt(beta)
+        ya = np.where(above, y, 2.0 + beta)      # placeholder keeps the sqrt real
+        eta = np.sqrt(np.maximum((ya ** 2 - beta - 1) ** 2 - 4 * beta, 0.0)) / ya
+        return np.where(above, scale * eta, 0.0)
+    eta = np.zeros_like(s)                       # optshrink
+    if r > 0:
+        z, bulk = s[:r], s[r:]
+        Dz, dDz = _d_transform(z, bulk, m - r, n - r)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            w = -2.0 * Dz / dDz
+        eta[:r] = np.clip(np.nan_to_num(w, nan=0.0, posinf=0.0, neginf=0.0), 0.0, z)
+    return eta
+
+
+def mp_shrink(X, mode: str = "optshrink", center: bool = False, sigma: float | None = None):
+    """Optimal singular-value shrinkage of a noisy data matrix X = S + σZ (m×n),
+    or of a batch (..., m, n) — the estimate Ŝ = Σ η(s_i) u_i v_iᴴ of the
+    low-rank signal S, with the same shape, dtype and device as X.
+
+    Z has i.i.d. unit-variance entries; d = min(m, n), D = max(m, n), β = d/D.
+    The singular values of the noise fill the Marchenko–Pastur bulk with edge
+    σ√D·(1 + √β); a signal direction is visible only above it.  Modes:
+
+      "optshrink"      Nadakuditi's data-driven OptShrink (IEEE Trans. Inf.
+                       Theory 60, 2014): the r̂ = `mp_spikes` count of
+                       directions above the edge are kept with weights
+                           η_i = −2·D(s_i)/D′(s_i),
+                       D the D-transform of the empirical bulk s_{r̂+1..d} on the
+                       (m−r̂)×(n−r̂) noise complement.  Frobenius-optimal for any
+                       bi-unitarily invariant noise; σ enters only through r̂.
+      "gavish_donoho"  the Gavish–Donoho (2017) optimal Frobenius shrinker:
+                       with y = s/(σ√D),  η(y) = √((y² − β − 1)² − 4β) / y for
+                       y > 1 + √β, else 0  (η in units of σ√D).
+      "hard"           Gavish–Donoho optimal hard threshold: keep s_i unchanged
+                       iff s_i > λ*(β)·σ√D — truncation at `mp_spikes(X).gd_rank`.
+      "soft"           soft threshold at the bulk edge: max(s_i − √(edge·D), 0),
+                       edge as in `mp_spikes` (σ²(1+√β)² when σ is given).
+
+    sigma=None estimates σ per matrix from the bulk median (the `mp_spikes` fixed
+    point on the exact Marchenko–Pastur median); a given sigma (≥ 0, the entrywise
+    noise standard deviation) is used for every matrix of a batch.  A noiseless
+    matrix (σ̂ = 0 or sigma=0) is returned with only its round-off modes removed.
+
+    center=True treats rows as samples: the column means x̄ = mean over the
+    m rows (axis −2, per matrix of a batch) are subtracted, the centred matrix
+    is shrunk, and the means are added back, Ŝ = shrink(X − 1x̄) + 1x̄.
+
+    One compact SVD per matrix, batched, on X's device (numpy, torch, CuPy);
+    only the d singular values of each matrix go to the host for σ̂ and η, and
+    the d weights return — the matrix itself never leaves its device.
+    """
+    from .spectral import _asarray, _host, _put, _xp
+    if mode not in _SHRINK_MODES:
+        raise ValueError(f"mp_shrink mode must be one of {_SHRINK_MODES}, got {mode!r}")
+    if sigma is not None:
+        try:
+            sigma = float(sigma)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"sigma must be a non-negative number or None, got {sigma!r}") from exc
+        if not (np.isfinite(sigma) and sigma >= 0.0):
+            raise ValueError(f"sigma must be a finite non-negative number or None, got {sigma}")
+    if hasattr(X, "toarray"):
+        X = X.toarray()
+    X = _asarray(X)
+    shape = tuple(int(k) for k in X.shape)
+    if len(shape) < 2:
+        raise ValueError(f"mp_shrink needs a matrix (m, n) or a batch (..., m, n), got shape {shape}")
+    if 0 in shape:
+        raise ValueError(f"mp_shrink needs a non-empty input, got shape {shape}")
+    xp = _xp(X)
+    if xp is None and not np.issubdtype(X.dtype, np.inexact):
+        X = X.astype(np.float64)
+    m, n = shape[-2], shape[-1]
+    mean = None
+    if center:
+        mean = (X.mean(-2, keepdim=True) if xp is not None and hasattr(X, "clone")
+                else X.mean(axis=-2, keepdims=True))
+        X = X - mean
+    try:
+        U, s, Vh = (np.linalg.svd(X, full_matrices=False) if xp is None
+                    else xp.mod.linalg.svd(X, full_matrices=False))
+    except _linalg_errors(xp) as exc:
+        raise ValueError("mp_shrink: SVD failed (non-finite entries?)") from exc
+    sh = np.asarray(_host(s), dtype=np.float64)
+    if not np.all(np.isfinite(sh)):
+        raise ValueError("mp_shrink: the input contains non-finite entries")
+    eps = _real_eps(s.dtype)
+    flat = sh.reshape(-1, sh.shape[-1])
+    eta = np.stack([_shrink_values(v, m, n, mode, sigma, eps) for v in flat]).reshape(sh.shape)
+    eta = eta.astype(s.dtype) if xp is None else _put(eta, s)   # dtype follows s
+    out = (U * eta[..., None, :]) @ Vh
+    if mean is not None:
+        out = out + mean
+    return out if xp is not None else out.astype(X.dtype, copy=False)
 
 
 def extraction_cost(eps, dist, a: float = 1.0, b: float = 1.0,

@@ -89,3 +89,145 @@ def test_mp_spikes_on_device_matches_numpy(backend):
     _, X = _planted(1500, 1000, np.linspace(1.6, 4, 120), seed=0)
     h, d = cost.mp_spikes(X, center=True), cost.mp_spikes(b.asarray(X), center=True)
     assert (h.spikes, h.gd_rank) == (d.spikes, d.gd_rank) and np.isclose(h.sigma2, d.sigma2, rtol=1e-10)
+
+
+def _mp_median_bisect(beta):
+    """Reference: the bisection with a fresh 64-point Gauss–Legendre rule per CDF call."""
+    def cdf(x):
+        lo, hi = (1 - np.sqrt(beta)) ** 2, (1 + np.sqrt(beta)) ** 2
+        if x <= lo:
+            return 0.0
+        if x >= hi:
+            return 1.0
+        th1 = np.arccos(1.0 - 2.0 * (x - lo) / (hi - lo))
+        g, w = np.polynomial.legendre.leggauss(64)
+        th = 0.5 * th1 * (g + 1.0)
+        t = lo + 0.5 * (hi - lo) * (1.0 - np.cos(th))
+        h = 0.5 * (hi - lo)
+        return float(0.5 * th1 * np.sum(w * (h * np.sin(th)) ** 2 / (2 * np.pi * beta * t)))
+    a, b = (1 - np.sqrt(beta)) ** 2, (1 + np.sqrt(beta)) ** 2
+    for _ in range(60):
+        c = 0.5 * (a + b)
+        a, b = (c, b) if cdf(c) < 0.5 else (a, c)
+    return 0.5 * (a + b)
+
+
+def test_mp_median_memoised_is_bit_identical():
+    betas = np.r_[np.linspace(1e-3, 1.0, 97), [(64 - r) / (128 - r) for r in range(8)]]
+    for beta in betas:
+        ref = _mp_median_bisect(float(beta))
+        assert _mp_median(float(beta)) == ref
+        assert _mp_median(np.float32(beta)) == _mp_median_bisect(float(np.float32(beta)))
+        assert _mp_median(np.float64(beta)) == ref
+
+
+_TIMING_SCRIPT = """
+import time, numpy as np
+from resona import cost
+rng = np.random.default_rng(5)
+Xs = [rng.standard_normal((64, 64)) for _ in range(200)]
+cost.mp_spikes(Xs[0])
+best = np.inf
+for _ in range(3):
+    t0 = time.perf_counter()
+    for X in Xs:
+        cost.mp_spikes(X)
+    best = min(best, time.perf_counter() - t0)
+print(best)
+"""
+
+
+def test_mp_spikes_repeated_small_calls_are_fast():
+    """200 calls on 64×64 (memoised MP median, module-level quadrature rule).
+    Timed in a child process with single-threaded BLAS, best of 3: a 64×64
+    eigvalsh on an oversubscribed multi-threaded BLAS measures the scheduler,
+    not this code."""
+    import os
+    import subprocess
+    import sys
+    env = dict(os.environ, OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env["PYTHONPATH"] = root + os.pathsep + env.get("PYTHONPATH", "")
+    out = subprocess.run([sys.executable, "-c", _TIMING_SCRIPT], env=env, cwd=root,
+                         capture_output=True, text=True, check=True)
+    elapsed = float(out.stdout.strip().splitlines()[-1])
+    print(f"\n  200 x mp_spikes(64x64): {elapsed:.3f} s")
+    assert elapsed < 0.15                                      # ~0.03 s memoised, ~17 s before
+
+
+def test_mp_spikes_memoised_equals_uncached(monkeypatch):
+    rng = np.random.default_rng(6)
+    Xs = [rng.standard_normal((64, 64 - k)) for k in range(0, 40, 4)]
+    cached = [cost.mp_spikes(X) for X in Xs]
+    monkeypatch.setattr(cost, "_mp_median_cached", cost._mp_median_cached.__wrapped__)
+    for X, a in zip(Xs, cached):
+        b = cost.mp_spikes(X)
+        assert (a.spikes, a.gd_rank) == (b.spikes, b.gd_rank)
+        assert np.allclose([a.edge, a.sigma2], [b.edge, b.sigma2], rtol=0, atol=1e-15)
+
+
+def _exact_low_rank(m, n, r, seed=0, dtype=np.float64):
+    rng = np.random.default_rng(seed)
+    return (rng.standard_normal((m, r)) @ rng.standard_normal((r, n))).astype(dtype)
+
+
+@pytest.mark.parametrize("m,n,r", [(96, 48, 4), (48, 96, 4), (96, 48, 40), (200, 200, 7), (64, 64, 1)])
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_mp_spikes_noiseless_low_rank_reads_exact_rank(m, n, r, dtype):
+    """Round-off eigenvalues ±1e-16 of an exact rank-r Gram used to read σ̂² < 0
+    and min(m, n) phantom spikes."""
+    res = cost.mp_spikes(_exact_low_rank(m, n, r, dtype=dtype))
+    assert res.sigma2 == 0.0 and res.spikes == res.gd_rank == r
+    assert res.edge > 0.0 and isinstance(res.edge, float) and isinstance(res.sigma2, float)
+
+
+def test_mp_spikes_zero_matrix():
+    assert tuple(cost.mp_spikes(np.zeros((30, 20)))) == (0, 0, 0.0, 0.0)
+    assert tuple(cost.mp_spikes(np.zeros((1, 7)))) == (0, 0, 0.0, 0.0)
+
+
+@pytest.mark.parametrize("shape", [(1, 50), (50, 1), (1, 1), (2, 300)])
+def test_mp_spikes_degenerate_shapes(shape):
+    rng = np.random.default_rng(7)
+    res = cost.mp_spikes(rng.standard_normal(shape))
+    assert 0 <= res.spikes <= min(shape) and 0 <= res.gd_rank <= min(shape)
+    assert np.isfinite(res.edge) and res.sigma2 > 0
+    ones = cost.mp_spikes(np.ones(shape))                          # noiseless rank 1
+    assert ones.sigma2 >= 0.0 and np.isfinite(ones.edge)
+
+
+@pytest.mark.parametrize("bad", [np.zeros((0, 5)), np.zeros((5, 0)), np.zeros(5), np.zeros((2, 3, 4)),
+                                 np.array([[1.0, np.nan], [0.0, 1.0]]),
+                                 np.array([[1.0, np.inf], [0.0, 1.0], [2.0, 2.0]])])
+def test_mp_spikes_rejects_invalid_input(bad):
+    with pytest.raises(ValueError):
+        cost.mp_spikes(bad)
+
+
+@pytest.mark.parametrize("beta", [0.0, -0.5, 1.5, float("nan")])
+def test_mp_median_rejects_invalid_ratio(beta):
+    with pytest.raises(ValueError):
+        _mp_median(beta)
+
+
+def test_mp_spikes_float32_giant_outlier_keeps_the_bulk():
+    """A float32 Gram squares the condition number: with 1e4×BBP outliers the
+    bulk drowned in round-off and the read was (3 spikes, σ̂² = 0).  Single
+    precision reads singular values instead and matches double precision."""
+    _, X = _planted(1600, 1200, np.r_[np.full(3, 1e4), np.full(87, 1.6)], seed=0)
+    r64, r32 = cost.mp_spikes(X), cost.mp_spikes(X.astype(np.float32))
+    print(f"\n  1600x1200 3 giant + 87 near-edge: float64 {tuple(r64)}  float32 {tuple(r32)}")
+    assert abs(r32.spikes - 90) <= 1 and abs(r32.sigma2 - 1.0) < 0.03
+    assert (r32.spikes, r32.gd_rank) == (r64.spikes, r64.gd_rank)
+    assert np.isclose(r32.sigma2, r64.sigma2, rtol=1e-4)
+
+
+def test_mp_spikes_noiseless_floor_is_not_inflated_by_dimension():
+    """The round-off floor is relative to λ_max only: a rank-5 matrix whose
+    smallest mode is 1e-6 of the largest still reads rank 5 in float64."""
+    rng = np.random.default_rng(12)
+    U = np.linalg.qr(rng.standard_normal((3000, 5)))[0]
+    V = np.linalg.qr(rng.standard_normal((1000, 5)))[0]
+    A = (U * np.array([1.0, 1e-1, 1e-2, 1e-4, 1e-6])) @ V.T
+    res = cost.mp_spikes(A)
+    assert res.sigma2 == 0.0 and res.spikes == res.gd_rank == 5

@@ -56,13 +56,12 @@ def test_rayleigh_polish_nonsymmetric_lands_near_true_eigenvalue():
     seed = 15.3                                         # seed near the eigenvalue 15
 
     lam_ns = rayleigh_polish(mv, seed, N=n, iters=30, symmetric=False)
-    lam_mr = rayleigh_polish(mv, seed, N=n, iters=30, symmetric=True)
-
     err_ns = np.min(np.abs(d - lam_ns))
-    err_mr = np.min(np.abs(d - lam_mr))
     assert err_ns < 1e-4                                # LGMRES: near a true eigenvalue
-    assert err_mr > 1e-2                                # MINRES: off the spectrum (garbage)
-    assert err_ns < err_mr                              # the fix is strictly better here
+    # the MINRES path no longer returns garbage silently: the symmetric=True
+    # declaration is checked and a non-Hermitian operator is rejected
+    with pytest.raises(ValueError, match="non-Hermitian"):
+        rayleigh_polish(mv, seed, N=n, iters=30, symmetric=True)
 
 
 # --------------------------------------------------------------------------

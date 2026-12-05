@@ -357,9 +357,9 @@ def test_torch_float32_works_with_honest_precision():
     assert y32.dtype == torch.float32
 
 
-# ── the 30 public entry points on a CUDA device: CuPy AND torch.cuda ────────
+# ── the 33 public entry points on a CUDA device: CuPy AND torch.cuda ────────
 # CuPy forgives raw np.* calls through __array_function__; torch does not, so
-# both backends run the SAME 30 cases (5.0.x only ran CuPy and hid 27 torch
+# both backends run the SAME 33 cases (5.0.x only ran CuPy and hid 27 torch
 # crashes behind it).  Skipped cleanly without the backend or a GPU.
 
 BACKENDS = ["cupy", "torch_cuda"]
@@ -404,7 +404,7 @@ def _backend(name, dtype=np.float64):
 
 
 def _gpu_cases():
-    from resona import spectral as S, cost, defect, free, brown, wkernel as WK
+    from resona import spectral as S, cost, defect, free, brown, solve, wkernel as WK
     import resona
     N = 240
     rng = np.random.default_rng(1)
@@ -431,6 +431,10 @@ def _gpu_cases():
         "mp_rank": lambda M, b: cost.mp_rank(b.asarray(X)),
         "mp_rank_center": lambda M, b: cost.mp_rank(M, center=True),
         "mp_rank_callable": lambda M, b: cost.mp_rank(lambda x: M @ x, N),
+        "mp_shrink": lambda M, b: cost.mp_shrink(b.asarray(X)),
+        "polar": lambda M, b: solve.polar(b.asarray(X)),
+        "joint_diag": lambda M, b: np.sort(np.asarray(b.host(
+            solve.joint_diag(b.asarray(np.stack([A, A @ A])))[1]))[0]),
         "sigma_min": lambda M, b: defect.sigma_min(b.asarray(G), 0.3 + 0.1j),
         "sigma_min_matvec": lambda M, b: defect.sigma_min(lambda x: b.asarray(G) @ x, 0.3 + 0.1j, N,
                                                           rmatvec=lambda x: b.asarray(G).T @ x),
