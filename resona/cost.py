@@ -20,6 +20,7 @@ dequantizable-vs-quantum, easy-vs-hard, from the signal itself.
 from __future__ import annotations
 
 import functools
+import math
 from typing import NamedTuple, Sequence
 
 import numpy as np
@@ -93,12 +94,19 @@ def level_spacing_ratio(eigenvalues: Sequence, eps: float = 1e-9) -> float:
     independent series and FAKES Poisson — an un-projected chaotic Hamiltonian
     will read "integrable".  Project H into one sector (one reflection /
     momentum / magnetization sector) before calling this.
+
+    `eps` is RELATIVE: spacings ≤ eps·max(ptp(λ), max|λ|) count as degenerate
+    (coincident levels) and are dropped, so ⟨r⟩ is invariant under λ → c·λ for
+    any c > 0 (an absolute cut erased every spacing of a spectrum scaled by 1e-13).
     """
-    s = np.diff(np.sort(np.asarray(eigenvalues, float)))
-    s = s[s > eps]
+    lam = np.sort(np.asarray(eigenvalues, float))
+    s = np.diff(lam)
+    if lam.size:                                     # max(hi,0) − min(lo,0) = max(ptp, max|λ|)
+        s = s[s > eps * (max(lam[-1], 0.0) - min(lam[0], 0.0))]
     if s.size < 2:                                   # need two spacings for a ratio
         return float("nan")
-    return float(np.mean(np.minimum(s[:-1], s[1:]) / np.maximum(s[:-1], s[1:])))
+    a, b = s[:-1], s[1:]
+    return float((np.minimum(a, b) / np.maximum(a, b)).mean())
 
 
 def rmt_class(eigenvalues: Sequence, deg: int = 8) -> tuple[str, float]:
@@ -379,6 +387,28 @@ def _linalg_errors(xp) -> tuple:
     return (np.linalg.LinAlgError,) + ((extra,) if isinstance(extra, type) else ())
 
 
+def _all_finite(X, xp) -> bool:
+    """True iff every entry of X is finite — one reduction on X's own device
+    (a single scalar crosses to the host; the matrix itself never does).
+    A finite sum proves every entry finite (inf/nan propagate through a sum);
+    only a non-finite sum — a bad entry, or overflow of huge finite ones —
+    pays for the exact entrywise test."""
+    if xp is None:
+        if X.size <= 16384:                      # small: the entrywise test is cheapest
+            return bool(np.isfinite(X).all())
+        with np.errstate(over="ignore", invalid="ignore"):
+            tot = np.add.reduce(X, axis=None)
+        if X.dtype.kind == "c":
+            if math.isfinite(tot.real) and math.isfinite(tot.imag):
+                return True
+        elif math.isfinite(tot):
+            return True
+        return bool(np.isfinite(X).all())
+    if bool(xp.mod.isfinite(xp.mod.sum(X))):
+        return True
+    return bool(xp.mod.all(xp.mod.isfinite(X)))
+
+
 def mp_spikes(X, center: bool = False) -> MPSpikes:
     """How many singular directions of a DATA matrix X (m×n) stand above the
     Marchenko–Pastur noise bulk — the signal rank of X = S + σZ, σ unknown.
@@ -427,10 +457,12 @@ def mp_spikes(X, center: bool = False) -> MPSpikes:
     m, n = int(X.shape[0]), int(X.shape[1])
     if m == 0 or n == 0:
         raise ValueError(f"mp_spikes needs a non-empty data matrix, got shape {(m, n)}")
+    xp = _xp(X)
+    if not _all_finite(X, xp):
+        raise ValueError("mp_spikes: X contains non-finite entries")
     if center:
         X = X - _mean0(X)
     d, D = min(m, n), max(m, n)
-    xp = _xp(X)
     eps = _real_eps(X.dtype)
     try:
         if eps > 1e-12:                          # single precision: singular values of X
@@ -524,6 +556,9 @@ def mp_shrink(X, mode: str = "optshrink", center: bool = False, sigma: float | N
     point on the exact Marchenko–Pastur median); a given sigma (≥ 0, the entrywise
     noise standard deviation) is used for every matrix of a batch.  A noiseless
     matrix (σ̂ = 0 or sigma=0) is returned with only its round-off modes removed.
+    A single row or column (min(m, n) = 1) has one singular value and no bulk to
+    read σ from: sigma=None raises ValueError there — pass sigma explicitly.
+    Non-finite entries raise ValueError before any factorization.
 
     center=True treats rows as samples: the column means x̄ = mean over the
     m rows (axis −2, per matrix of a batch) are subtracted, the centred matrix
@@ -555,6 +590,11 @@ def mp_shrink(X, mode: str = "optshrink", center: bool = False, sigma: float | N
     if xp is None and not np.issubdtype(X.dtype, np.inexact):
         X = X.astype(np.float64)
     m, n = shape[-2], shape[-1]
+    if sigma is None and min(m, n) == 1:
+        raise ValueError("mp_shrink(..., sigma=None) needs min(m, n) >= 2 to estimate "
+                         "noise from the bulk; pass sigma explicitly")
+    if not _all_finite(X, xp):
+        raise ValueError("mp_shrink: X contains non-finite entries")
     mean = None
     if center:
         mean = (X.mean(-2, keepdim=True) if xp is not None and hasattr(X, "clone")

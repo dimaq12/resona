@@ -35,28 +35,58 @@ def _check_fixed_point_args(sigma2, iters, tol, damp):
         raise ValueError(f"damp must lie in (0, 1], got {damp!r}")
 
 
+# a fixed point whose relative residual (sampled every _CHECK iterations) has
+# not improved by 1 % within _STALL iterations is stalled (limit cycle /
+# caustic plateau): stop and warn
+_STALL = 400
+_CHECK = 25
+
+
 def pastur(GA, z, sigma2: float, iters: int = 2000, tol: float = 1e-13,
            damp: float = 0.5):
     """Solve the subordination fixed point g = G_A(z − σ²·g) for complex z.
 
+    Convergence is RELATIVE: |g_{n+1} − g_n| ≤ tol·|g_{n+1}| — g carries the units
+    1/λ, so A → c·A (z → c·z, σ² → c²·σ²) takes exactly the same iterations
+    and returns g/c (an absolute tol was unreachable for c ≪ 1 and void for
+    c ≫ 1).
+
     Warns (RuntimeWarning) if the fixed point has not contracted below `tol`
     within `iters` — near a spectral edge the iteration critically slows and the
     returned g is then only an approximation (a wrong branch would read as a
-    silent ρ = 0, not an error)."""
+    silent ρ = 0, not an error).  A stalled iteration (no 1 % progress of the
+    relative residual, sampled every 25 steps, within 400 steps: a limit
+    cycle or a caustic plateau) stops early with the same warning instead of
+    running out `iters`."""
     _check_fixed_point_args(sigma2, iters, tol, damp)
     g = GA(z)
-    res = np.inf
-    for _ in range(iters):
+    rel = np.inf
+    best, best_it = np.inf, 0
+    n_done = 0
+    stalled = False
+    for it in range(iters):
         gn = GA(z - sigma2 * g)
         res = abs(gn - g)
-        if res < tol:
+        ref = abs(gn)
+        if res <= tol * ref:
             return gn
+        if it % _CHECK == 0 or it == iters - 1:
+            n_done = it + 1
+            rel = float(res / ref) if ref > 0 else np.inf
+            if rel < 0.99 * best:
+                best, best_it = rel, it
+            elif it - best_it >= _STALL:
+                stalled = True
+                break
         g = (1 - damp) * g + damp * gn
-    if res > tol:
+    else:
+        n_done = iters
+    if n_done == 0 or not (rel <= tol):
+        why = "stalled after" if stalled else "in"
         warnings.warn(
-            f"pastur: fixed point did not converge in {iters} iters "
-            f"(residual {float(res):.2e} > tol {tol:.1e}); g may be inaccurate "
-            f"near the spectral edge",
+            f"pastur: fixed point did not converge {why} {n_done} iters "
+            f"(relative residual {float(rel):.2e} > tol {tol:.1e}); g may be "
+            f"inaccurate near the spectral edge",
             RuntimeWarning, stacklevel=2)
     return g
 
@@ -66,25 +96,55 @@ def pastur_grid(spectral, zs, sigma2: float, iters: int = 2000,
     """The subordination fixed point g = G_A(z − σ²·g) solved on a whole grid of
     complex z AT ONCE — one vectorized damped iteration with an active mask
     (converged points freeze), instead of len(zs) scalar solves.  Same fixed
-    point, same tolerance, ~10× faster.  `g0` warm-starts (e.g. from the
-    previous step of a t-sweep).  Returns g(zs)."""
+    point, same (relative) tolerance and stall rule as `pastur`, ~10× faster.
+    `g0` warm-starts (e.g. from the previous step of a t-sweep).  Stalled
+    points freeze too (no warning here: the grid readers `averaged_dos` /
+    `contraction` probe edges on purpose — see their BRANCH notes; use the
+    scalar `pastur` for a convergence warning at one z).  Returns g(zs)."""
     _check_fixed_point_args(sigma2, iters, tol, damp)
     nodes, w = _nw(spectral)
     w = w / w.sum()
     Z = np.asarray(zs, complex)
     GA = lambda zz: (w[None, :] / (zz[:, None] - nodes[None, :])).sum(1)
     g = GA(Z) if g0 is None else np.array(g0, complex)
-    active = np.ones(len(Z), bool)
-    for _ in range(iters):
-        gn = GA(Z[active] - sigma2 * g[active])
-        done = np.abs(gn - g[active]) < tol
-        upd = (1 - damp) * g[active] + damp * gn
-        upd[done] = gn[done]                       # parity with the scalar `pastur`
-        g[active] = upd
-        idx = np.where(active)[0]
-        active[idx[done]] = False
-        if not active.any():
-            break
+    # compacted active set: only unconverged points are gathered, iterated and
+    # stored; arrays shrink when points freeze (no per-step mask scatter)
+    idx = np.arange(len(Z))
+    ga = g.copy()
+    Za = Z.copy()
+    best = np.full(len(Z), np.inf)
+    best_it = np.zeros(len(Z), int)
+    tol2 = tol * tol
+    for it in range(iters):
+        gn = GA(Za - sigma2 * ga)
+        d = gn - ga
+        d2 = d.real * d.real + d.imag * d.imag
+        r2 = gn.real * gn.real + gn.imag * gn.imag
+        done = d2 <= tol2 * r2
+        upd = ga + damp * d                        # = (1 − damp)·g + damp·G_A(…)
+        if it % _CHECK == 0 or it == iters - 1:
+            with np.errstate(divide="ignore", invalid="ignore"):
+                rel = np.where(r2 > 0, np.sqrt(d2 / r2), np.inf)
+            better = rel < 0.99 * best
+            best[better] = rel[better]
+            best_it[better] = it
+            stall = ~done & ~better & (it - best_it >= _STALL)
+            upd[stall] = ga[stall]                 # parity: pastur returns the last iterate
+            stop = done | stall
+        else:
+            stop = done
+        if stop.any():
+            upd[done] = gn[done]                   # parity with the scalar `pastur`
+            g[idx[stop]] = upd[stop]
+            keep = ~stop
+            idx, ga, Za = idx[keep], upd[keep], Za[keep]
+            best, best_it = best[keep], best_it[keep]
+            if idx.size == 0:
+                break
+        else:
+            ga = upd
+    else:
+        g[idx] = ga
     return g
 
 

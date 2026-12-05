@@ -52,7 +52,7 @@ def _caustic_time(spectral, t_max):
     keep = w > 0
     lam, w = lam[keep], w[keep]
     # merge atoms that coincide to rounding (SLQ repeats an eigenvalue per probe)
-    tol = 1e-12 * max(1.0, float(np.abs(lam).max()) if lam.size else 1.0)
+    tol = 1e-12 * ((float(np.abs(lam).max()) if lam.size else 0.0) or 1.0)   # relative: A → cA exact
     grp = np.concatenate([[0], np.cumsum(np.diff(lam) > tol)])
     lam = np.bincount(grp, weights=lam) / np.bincount(grp)
     w = np.bincount(grp, weights=w)
@@ -64,7 +64,7 @@ def _caustic_time(spectral, t_max):
     if sizes:
         nodes = np.asarray(spectral.nodes, float); off = np.concatenate([[0], np.cumsum(sizes)])
         per = [np.unique(nodes[off[i]:off[i + 1]]) for i in range(len(sizes)) if sizes[i] > 0]
-        scale = max(1.0, float(np.abs(nodes).max()))
+        scale = float(np.abs(nodes).max()) or 1.0
         atomic = all(q.size == per[0].size and np.allclose(q, per[0], rtol=0, atol=1e-8 * scale) for q in per)
         if not atomic:
             diffs = [np.diff(q) for q in per if q.size > 1]
@@ -84,7 +84,7 @@ def _caustic_time(spectral, t_max):
     for r in cand:
         a, b = lam[r], lam[r + 1]
         eps = 1e-12 * (b - a)
-        u = brentq(psi, a + eps, b - eps, xtol=1e-15 * max(1.0, abs(a), abs(b)), rtol=4 * np.finfo(float).eps)
+        u = brentq(psi, a + eps, b - eps, xtol=1e-15 * max(abs(a), abs(b)), rtol=4 * np.finfo(float).eps)
         tc = 1.0 / float(np.sum(w / (u - lam) ** 2))
         best = tc if best is None else min(best, tc)
     return best if best is not None and best <= t_max else None
@@ -117,6 +117,10 @@ def shock_time(spectral, t_max: float = 4.0, eta: float = 2e-3,
     (resolve the spectrum with enough k first).  The fill-threshold read
     (default) instead reports when the centre density reaches 2% of the
     peak — systematically EARLIER than t_c (≈0.88 for ±1 vs the exact 1).
+
+    Scale law: t is a variance, so A → c·A gives t_c → c²·t_c.  Both reads
+    honour it exactly (to rounding) for any c > 0 — the caustic as is, the
+    grid read when t_max → c²·t_max and eta → c·eta are scaled with it.
     """
     if caustic:
         return _caustic_time(spectral, t_max)
@@ -124,9 +128,14 @@ def shock_time(spectral, t_max: float = 4.0, eta: float = 2e-3,
     nodes, _ = _sub._nw(spectral)
     lo, hi = float(nodes.min()), float(nodes.max())
     mid = 0.5 * (lo + hi)
-    pad = 0.5 * (hi - lo) + 1.0
+    if not hi > lo:                              # a single atom has no gap to close
+        return None
+    # lengths are tied to the support width and the first time to t_max, never
+    # to an absolute 1: A → cA with t_max → c²·t_max, eta → c·eta returns exactly
+    # c²·t_c.  A unit-width support at t_max = 4 keeps the old pad 1.0 / start 1e-3.
+    pad = hi - lo
     xs = np.linspace(lo - pad, hi + pad, n_x)
-    centre = np.abs(xs - mid) < 0.05 * (hi - lo + 1e-9)
+    centre = np.abs(xs - mid) < 0.05 * (hi - lo)
     if not centre.any():
         return None
 
@@ -137,7 +146,7 @@ def shock_time(spectral, t_max: float = 4.0, eta: float = 2e-3,
 
     # coarse bracket, then bisection on the first [not filled, filled] cell —
     # the returned t_c is no longer quantized to the scan step
-    ts = np.linspace(1e-3, t_max, n_coarse)
+    ts = np.linspace(1e-3 * (t_max / 4.0), t_max, n_coarse)
     if filled(float(ts[0])):
         return float(ts[0])
     a = float(ts[0])

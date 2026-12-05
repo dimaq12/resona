@@ -50,6 +50,32 @@ def _eigh_tridiag(al, be, vectors: bool = True):
     T = np.diag(al) + np.diag(be, 1) + np.diag(be, -1)
     return np.linalg.eigh(T) if vectors else np.linalg.eigvalsh(T)
 
+# Invariant-subspace breakdown is RELATIVE: β_j ≤ 1e-12·s_max with s_max the
+# largest |α_r| + β_r seen so far on that recurrence — so the recurrence is
+# homogeneous under A → cA (an absolute cut stops 1e-13·A after one step).
+# s_max = 0 (A q = 0) leaves only the exact breakdown β = 0.
+_BREAKDOWN = 1e-12
+
+
+def _breakdown(b, smax):
+    """True where β is an invariant-subspace breakdown at operator scale smax."""
+    return b <= _BREAKDOWN * smax
+
+
+def _check_finite(*arrays):
+    """Refuse NaN / Inf in harvested recurrence coefficients (host arrays)."""
+    for a in arrays:
+        if a is not None and not np.all(np.isfinite(np.asarray(a))):
+            raise ValueError("operator produced non-finite values")
+
+
+def _finite_tridiags(tridiags):
+    """The per-probe (α, β[, V]) list, after refusing any non-finite coefficient."""
+    for t in tridiags:
+        _check_finite(t[0], t[1])
+    return tridiags
+
+
 def _supports_block(matvec, N):
     """True iff `matvec` correctly maps an (N, m) block column-wise.
 
@@ -87,6 +113,7 @@ def _lanczos_block(matvec, V0, k, basis=False, reorth=True):
     al = np.zeros((p, k)); be = np.zeros((p, max(k - 1, 1)))     # basis rows CONTIGUOUS
     Qprev = np.zeros((N, p), Q.dtype); b = np.zeros(p)
     m = np.full(p, k); active = np.ones(p, bool)
+    smax = np.zeros(p)                                           # per-probe operator scale
     for j in range(k):
         W = matvec(Q) - b * Qprev
         a_j = np.einsum('np,np->p', Q.conj(), W).real if cplx else np.einsum('np,np->p', Q, W)
@@ -97,11 +124,13 @@ def _lanczos_block(matvec, V0, k, basis=False, reorth=True):
             W[:, i] -= Vi.T @ ((Vi.conj() if cplx else Vi) @ W[:, i])   # Σ_r q_r q_r^* w
         if j < k - 1:
             nb = np.linalg.norm(W, axis=0)
-            newly_done = active & (nb < 1e-12)
+            smax = np.maximum(smax, np.abs(a_j) + nb)
+            tiny = _breakdown(nb, smax)
+            newly_done = active & tiny
             m[newly_done] = j + 1
             active = active & ~newly_done
             be[:, j] = np.where(active, nb, 0.0)
-            Qn = W / np.where(nb < 1e-12, 1.0, nb)
+            Qn = W / np.where(tiny, 1.0, nb)
             Qn[:, ~active] = 0.0
             Qprev, Q = Q, Qn
             b = be[:, j]
@@ -158,7 +187,7 @@ def _lanczos_core(matvec, q, k, cplx):
     V = np.zeros((N, k), complex if cplx else float)
     al = np.zeros(k); be = np.zeros(k)
     V[:, 0] = q
-    qprev = np.zeros(N, complex if cplx else float); b = 0.0; m = k
+    qprev = np.zeros(N, complex if cplx else float); b = 0.0; m = k; smax = 0.0
     for j in range(k):
         if cplx:
             w = np.asarray(matvec(q), complex) - b * qprev
@@ -170,7 +199,8 @@ def _lanczos_core(matvec, q, k, cplx):
         w -= V[:, :j + 1] @ ((V[:, :j + 1].conj().T if cplx else V[:, :j + 1].T) @ w)
         if j < k - 1:
             b = float(np.linalg.norm(w))
-            if b < 1e-12:
+            smax = max(smax, abs(al[j]) + b)
+            if _breakdown(b, smax):
                 m = j + 1
                 break
             be[j] = b
@@ -218,23 +248,43 @@ def _topk_pairs(matvec, N, K, extra=None, seed=0, xp=None, ref=None):
     al = np.zeros(k); be = np.zeros(k)
     q = rng.standard_normal(N); q /= np.linalg.norm(q)
     V = np.zeros((N, k)) if xp is None else xp.zeros((N, k), like=ref)
-    q = put(q); V[:, 0] = q; qp = q * 0.0; b = 0.0
+    q = put(q); V[:, 0] = q; qp = q * 0.0; b = 0.0; smax = 0.0
     q0 = q
     for j in range(k):
         w = matvec(q) - b * qp
         al[j] = float(q @ w); w = w - al[j] * q
         w = w - V[:, :j + 1] @ (V[:, :j + 1].T @ w)
         b = float(nrm(w))
+        _check_finite(al[j], b)
+        smax = max(smax, abs(al[j]) + b)
         if j < k - 1:
-            if b < 1e-12:
+            if _breakdown(b, smax):
                 k = j + 1; break
             be[j] = b; qp, q = q, w / b; V[:, j + 1] = q
     th, S = _eigh_tridiag(al[:k], be[:k - 1])
     idx = np.argsort(th)[-K:]
-    if b * np.abs(S[-1, idx]).max() > 1e-8 * max(1.0, float(np.abs(th).max())) and K + 2 < N:
+    scale = float(np.abs(th).max())                           # relative: A → cA covariant
+    if b * np.abs(S[-1, idx]).max() > 1e-8 * scale and K + 2 < N:
         from ._krylov import eigsh
         return eigsh(matvec, N, k=K, which="LA", v0=q0, tol=1e-10)
-    return th[idx], V[:, :k] @ put(S[:, idx])
+    X = V[:, :k] @ put(S[:, idx])
+    if K > 1 and K + 4 <= N:
+        # one start vector sees one direction per eigenspace: complete the
+        # copies of multiple top eigenvalues by deflated continuation.
+        # A·X = X·Θ + w·S[−1, idx] (the Lanczos relation, no extra matvec)
+        from ._krylov import _complete_multiplicity
+        AX = X * put(th[idx]) + w[:, None] * put(S[-1, idx])[None, :]
+        o = idx[::-1]                                         # wanted order: descending
+        lam, Xc, _ = _complete_multiplicity(matvec, N, K, "LA", th[o], X[:, ::-1] if xp is None
+                                            else X[:, list(range(K - 1, -1, -1))],
+                                            AX[:, ::-1] if xp is None
+                                            else AX[:, list(range(K - 1, -1, -1))],
+                                            1e-10, scale,
+                                            T0=np.diag(al[:k]) + np.diag(be[:k - 1], 1)
+                                            + np.diag(be[:k - 1], -1))
+        a = np.argsort(lam)
+        return lam[a], Xc[:, a] if xp is None else Xc[:, [int(i) for i in a]]
+    return th[idx], X
 
 
 def _kpm_tridiags(matvec, N, k, probes, rng, block, xp=None, ref=None):
@@ -246,10 +296,10 @@ def _kpm_tridiags(matvec, N, k, probes, rng, block, xp=None, ref=None):
     cdot = ((lambda X, Y: np.einsum('np,np->p', X, Y)) if xp is None
             else (lambda X, Y: xp.colsum(X * Y)))             # per-probe ⟨v, T_m v⟩ → host
     M = max(4 * k, 256)                                   # moment count
-    s0_tris = [_lanczos(matvec, put(rng.standard_normal(N)), 12) for _ in range(2)]
+    s0_tris = _finite_tridiags([_lanczos(matvec, put(rng.standard_normal(N)), 12) for _ in range(2)])
     ths = np.concatenate([_eigh_tridiag(al, be, vectors=False) for al, be in s0_tris])
     lo, hi = ths.min(), ths.max()
-    pad = 0.06 * (hi - lo) + 1e-12
+    pad = 0.06 * (hi - lo) + (1e-12 * max(abs(lo), abs(hi)) or 1e-12)   # relative: A → cA covariant
     lo, hi = lo - pad, hi + pad
     c, h = 0.5 * (hi + lo), 0.5 * (hi - lo)
     jj = np.arange(M + 1)
@@ -598,7 +648,7 @@ def _probe_vec(xp, N, like, cplx=False, second=False):
     return xp.as_complex(x) if cplx else x
 
 
-def _probe_operator(matvec, N):
+def _probe_operator(matvec, N, fp=None):
     """One deterministic matvec: is the operator complex, and on which array
     namespace does it live?  Returns (is_complex, xp, ref); xp is None on the
     numpy path (then everything downstream is today's exact code) and ref is a
@@ -607,46 +657,55 @@ def _probe_operator(matvec, N):
     A device array the operator is built from (`_device_hint`) fixes the
     device up front: the probe vector is made there, one matvec, zero host
     allocation.  Otherwise a numpy vector is tried first, then the devices of
-    any already-loaded torch / cupy (`_device_probe`)."""
+    any already-loaded torch / cupy (`_device_probe`).
+
+    ``fp`` (a list): the (probe vector, its image) pair of the matvec that
+    decided is appended — the operator's fingerprint at zero extra cost."""
+    rec = (lambda x, y: fp.append((x, y))) if fp is not None else (lambda x, y: None)
     hint = _device_hint(matvec)
     if hint is not None:
         hx = _xp(hint)
         for cplx in (False, True):               # a complex operator may reject a real vector
             try:
-                y = matvec(_probe_vec(hx, N, hint, cplx))
+                x = _probe_vec(hx, N, hint, cplx)
+                y = matvec(x)
             except Exception:
                 continue
             xp = _xp(y)
             if xp is not None:
+                rec(x, y)
                 return xp.iscomplex(y), xp, y
             break                                # host output: the numpy path decides
     x = np.cos(np.arange(N) * 0.7) + 0.1
     try:
         y = matvec(x)
     except Exception:
-        y = _device_probe(matvec, x)
+        y = _device_probe(matvec, x, rec)
         xp = None if y is None else _xp(y)
         if xp is None:
             return True, None, None  # real test vector rejected → assume complex domain
         return xp.iscomplex(y), xp, y
     xp = _xp(y)
     if xp is None:
+        rec(x, y)
         return bool(np.iscomplexobj(y)), None, None
     # confirm on-device: a numpy probe can be silently PROMOTED (a float32
     # torch matrix @ float64 numpy vector yields float64 — but the same matrix
     # rejects a float64 tensor), so re-run the test vector as a device array
     # and let the output fix the operator's true dtype/device.
     try:
-        y = matvec(xp.asarray(x, like=y))
+        xd = xp.asarray(x, like=y)
+        y = matvec(xd)
+        rec(xd, y)
     except Exception:
-        y = _device_probe(matvec, x)
+        y = _device_probe(matvec, x, rec)
         if y is None or _xp(y) is None:
             return True, None, None
         xp = _xp(y)
     return xp.iscomplex(y), xp, y
 
 
-def _device_probe(matvec, x):
+def _device_probe(matvec, x, rec=None):
     """The numpy test vector was rejected: if torch/cupy is ALREADY loaded the
     matvec may simply insist on its own array type — retry on each of that
     library's devices (torch: an available CUDA / MPS device first, then CPU).
@@ -668,7 +727,10 @@ def _device_probe(matvec, x):
                        getattr(mod, "complex64", None), getattr(mod, "complex128", None)):
                 try:
                     xd = mod.asarray(x, dtype=dt) if dev is None else mod.asarray(x, dtype=dt, device=dev)
-                    return matvec(xd)
+                    y = matvec(xd)
+                    if rec is not None:
+                        rec(xd, y)
+                    return y
                 except Exception:
                     pass
     return None
@@ -684,7 +746,7 @@ def _lanczos_xp(matvec, v0, k, xp):
     alpha = np.zeros(k); beta = np.zeros(max(k - 1, 0))
     q = v0 / xp.norm(v0)
     V[0, :] = q
-    qprev = xp.zeros((N,), like=v0); b = 0.0
+    qprev = xp.zeros((N,), like=v0); b = 0.0; smax = 0.0
     for j in range(k):
         w = matvec(q) - b * qprev
         a = xp.rdot(q, w); alpha[j] = a
@@ -693,7 +755,8 @@ def _lanczos_xp(matvec, v0, k, xp):
         w = w - Vj.T @ (xp.conj(Vj) @ w)         # full reorth, on-device
         if j < k - 1:
             b = xp.norm(w); beta[j] = b
-            if b < 1e-12:
+            smax = max(smax, abs(a) + b)
+            if _breakdown(b, smax):
                 return alpha[:j + 1], beta[:j]
             qprev, q = q, w / b
             V[j + 1, :] = q
@@ -712,7 +775,8 @@ def _supports_block_xp(matvec, N, xp, ref):
             return False
         y0 = matvec(x)
         return tuple(y0.shape) == (N,) and \
-            xp.norm(Y[:, 0] - y0) <= 1e-10 * max(1.0, xp.norm(y0))
+            xp.norm(Y[:, 0] - y0) <= max(1e-10, 10.0 * float(np.finfo(
+                np.result_type(xp.npdt(y0.dtype), np.float32)).eps)) * xp.norm(y0)
     except Exception:
         return False
 
@@ -732,6 +796,7 @@ def _lanczos_block_xp(matvec, V0, k, xp, reorth=True):
     al = np.zeros((p, k)); be = np.zeros((p, max(k - 1, 1)))
     Qprev = xp.zeros((N, p), like=V0); b = np.zeros(p)
     m = np.full(p, k); active = np.ones(p, bool)
+    smax = np.zeros(p)                           # per-probe operator scale (host, from the synced rows)
     for j in range(k):
         Qprev *= xp.asarray(b, like=V0)          # dead after this step: scaled in place
         W = matvec(Q) - Qprev
@@ -750,11 +815,13 @@ def _lanczos_block_xp(matvec, V0, k, xp, reorth=True):
                 W[:, i] = W[:, i] - Vi.T @ (xp.conj(Vi) @ W[:, i])
         if j < k - 1:
             nb = xp.colnorms(W)
-            newly_done = active & (nb < 1e-12)
+            smax = np.maximum(smax, np.abs(a_j) + nb)
+            tiny = _breakdown(nb, smax)
+            newly_done = active & tiny
             m[newly_done] = j + 1
             active = active & ~newly_done
             be[:, j] = np.where(active, nb, 0.0)
-            W /= xp.asarray(np.where(nb < 1e-12, 1.0, nb), like=V0)
+            W /= xp.asarray(np.where(tiny, 1.0, nb), like=V0)
             if not active.all():
                 W *= xp.asarray(active.astype(float), like=V0)
             Qprev, Q = Q, W
@@ -874,7 +941,7 @@ def _apply_xp(matvec, f, v, k, hermitian, xp):
         V = xp.zeros((k, N), like=v)
         al = np.zeros(k); be = np.zeros(k); m = k
         V[0, :] = q
-        qprev = xp.zeros((N,), like=v); b = 0.0
+        qprev = xp.zeros((N,), like=v); b = 0.0; smax = 0.0
         cplx = xp.iscomplex(v)
         for j in range(k):
             w = w0 if j == 0 else (xp.as_complex(mv(q)) if cplx else mv(q))
@@ -885,9 +952,11 @@ def _apply_xp(matvec, f, v, k, hermitian, xp):
             w = w - Vj.T @ (xp.conj(Vj) @ w)     # full reorth
             if j < k - 1:
                 b = xp.norm(w)
-                if b < 1e-12:
+                smax = max(smax, abs(a) + b)
+                if _breakdown(b, smax):
                     m = j + 1; break
                 be[j] = b; qprev, q = q, w / b; V[j + 1, :] = q
+        _check_finite(al[:m], be[:m - 1])
         theta, S = _eigh_tridiag(al[:m], be[:m - 1])
         # complex f on a real spectrum (e^{-iHt}) is fine when v or A is
         # complex — exactly the host contract; the real path casts to float
@@ -901,15 +970,18 @@ def _apply_xp(matvec, f, v, k, hermitian, xp):
     H = np.zeros((k + 1, k), complex); m = k
     Q[0, :] = v / nv
     mvc = _complexified(matvec, xp)
+    smax = 0.0
     for j in range(k):
         w = xp.as_complex(mvc(Q[j, :]))
         for i in range(j + 1):                   # modified Gram–Schmidt
             hij = xp.vdot(Q[i, :], w); H[i, j] = hij
             w = w - hij * Q[i, :]
         h = xp.norm(w); H[j + 1, j] = h
-        if h < 1e-12:
+        smax = max(smax, float(np.abs(H[:j + 2, j]).sum()))
+        if _breakdown(h, smax):
             m = j + 1; break
         Q[j + 1, :] = w / h
+    _check_finite(H[:m + 1, :m])
     Hm = H[:m, :m]
     vals, W = np.linalg.eig(Hm)                  # f(Hm)·e1 via eig of small Hm
     c = np.linalg.solve(W, np.eye(m, 1)[:, 0].astype(complex))
@@ -989,14 +1061,19 @@ def _as_operator(A, N=None):
 
     The ONE interop shim (1.4.x): anything with a `.shape` is treated as an
     operator object and applied via `.matvec`/`@`; a bare callable stays the
-    bare callable it always was (bit-identical path) and needs N."""
+    bare callable it always was (bit-identical path) and needs N.  An object
+    whose shape is not 2-D square (a 1-D vector, a (B, n, n) stack, an m×n
+    matrix) is refused with a ValueError naming the shape."""
     if callable(A) and not hasattr(A, "shape"):
         if N is None:
             raise ValueError("a bare matvec callable needs N (the dimension); "
                              "operator objects (LinearOperator / sparse / "
                              "ndarray) carry it in .shape")
         return A, int(N)
-    n = int(A.shape[0])
+    shp = tuple(int(d) for d in A.shape)
+    if len(shp) != 2 or shp[0] != shp[1]:
+        raise ValueError(f"expected a 2-D square matrix, got shape {shp}")
+    n = shp[0]
     if N is not None and int(N) != n:
         raise ValueError(f"N={N} contradicts the operator's shape {A.shape}")
     if hasattr(A, "matvec"):
@@ -1034,6 +1111,53 @@ def _snapshot(A):
     return A
 
 
+def _fingerprint(pair):
+    """The stored fingerprint (probe, copy of its image, ‖image‖) of a
+    (probe, image) pair from `_probe_operator`; a non-finite image is refused."""
+    x, y = pair
+    y = _asarray(y)
+    ny = _norm(y)
+    if not np.isfinite(ny):
+        raise ValueError("operator produced non-finite values")
+    try:
+        yc = _copy(y)
+    except Exception:                       # minimal array types: arithmetic makes the copy
+        yc = y * 1
+    return x, yc, ny
+
+
+def _fingerprint_moved(matvec, fp, fresh=None):
+    """True iff `matvec` no longer maps the stored probe to the stored image.
+
+    ``fresh`` is a (probe, image) pair just produced by `_probe_operator`; when
+    its probe is the stored one it is reused (no matvec).  The tolerance is
+    relative to the image norm and to the working precision, so rounding
+    differences of a re-run (threaded or GPU reductions, float32) never trip
+    it, while a rescaled or rewritten operator does."""
+    x, y, ny = fp
+    try:
+        y2 = None
+        if fresh is not None:
+            x2, y_new = fresh
+            if tuple(x2.shape) == tuple(x.shape) and _dtype_of(x2) == _dtype_of(x) \
+                    and _norm(x2 - x) == 0.0:
+                y2 = y_new
+        if y2 is None:
+            y2 = matvec(x)
+        y2 = _asarray(y2)
+        if tuple(y2.shape) != tuple(np.shape(y) if _xp(y) is None else y.shape):
+            return True
+        d, n2 = _norm(y2 - y), _norm(y2)
+    except Exception:
+        return True
+    eps = float(np.finfo(np.result_type(_dtype_of(y), np.float32)).eps)
+    rtol = max(1e-8, 1e4 * eps)
+    return not d <= rtol * max(ny, n2)
+
+
+_MUTATED = "operator mutated since Spectral.of; rebuild with Spectral.of"
+
+
 def _lanczos_at(matvec, v, k):
     """One Lanczos from a CHOSEN vector v → (host α, host β, ‖v‖²).  Complex
     arithmetic when v or the operator is complex; the recurrence runs on v's
@@ -1048,8 +1172,11 @@ def _lanczos_at(matvec, v, k):
         if nv2 < 1e-30:
             raise ValueError("probe/seed vector is (near) zero")
         if np.iscomplexobj(v) or is_c:
-            return (*_lanczos_herm(matvec, np.asarray(v, complex), k), nv2)
-        return (*_lanczos(matvec, np.asarray(v, float), k), nv2)
+            al, be = _lanczos_herm(matvec, np.asarray(v, complex), k)
+        else:
+            al, be = _lanczos(matvec, np.asarray(v, float), k)
+        _check_finite(al, be)
+        return al, be, nv2
     if xv is None:
         v = xp.asarray(v, like=ref)
     if is_c or xp.iscomplex(v):
@@ -1057,7 +1184,9 @@ def _lanczos_at(matvec, v, k):
     nv2 = xp.norm(v) ** 2
     if nv2 < 1e-30:
         raise ValueError("probe/seed vector is (near) zero")
-    return (*_lanczos_xp(matvec, v, k, xp), nv2)
+    al, be = _lanczos_xp(matvec, v, k, xp)
+    _check_finite(al, be)
+    return al, be, nv2
 
 
 def quadform(matvec: Operator, f: Func, v: ArrayLike, k: int = 48,
@@ -1114,6 +1243,7 @@ class Spectral:
         self._tridiags = None               # per-probe (α, β) when built by of()
         self._slq_scale = 1.0               # complement mass (deflate)
         self._n_atoms = 0                   # exact deflated atoms at the tail
+        self._fp = None                     # operator fingerprint (built by of())
 
     # ── what this instance can do (it depends on how it was built) ──────────
     @property
@@ -1226,7 +1356,9 @@ class Spectral:
         _count("deflate", deflate, 0)
         matvec, N = _as_operator(_snapshot(matvec), N)
         rng = np.random.default_rng(seed)
-        is_c, xp, ref = _probe_operator(matvec, N)
+        fpl = []
+        is_c, xp, ref = _probe_operator(matvec, N, fp=fpl)
+        fprint = _fingerprint(fpl[-1]) if fpl else None
         item = (_dtype_of(ref).itemsize if xp is not None else 8) * (2 if is_c and xp is None else 1)
         chunk = max(1, min(probes, _WORKSPACE // max(1, (k if reorth else 12) * N * item)))
         mv, atoms, scale, proj = matvec, None, 1.0, None
@@ -1277,6 +1409,7 @@ class Spectral:
             draws = (rng.standard_normal(N) for _ in range(probes))
             tridiags = [_lanczos(mv, proj(v) if proj is not None else v, k)
                         for v in draws]
+        _finite_tridiags(tridiags)
         nodes, weights = [], []
         for theta, w0 in _gauss_rules(tridiags):
             if not reorth and engine == "lanczos":
@@ -1299,6 +1432,7 @@ class Spectral:
         obj._tridiags = tridiags if certifiable else None    # certificates, zoom
         obj._slq_scale = scale
         obj._n_atoms = 0 if atoms is None else len(atoms)
+        obj._fp = fprint
         return obj
 
     # ── COMPOSE (the free-convolution theorem: hard op → linear, matrix-free) ──
@@ -1324,7 +1458,14 @@ class Spectral:
 
         (Distinct from ``resona.apply(matvec, f, v)``, which computes f(A)·v on a
         single vector; this re-harvests the whole response of the new operator.)
+
+        Raises ValueError if the carried operator was changed in place since
+        `of` (e.g. ``A *= 2`` under ``lambda v: A @ v``): this object no
+        longer describes it.
         """
+        fp = getattr(self, "_fp", None)
+        if self.matvec is not None and fp is not None and _fingerprint_moved(self.matvec, fp):
+            raise ValueError(_MUTATED)
         return Spectral.of(g_matvec, self.N)
 
     apply = reprobe          # back-compat alias; prefer `reprobe`
@@ -1436,12 +1577,20 @@ class Spectral:
         used = int(np.sum(self.probe_sizes))
         return list(self.probe_sizes), len(self.nodes) - used
 
-    def density(self, xs: ArrayLike, eta: float = 0.1, with_err: bool = False):
+    def density(self, xs: ArrayLike, eta: Optional[float] = 0.1, with_err: bool = False):
         """Density of states ρ(x), Lorentzian-broadened by `eta`.
+
+        ``eta=None`` picks the width from the measure itself: 0.1 × its
+        standard deviation (0.1 for a unit-variance spectrum such as the
+        semicircle on [−2, 2]), so the read is scale covariant,
+        ρ_{cA}(c·x) = ρ_A(x)/c for every c > 0.  The numeric default 0.1 is
+        an absolute width (in the units of x), kept for compatibility.
 
         ``with_err=True`` → (rho, stderr): the per-x standard error from the
         independent-probe scatter (same epistemics as `trace`; deflate atoms
         are exact and contribute no scatter)."""
+        if eta is None:
+            eta = self._auto_eta()
         _positive("eta", eta)
         xs = np.atleast_1d(np.asarray(xs, float))
         ker = (self.weights[None, :] * (eta / np.pi)
@@ -1458,6 +1607,18 @@ class Spectral:
         atom = ker[:, i:].sum(1)                              # exact, zero scatter
         ests = np.stack([e + atom for e in ests])
         return rho, np.std(ests, axis=0, ddof=1) / np.sqrt(p)
+
+    def _auto_eta(self) -> float:
+        """0.1 × the measure's standard deviation (then 0.1·max|node|, then 0.1)."""
+        w = np.asarray(self.weights, float); x = np.asarray(self.nodes, float)
+        tot = float(w.sum())
+        if tot > 0.0 and len(x):
+            mu = float(w @ x) / tot
+            sd = float(np.sqrt(max(float(w @ (x - mu) ** 2) / tot, 0.0)))
+            for cand in (sd, float(np.abs(x).max())):
+                if np.isfinite(cand) and cand > 0.0:
+                    return 0.1 * cand
+        return 0.1
 
     def extreme(self, with_err: bool = False):
         """Extreme eigenvalues (Lanczos resolves these first / most reliably).
@@ -1583,7 +1744,7 @@ class Spectral:
         if not (a < b):
             raise ValueError(f"zoom window needs a < b (got a={a}, b={b})")
         lo, hi = self.extreme()
-        pad = 0.05 * (hi - lo) + 1e-12
+        pad = 0.05 * (hi - lo) + (1e-12 * max(abs(lo), abs(hi)) or 1e-12)
         lo, hi = lo - pad, hi + pad
         c, w_half = 0.5 * (hi + lo), 0.5 * (hi - lo)
         # Chebyshev coefficients of the indicator of [a, b], Jackson-damped
@@ -1607,7 +1768,11 @@ class Spectral:
         gain = float(np.mean(p_grid[in_win] ** 2))                # in-window p² mass
 
         Amv = self.matvec
-        _, xp, ref = _probe_operator(Amv, self.N)                 # device operator → device filter
+        fresh = []
+        _, xp, ref = _probe_operator(Amv, self.N, fp=fresh)       # device operator → device filter
+        fp = getattr(self, "_fp", None)
+        if fp is not None and _fingerprint_moved(Amv, fp, fresh[-1] if fresh else None):
+            raise ValueError(_MUTATED)                            # in-place change since of()
         put = (lambda a: a) if xp is None else (lambda a: xp.asarray(a, like=ref))
         tilde = lambda v: (Amv(v) - c * v) / w_half               # map to [-1, 1]
         rng = np.random.default_rng(seed)
@@ -1629,6 +1794,7 @@ class Spectral:
             sizes.append(len(theta))
         out = Spectral(np.concatenate(nodes), np.concatenate(weights),
                        self.matvec, self.N, probe_sizes=sizes)
+        out._fp = getattr(self, "_fp", None)
         # the filtered/reweighted window measure is NOT a unit-mass trace
         # measure, so its (α, β) would make trace_certified emit a meaningless
         # degenerate bracket (scale=1, n_atoms=0) — withhold them.
@@ -1798,6 +1964,7 @@ def apply(matvec: Operator, f: Func, v: ArrayLike, k: int = 48,
         # bit-identical to the former inline loop.
         vc = np.asarray(v, complex)
         al, be, Vb = _lanczos_core(matvec, vc / nv, k, True)
+        _check_finite(al, be)
         m = len(al)
         theta, S = _eigh_tridiag(al, be[:m - 1])
         return nv * (Vb @ (S @ (np.asarray(f(theta)) * S[0, :])))
@@ -1805,6 +1972,7 @@ def apply(matvec: Operator, f: Func, v: ArrayLike, k: int = 48,
     if hermitian:                                       # ── Lanczos (symmetric) ──
         v = np.asarray(v, float)
         al, be, V = _lanczos_core(matvec, v / nv, k, False)
+        _check_finite(al, be)
         m = len(al)
         theta, S = _eigh_tridiag(al, be[:m - 1])
         fth = np.asarray(f(theta))       # a complex f (e^{-iHt}) on a real
@@ -1814,15 +1982,17 @@ def apply(matvec: Operator, f: Func, v: ArrayLike, k: int = 48,
 
     # ── Arnoldi (general / non-symmetric, possibly complex) ──
     Q = np.zeros((N, k + 1), complex); H = np.zeros((k + 1, k), complex)
-    Q[:, 0] = v / nv; m = k
+    Q[:, 0] = v / nv; m = k; smax = 0.0
     for j in range(k):
         w = np.asarray(matvec(Q[:, j]), complex)
         for i in range(j + 1):                          # modified Gram–Schmidt
             H[i, j] = np.vdot(Q[:, i], w); w -= H[i, j] * Q[:, i]
         h = np.linalg.norm(w); H[j + 1, j] = h
-        if h < 1e-12:
+        smax = max(smax, float(np.abs(H[:j + 2, j]).sum()))
+        if _breakdown(h, smax):
             m = j + 1; break
         Q[:, j + 1] = w / h
+    _check_finite(H[:m + 1, :m])
     Hm = H[:m, :m]
     vals, W = np.linalg.eig(Hm)                          # f(Hm)·e1 via eig of small Hm
     c = np.linalg.solve(W, np.eye(m, 1)[:, 0].astype(complex))
@@ -1847,6 +2017,8 @@ def _apply_block(matvec, f, V, k, hermitian):
         cols = [apply(matvec, f, V[:, j], k=k, hermitian=hermitian) for j in range(p)]
         return np.column_stack(cols)
     trid = _lanczos_block(matvec, np.asarray(V, float), k, basis=True)
+    for al, be, _ in trid:
+        _check_finite(al, be)
     out = None
     for j, (al, be, Vb) in enumerate(trid):
         m = len(al)
@@ -1982,12 +2154,12 @@ def local_density(matvec: Operator, v: ArrayLike, xs: ArrayLike, k: int = 48,
     if xp is not None:                                       # device block → device recurrence
         Vd = V if xv is not None else xp.asarray(V, like=ref)
         if S > 1 and not is_c and not xp.iscomplex(Vd) and _supports_block_xp(matvec, N, xp, Vd):
-            rules = _gauss_rules(_lanczos_block_xp(matvec, Vd, k, xp))
+            rules = _gauss_rules(_finite_tridiags(_lanczos_block_xp(matvec, Vd, k, xp)))
         else:
             rules = [local_spectrum(matvec, Vd[:, s], k) for s in range(S)]
     elif (S > 1 and not np.iscomplexobj(V) and not is_c
             and _supports_block(matvec, N)):
-        rules = _gauss_rules(_lanczos_block(matvec, np.asarray(V, float), k))
+        rules = _gauss_rules(_finite_tridiags(_lanczos_block(matvec, np.asarray(V, float), k)))
     else:
         rules = [local_spectrum(matvec, V[:, s], k) for s in range(S)]
     rho = np.array([lor(th, w) for th, w in rules])          # (S, len(xs))
