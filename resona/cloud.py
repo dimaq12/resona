@@ -258,7 +258,7 @@ def cloud(matvec, N: int | None = None, k: int = 48, probes: int = 4,
         res.append(r)
         sizes.append(len(th))
         scales.append(np.tile((fro, nrm2), (len(th), 1)))
-        err.append(kappa * (r + eps) * fro)
+        err.append(kappa * (r + len(th) * eps) * fro)          # m-step Arnoldi+QR backward error ~ m·eps
         gaps.append(gap)
     c = Cloud(np.concatenate(nodes), matvec, N, probe_sizes=sizes,
               residuals=np.concatenate(res))
