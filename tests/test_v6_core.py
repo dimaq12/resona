@@ -329,6 +329,11 @@ def test_old_module_monkeypatch_reaches_the_new_home(monkeypatch):
         warnings.simplefilter("ignore", DeprecationWarning)
         import resona.spectral as S
     from resona._core import _lanczos
+    before = _lanczos._WORKSPACE
+    with monkeypatch.context() as mp:
+        mp.setattr(S, "_WORKSPACE", 12345)
+        assert _lanczos._WORKSPACE == 12345
+    assert _lanczos._WORKSPACE == before        # undo restores the real global (pytest >= 8 deletes)
     monkeypatch.setattr(S, "_WORKSPACE", 12345)
     assert _lanczos._WORKSPACE == 12345
     import resona._krylov as kr

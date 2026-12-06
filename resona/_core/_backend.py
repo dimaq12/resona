@@ -148,6 +148,8 @@ class _XP:
             x = x.detach()
         if hasattr(x, "cpu"):
             x = x.cpu()
+        if hasattr(x, "resolve_conj") and x.is_conj():   # lazy conjugate bit blocks numpy/dlpack export
+            x = x.resolve_conj()
         try:
             return np.asarray(x)
         except Exception:

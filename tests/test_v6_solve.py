@@ -178,7 +178,8 @@ def test_stagnation_detector_never_marks_convergence():
     assert res.stop_reason == "stagnation"
     assert res.converged is False
     loose = solve.nonsmooth_ravine(P, np.zeros(300), stagnation_tol=1e-2)
-    assert loose.stop_reason == "stagnation" and not loose.converged and loose.iterations < res.iterations
+    # a looser tolerance never runs longer (both may fire at the same flat floor of f_best)
+    assert loose.stop_reason == "stagnation" and not loose.converged and loose.iterations <= res.iterations
 
 
 def test_stagnation_is_relative_to_the_gap_not_to_f_x0():

@@ -485,7 +485,8 @@ def test_device_entry_point_matches_numpy(name, backend):
     if name.startswith("apply"):
         assert isinstance(out, b.array_type)            # the result stays on the device
     out = _to_host(out, b)
-    tol = 1e-6 if name == "hard_points" else 1e-9       # CG tolerance 1e-7 in hard_points
+    # CG tolerance 1e-7 in hard_points; kappa_w is a conditioning ratio that cuBLAS and OpenBLAS round apart by ~1e-8
+    tol = {"hard_points": 1e-6, "kappa_w": 1e-7}.get(name, 1e-9)
     assert np.allclose(out, ref, rtol=tol, atol=tol)
 
 

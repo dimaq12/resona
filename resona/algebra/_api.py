@@ -262,6 +262,13 @@ def _polar_polynomial(Xb, eps):
     return out
 
 
+def _materialized(a):
+    """Resolve torch's lazy conjugate bit; identity for every other array."""
+    if hasattr(a, "resolve_conj") and a.is_conj():
+        return a.resolve_conj()
+    return a
+
+
 def polar(X, *, denoise=False, solver="auto", rank=None, power_iterations=1, rtol=None) -> PolarResult:
     """Polar factor of X (..., m, n) with optional singular-value shrinkage.
 
@@ -358,6 +365,9 @@ def polar(X, *, denoise=False, solver="auto", rank=None, power_iterations=1, rto
     energy = (W ** 2).sum(axis=1)
     r = V.shape[-1]
     weights = _put(W.astype(rdt), sig)
+    # torch keeps conj() lazy (a conjugate bit on a view); hand back materialized tensors so that
+    # .numpy() / DLPack export of the result fields works
+    factor, P, V, s, weights = (_materialized(a) for a in (factor, P, V, s, weights))
     if bshape:
         return PolarResult(factor=factor.reshape(shape), P=P.reshape(bshape + (n, n)),
                            V=V.reshape(bshape + (n, r)), s=s.reshape(bshape + (r,)),

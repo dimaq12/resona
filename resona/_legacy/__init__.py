@@ -168,14 +168,33 @@ class _ShimModule(types.ModuleType):
         d = object.__getattribute__(self, "__dict__")
         if name.startswith("_") and not name.startswith("__") and "_shim_private" in d:
             hit = False
+            saved = d.setdefault("_shim_saved", {})
             for m in d["_shim_private"]:             # every copy: the 5.2.1 module had one global
                 mod = importlib.import_module(m)
                 if name in vars(mod):
+                    saved.setdefault((m, name), vars(mod)[name])   # first value, for __delattr__
                     setattr(mod, name, value)
                     hit = True
             if hit:
                 return
         super().__setattr__(name, value)
+
+    def __delattr__(self, name):
+        d = object.__getattribute__(self, "__dict__")
+        if name in d:
+            super().__delattr__(name)
+            return
+        # A forwarded private global never lived in the shim's own __dict__, so a patch tool that
+        # recorded "absent" (pytest >= 8 reads ``target.__dict__``) undoes by deleting it here.
+        # Deleting means "drop the override": restore the value the new home had before the first
+        # assignment through the shim, never remove the real global.
+        saved = d.get("_shim_saved", {})
+        keys = [k for k in saved if k[1] == name]
+        if keys:
+            for m, _ in keys:
+                setattr(importlib.import_module(m), name, saved.pop((m, name)))
+            return
+        raise AttributeError(f"module {d.get('__name__', '?')!r} has no attribute {name!r}")
 
     def __call__(self, *args, **kwargs):
         # 5.2.1 bound ``resona.cloud`` to the function cloud() although ``resona.cloud`` is also the

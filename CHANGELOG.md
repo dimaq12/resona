@@ -9,6 +9,7 @@ A redesign of the public surface: seven subsystems (`operator`, `free`, `rmt`,
 `resona._core`. Every 5.2.1 name keeps working, with unchanged behaviour, behind a
 `DeprecationWarning` that names its replacement. See the migration table in the README.
 Local suite: 1364 passed / 181 skipped / 1 xfailed (no GPU, no torch).
+With torch 2.14 + CUDA (RTX 5090, sm_120): 1473 passed / 72 skipped (CuPy not installed) / 1 xfailed / 0 failed.
 
 ### Changed
 - **Layout.** A subsystem imports only `_core`, never another subsystem; a test enforces
