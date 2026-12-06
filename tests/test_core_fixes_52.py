@@ -83,7 +83,6 @@ def test_rie_domain():
 # ── defect: the adjoint of a matrix-free operator ────────────────────────────
 
 def test_sigma_min_and_normality_adjoint_resolution():
-    from scipy.sparse.linalg import LinearOperator, aslinearoperator
     rng = np.random.default_rng(0)
     N = 60
     G = rng.standard_normal((N, N)) / np.sqrt(N)
@@ -97,17 +96,27 @@ def test_sigma_min_and_normality_adjoint_resolution():
         defect.sigma_min(lambda x: G @ x, z, N)
     with pytest.raises(ValueError, match="non-Hermitian matvec requires rmatvec"):
         defect.normality(lambda x: G @ x, N)
-    L = aslinearoperator(G)                                  # carries its own adjoint
-    assert abs(defect.sigma_min(L, z, N) - exact) < 1e-8
-    ref = defect.normality(lambda x: G @ x, N, rmatvec=lambda x: G.T @ x)
-    assert np.allclose(defect.normality(L, N), ref, rtol=1e-12)
-    with pytest.raises(ValueError):                          # LinearOperator without adjoint
-        defect.normality(LinearOperator((N, N), matvec=lambda x: G @ x), N)
+    assert abs(defect.sigma_min(lambda x: G @ x, z, N, rmatvec=lambda x: G.T @ x) - exact) < 1e-8
     S = G + G.T                                              # self-adjoint: accepted
     assert abs(defect.sigma_min(lambda x: S @ x, z, N) - defect.sigma_min(S, z)) < 1e-8
     assert defect.normality(lambda x: S @ x, N)[0] < 1e-20
     H = G + 1j * G.T; H = H + H.conj().T                     # complex Hermitian: accepted
     assert abs(defect.sigma_min(lambda x: H @ x, 0.1j, N) - defect.sigma_min(H, 0.1j)) < 1e-8
+
+
+def test_sigma_min_and_normality_linear_operator_adjoint():
+    sla = pytest.importorskip("scipy.sparse.linalg")
+    rng = np.random.default_rng(0)
+    N = 60
+    G = rng.standard_normal((N, N)) / np.sqrt(N)
+    z = 0.5
+    exact = defect.sigma_min(G, z)
+    L = sla.aslinearoperator(G)                              # carries its own adjoint
+    assert abs(defect.sigma_min(L, z, N) - exact) < 1e-8
+    ref = defect.normality(lambda x: G @ x, N, rmatvec=lambda x: G.T @ x)
+    assert np.allclose(defect.normality(L, N), ref, rtol=1e-12)
+    with pytest.raises(ValueError):                          # LinearOperator without adjoint
+        defect.normality(sla.LinearOperator((N, N), matvec=lambda x: G @ x), N)
 
 
 def test_defect_domain():

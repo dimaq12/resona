@@ -52,15 +52,22 @@ def r_transform(s: Spectrum, w: ArrayLike, tol: float = 1e-7) -> Union[float, np
 
     Vectorized bisection on the monotone G (55 halvings → machine-tight for
     float64), all query points solved at once.  After the bisection the root
-    residual |G(z*) − w| is checked against `tol·max(1,|w|)`; a target that no
+    residual |G(z*) − w| is checked against `tol·max(1/scale,|w|)`; a target that no
     z* in the domain (z > λmax) can realize raises ValueError instead of
     silently returning a bracket endpoint.
 
     PRECISION NOTE: the root z* ≈ 1/w is found in absolute coordinates and
     1/w subtracted — for w ≪ 1 this cancels ~|log₁₀ w| digits (R(1e-10)
     carries ~6 significant digits, not 16).  w ≤ 0 returns R(0) = mean (the
-    analytic limit at 0⁺; strictly negative w is outside the domain)."""
+    analytic limit at 0⁺; strictly negative w is outside the domain).
+
+    Scale law: G_{cA}(z) = G_A(z/c)/c, hence R_{cA}(w) = c·R_A(c·w) for c > 0
+    (and R_{A+b} = R_A + b).  The bracket and the residual check are measured
+    in the spectrum's own scale (its width, else max|λ|, else 1), never in an
+    absolute unit, so the law holds to rounding for any c."""
     nodes, wt = _nw(s); wt = wt / wt.sum(); lam = float(nodes.max())
+    span = float(lam - nodes.min())
+    scale = span or float(np.abs(nodes).max()) or 1.0      # the spectrum's own length unit
     wq = np.atleast_1d(np.asarray(w, float))
     out = np.empty(len(wq))
     pos = wq > 0
@@ -68,20 +75,20 @@ def r_transform(s: Spectrum, w: ArrayLike, tol: float = 1e-7) -> Union[float, np
     if pos.any():
         wp = wq[pos]
         G = lambda z: (wt[None, :] / (z[:, None] - nodes[None, :])).sum(1)
-        lo = np.full(len(wp), lam + 1e-12)
-        hi = np.full(len(wp), lam + 1.0)
+        lo = np.full(len(wp), lam + 1e-12 * scale)
+        hi = np.full(len(wp), lam + scale)
         for _ in range(200):                                # bracket: G↓ from +∞ to 0
             mask = G(hi) > wp
             if not mask.any():
                 break
-            hi[mask] = lam + (hi[mask] - lam) * 2.0 + 1.0
+            hi[mask] = lam + (hi[mask] - lam) * 2.0 + scale
         for _ in range(55):                                 # bisection, machine-tight
             mid = 0.5 * (lo + hi)
             high = G(mid) > wp                              # root right of mid
             lo = np.where(high, mid, lo)
             hi = np.where(high, hi, mid)
         mid = 0.5 * (lo + hi)
-        if np.any(np.abs(G(mid) - wp) > tol * np.maximum(1.0, np.abs(wp))):
+        if np.any(np.abs(G(mid) - wp) > tol * np.maximum(1.0 / scale, np.abs(wp))):
             raise ValueError("r_transform: target out of achievable range "
                              "(no z > λmax realizes this w)")
         out[pos] = mid - 1.0 / wp

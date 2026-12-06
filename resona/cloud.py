@@ -29,14 +29,18 @@ import numpy as np
 __all__ = ["Cloud", "cloud"]
 
 
-def _arnoldi_ritz(matvec, v0, k):
+def _arnoldi_ritz(matvec, v0, k, full=False):
     """k-step Arnoldi (classical Gram–Schmidt, twice = DGKS) → complex Ritz
     values θ_j AND their relative full-space residuals
 
         ‖(A − θ_j I) u_j‖₂ / ‖H_m‖_F  =  |h_{m+1,m}| · |e_mᵀ y_j| / (‖y_j‖ ‖H_m‖_F)
 
     read off the Arnoldi relation A Q_m = Q_m H_m + h_{m+1,m} q_{m+1} e_mᵀ —
-    zero extra matvecs (u_j = Q_m y_j / ‖y_j‖)."""
+    zero extra matvecs (u_j = Q_m y_j / ‖y_j‖).  ``full=True`` also
+    returns the per-value certificate data of `Cloud.certify` (all O(k³) on
+    the k×k projection, zero matvecs): ‖H_m‖_F, a ‖H_m‖₂ bound, the
+    projected eigenvalue condition κ_j = ‖(Y⁻¹)_{j,:}‖·‖Y_{:,j}‖ (∞ when Y
+    is singular) and the gap from θ_j to the nearest other Ritz value."""
     from .spectral import _asarray, _astype, _dtype_of, _host, _norm, _zeros
     N = v0.shape[0]                               # v0 on a device → the basis lives there
     q0 = v0 / _norm(v0)
@@ -65,12 +69,36 @@ def _arnoldi_ritz(matvec, v0, k):
             m = j + 1
             break
         Q[:, j + 1] = w / h
+    if not np.isfinite(H[:m + 1, :m]).all():
+        raise ValueError("the operator returned non-finite values (inf/NaN) "
+                         "during the Arnoldi recurrence")
     Hm = H[:m, :m]
     # real operator + real probe → H is exactly real: the real solver returns
     # EXACT conjugate pairs (equal modulus), the complex one only to rounding
-    vals, Y = np.linalg.eig(Hm.real if not np.any(Hm.imag) else Hm)
+    Hr = Hm.real if not np.any(Hm.imag) else Hm
+    vals, Y = np.linalg.eig(Hr)
     scale = max(float(np.linalg.norm(Hm)), 1e-300)
-    res = abs(H[m, m - 1]) * np.abs(Y[-1, :]) / np.maximum(np.linalg.norm(Y, axis=0), 1e-300)
+    ycol = np.linalg.norm(Y, axis=0)
+    res = abs(H[m, m - 1]) * np.abs(Y[-1, :]) / np.maximum(ycol, 1e-300)
+    if full:
+        try:
+            Yi = np.linalg.inv(Y)
+            Yi2 = Yi.real ** 2 + Yi.imag ** 2 if np.iscomplexobj(Yi) else Yi ** 2
+            with np.errstate(over="ignore", invalid="ignore"):
+                kappa = np.sqrt(Yi2.sum(axis=1)) * ycol
+            kappa[~np.isfinite(kappa)] = np.inf
+        except np.linalg.LinAlgError:
+            kappa = np.full(m, np.inf)
+        if m > 1:
+            x, y = vals.real, vals.imag
+            D = (x[:, None] - x[None, :]) ** 2 + (y[:, None] - y[None, :]) ** 2
+            np.fill_diagonal(D, np.inf)
+            gap = np.sqrt(D.min(axis=1))
+        else:
+            gap = np.full(m, np.inf)
+        A1 = np.abs(Hr)
+        nrm2 = float(np.sqrt(A1.sum(axis=0).max() * A1.sum(axis=1).max()))  # ≥ ‖H_m‖₂
+        return vals, res / scale, scale, nrm2, kappa, gap
     return vals, res / scale
 
 
@@ -85,7 +113,9 @@ class Cloud:
     PROVES θ_j ∈ Λ_ε(A) with ε = r·‖H_m‖_F (the ε-pseudospectrum) — small for
     converged eigenvalues, O(1) for numerical-range ghosts.  Note: for a
     strongly non-normal A a tiny residual certifies pseudospectral membership,
-    not closeness to an eigenvalue (the ε^{1/q} bloom of a defect)."""
+    not closeness to an eigenvalue (the ε^{1/q} bloom of a defect) — which is
+    why `certify` adds the two eigenvalue-level checks described there
+    (both read off the k×k projections: no extra matvecs)."""
 
     def __init__(self, nodes, matvec=None, N=None, probe_sizes=None,
                  residuals=None):
@@ -94,19 +124,92 @@ class Cloud:
         self.N = N
         self.probe_sizes = probe_sizes
         self.residuals = None if residuals is None else np.asarray(residuals, float)
+        # certificate data stored by `cloud` (per node; O(k³) per probe, no matvecs)
+        self._scales = None      # (‖H_m‖_F, ‖H_m‖₂ bound) of the node's probe
+        self._err = None         # first-order error bound κ_j·(ρ_j + ε‖H_m‖_F)
+        self._gap = None         # distance to the nearest other Ritz value of its probe
+
+    def _derive(self, keep, probe_sizes=None):
+        c = Cloud(self.nodes[keep], self.matvec, self.N, probe_sizes=probe_sizes,
+                  residuals=None if self.residuals is None else self.residuals[keep])
+        for name in ("_scales", "_err", "_gap"):
+            v = getattr(self, name)
+            setattr(c, name, None if v is None else v[keep])
+        return c
+
+    def _probe_stable(self, keep):
+        """Cross-probe invariance.  A true eigenvalue λ with condition κ is
+        reproduced by every independent Arnoldi probe within κ·ρ (ρ the
+        absolute Ritz residual), while a pseudospectral mirage of a defect of
+        order q wanders over a disk of radius ~ρ^{1/q} — and moves with the
+        random start vector.  Node θ_i (probe p) is kept iff EVERY other probe q
+        holds a node θ_j with
+
+            |θ_i − θ_j|² ≤ S·(0.01·(ρ_i + ρ_j) + ε·S),
+
+        S the larger ‖H_m‖₂ bound of the two probes: an eigenvalue conditioned up to
+        κ ≈ 0.1·√(S/ρ) passes, a mirage with ρ^{1/q} ≫ √ρ does not."""
+        sizes = self.probe_sizes
+        if (sizes is None or len(sizes) < 2 or self._scales is None
+                or int(np.sum(sizes)) != len(self.nodes)):
+            return keep
+        bounds = np.concatenate([[0], np.cumsum(sizes)]).astype(int)
+        cand = np.flatnonzero(keep)
+        if cand.size == 0:
+            return keep
+        z = self.nodes
+        fro, nrm = self._scales[:, 0], self._scales[:, 1]
+        rho = self.residuals * fro                       # absolute residuals
+        S = np.maximum(nrm[cand, None], nrm[None, :])
+        rad2 = S * (0.01 * (rho[cand, None] + rho[None, :]) + np.finfo(float).eps * S)
+        x, y = z.real, z.imag
+        close = (x[cand, None] - x[None, :]) ** 2 + (y[cand, None] - y[None, :]) ** 2 <= rad2
+        probe = np.repeat(np.arange(len(sizes)), sizes)
+        ok = np.ones(cand.size, bool)
+        for q in range(len(sizes)):
+            if bounds[q] == bounds[q + 1]:
+                continue
+            hit = close[:, bounds[q]:bounds[q + 1]].any(axis=1)
+            ok &= hit | (probe[cand] == q)
+        out = keep.copy()
+        out[cand[~ok]] = False
+        return out
 
     def certify(self, tol: float = 0.05) -> "Cloud":
-        """The sub-cloud of Ritz values with relative residual ≤ tol — the
-        Arnoldi ghosts (numerical-range values that are not converged
-        eigen-pairs) dropped, at zero extra matvecs.  See the class note for
-        what the certificate does and does not prove."""
+        """The sub-cloud of Ritz values that are certified eigenvalue
+        estimates — computed from the k×k Arnoldi projections already in hand,
+        ZERO extra matvecs:
+
+        1. relative Arnoldi residual r_j ≤ tol — drops the numerical-range
+           ghosts;
+        2. an ISOLATED first-order error disk (cloud built by `cloud`): with
+           κ_j = ‖(Y⁻¹)_{j,:}‖·‖Y_{:,j}‖ the eigenvalue condition of θ_j in
+           the projection H_m = Y Θ Y⁻¹ and ρ_j the absolute residual, the
+           Bauer–Fike-type radius e_j = κ_j·(ρ_j + ε‖H_m‖_F) must satisfy
+           e_j ≤ tol·‖H_m‖_F and e_j ≤ ½·(distance to the nearest other Ritz
+           value) — disjoint disks, one eigenvalue each.  The ε term makes an
+           exact-looking value (ρ = 0, e.g. a full Jordan block at m = N, κ ≈
+           1e14) pay for its conditioning;
+        3. cross-probe invariance (probes ≥ 2, see `_probe_stable`):
+           pseudospectral rings/arcs rotate with the random start vector,
+           eigenvalues do not.
+
+        Measured (k = min(48, N−1), 4 probes, tol = 0.05): Jordan16,
+        Hatano–Nelson (N = 40, g = 1) and the A_70 triangular matrix keep no
+        node at all (residual-only: 60, 155 and 171 nodes ≥ 1e-2·‖A‖_F away
+        from every eigenvalue), while a well-conditioned non-normal control
+        keeps every eigenvalue the residual test found.  Strongly
+        ill-conditioned eigenvalues that floating point cannot resolve are
+        rejected rather than reported.  A single-probe cloud lacks check 3."""
         if self.residuals is None:
             raise ValueError("this Cloud carries no Arnoldi residuals (build it with cloud())")
         if not tol >= 0:
             raise ValueError(f"tol must be >= 0, got {tol!r}")
         keep = self.residuals <= tol
-        return Cloud(self.nodes[keep], self.matvec, self.N,
-                     probe_sizes=None, residuals=self.residuals[keep])
+        if self._err is not None and self._scales is not None:
+            keep &= (self._err <= tol * self._scales[:, 0]) & (self._err <= 0.5 * self._gap)
+        keep = self._probe_stable(keep)
+        return self._derive(keep)
 
     def radius(self) -> float:
         """max |cloud| — between the spectral radius ρ(A) and the numerical
@@ -122,6 +225,8 @@ class Cloud:
         return float(np.max(self.nodes.real))
 
     def __repr__(self):
+        if len(self.nodes) == 0:
+            return f"Cloud(N={self.N}, nodes=0)"
         return (f"Cloud(N={self.N}, nodes={len(self.nodes)}, "
                 f"radius≥{self.radius():.3g}, abscissa≥{self.abscissa():.3g})")
 
@@ -134,16 +239,30 @@ def cloud(matvec, N: int | None = None, k: int = 48, probes: int = 4,
 
     `matvec` may be a callable (then N is required), or a scipy
     LinearOperator / sparse matrix / dense array (then N is read off .shape)."""
-    from .spectral import _as_operator, _device_ref, _put, _xp
+    from .spectral import _as_operator, _count, _device_ref, _put, _xp
+    _count("k", k)
+    _count("probes", probes)
+    if isinstance(matvec, np.ndarray) and not np.isfinite(matvec).all():
+        raise ValueError("the matrix has non-finite entries (inf/NaN)")
     ref = matvec if _xp(matvec) is not None else None           # a device matrix
     matvec, N = _as_operator(matvec, N)
+    _count("N", N)
     ref = ref if ref is not None else _device_ref(matvec, N)     # …or a device matvec
     rng = np.random.default_rng(seed)
-    nodes, res, sizes = [], [], []
+    nodes, res, sizes, scales, err, gaps = [], [], [], [], [], []
+    eps = np.finfo(float).eps
     for _ in range(probes):
-        th, r = _arnoldi_ritz(matvec, _put(rng.standard_normal(N), ref), k)
+        th, r, fro, nrm2, kappa, gap = _arnoldi_ritz(
+            matvec, _put(rng.standard_normal(N), ref), k, full=True)
         nodes.append(th)
         res.append(r)
         sizes.append(len(th))
-    return Cloud(np.concatenate(nodes), matvec, N, probe_sizes=sizes,
-                 residuals=np.concatenate(res))
+        scales.append(np.tile((fro, nrm2), (len(th), 1)))
+        err.append(kappa * (r + eps) * fro)
+        gaps.append(gap)
+    c = Cloud(np.concatenate(nodes), matvec, N, probe_sizes=sizes,
+              residuals=np.concatenate(res))
+    c._scales = np.concatenate(scales)
+    c._err = np.concatenate(err)
+    c._gap = np.concatenate(gaps)
+    return c

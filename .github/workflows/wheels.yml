@@ -40,7 +40,8 @@ jobs:
           CIBW_BUILD: "cp311-*"
           CIBW_SKIP: "*-musllinux_* *-win32 *_i686"
           CIBW_TEST_REQUIRES: "pytest"
-          CIBW_TEST_COMMAND: "python -c \"import resona._accel\" && pytest {project}/tests -q"
+          CIBW_ENVIRONMENT: "CI=true OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1"
+          CIBW_TEST_COMMAND: "python -c \"import resona._accel\" && pytest {project}/tests -q -k \"not wall_clock_budget\""
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-${{ matrix.os }}

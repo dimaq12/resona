@@ -237,7 +237,9 @@ def beta_spectrum(E0: float, Emax: float, mu1, mu2, N: int,
         return (levels, (1.0, 1.0)) if return_params else levels
     # μ1 is a per-dimension mean: it MUST lie in the support [E0,Emax]
     # (a tiny tolerance absorbs roundoff from matrix-free moment reads).
-    tol = 1e-9 * max(1.0, abs(span))
+    # relative to the support (and to the round-off of |E0|, |Emax|), never an
+    # absolute 1: (E0, Emax, μ1, μ2) → (cE0, cEmax, cμ1, c²μ2) is exactly covariant.
+    tol = 1e-9 * span + 4.0 * np.finfo(float).eps * max(abs(E0), abs(Emax))
     if not (E0 - tol <= mu1 <= Emax + tol):
         raise ValueError(f"beta_spectrum: mu1={mu1} outside support "
                          f"[E0={E0}, Emax={Emax}] — inconsistent moments")

@@ -89,8 +89,9 @@ def _adjoint(A, N, rmatvec, seed=0):
     own adjoint (``A.rmatvec``, e.g. a scipy ``LinearOperator``, or ``A.H``)
     supplies it.  A bare callable is taken as its own adjoint only after a
     two-vector self-adjointness test,
-        |⟨Au, v⟩ − ⟨u, Av⟩| ≤ τ (‖Au‖‖v‖ + ‖u‖‖Av‖ + 1e-15),
-    τ = max(1e-9, 100·ε) with ε the operator's working precision; a clearly
+        |⟨Au, v⟩ − ⟨u, Av⟩| ≤ τ (‖Au‖‖v‖ + ‖u‖‖Av‖),
+    τ = max(1e-9, 100·ε) with ε the operator's working precision (purely
+    relative: the test reads the same for A and c·A at any scale c); a clearly
     non-Hermitian matvec is refused instead of being used as its own adjoint
     (which silently returns the σ_min / ‖[A, A*]‖ of a different operator)."""
     from .spectral import _host, _probe_operator, _put
@@ -121,7 +122,7 @@ def _adjoint(A, N, rmatvec, seed=0):
     eps = float(np.finfo(dt).eps) if np.issubdtype(dt, np.inexact) else float(np.finfo(float).eps)
     tol = max(1e-9, 100.0 * eps)
     nu, nv = float(np.linalg.norm(uh)), float(np.linalg.norm(vh))
-    bound = tol * (float(np.linalg.norm(Au)) * nv + nu * float(np.linalg.norm(Av)) + 1e-15)
+    bound = tol * (float(np.linalg.norm(Au)) * nv + nu * float(np.linalg.norm(Av)))
     if abs(lhs - rhs) > bound:
         raise ValueError("non-Hermitian matvec requires rmatvec=A*·x")
     return A
@@ -155,14 +156,15 @@ def sigma_min(A, z, N: int | None = None, rmatvec: Callable | None = None,
     if int(k) <= 0:
         raise ValueError(f"k (Lanczos basis size) must be positive; got {k}")
     from .brown import _realified_AHA
-    from ._krylov import eigsh
+    from ._krylov import _eigsh_random_start
     rmatvec = _adjoint(A, N, rmatvec, seed)
     AHA = _realified_AHA(A, rmatvec, N, z)          # one complex A and one A* call per step (C-linear)
     rng = np.random.default_rng(seed)
     _, xp, ref = _probe_operator(A, N)                   # device operator → real device start
     v0 = rng.standard_normal(2 * N)
-    lam, vec = eigsh(AHA, 2 * N, k=1, which="SA", v0=v0 if xp is None else _put(v0, xp.mod.real(ref)),
-                   tol=1e-12, ncv=min(max(int(k), 36), 2 * N), maxiter=60)   # eigsh warns if not converged
+    # v0 is a fresh Gaussian draw: no multiplicity completion is needed for the value
+    lam, vec = _eigsh_random_start(AHA, 2 * N, "SA", v0 if xp is None else _put(v0, xp.mod.real(ref)),
+                                   tol=1e-12, ncv=min(max(int(k), 36), 2 * N), maxiter=60)   # warns if not converged
     return float(np.sqrt(max(float(lam[0]), 0.0)))
 
 
@@ -396,6 +398,33 @@ def hard_points(family: Callable, ks, B, N: int | None = None, E: float | str | 
     return float(ks[int(np.argmax(profile))]), profile
 
 
+def _box_unit(A, N, z0, eps) -> float:
+    """The power of two nearest the RMS size of A (‖A‖_F/√N for a matrix,
+    ‖Av‖ for one random unit v with a matvec; |z0|, then eps, when A is
+    zero).  A power of two keeps the bisection bit-exact under A → 2^j·A and
+    equals 1 for an O(1) operator."""
+    from .spectral import _host, _norm, _probe_operator, _put
+    if not callable(A):
+        from .spectral import _asarray
+        M = _asarray(A)
+        n = int(M.shape[0])
+        size = float(_norm(M)) / np.sqrt(max(n, 1))
+    else:
+        if N is None:
+            raise ValueError("pseudospectrum_radius(matvec, ...) needs N")
+        n = int(N)
+        if n <= 0:
+            raise ValueError(f"N must be a positive integer; got {N}")
+        _, xp, ref = _probe_operator(A, n)
+        v = np.random.default_rng(1).standard_normal(n)
+        v /= np.linalg.norm(v)
+        size = float(np.linalg.norm(np.asarray(_host(A(v if xp is None else _put(v, xp.mod.real(ref)))))))
+    for cand in (size, abs(complex(z0)), float(eps)):
+        if np.isfinite(cand) and cand > 0.0:
+            return float(2.0 ** np.round(np.log2(cand)))
+    return 1.0
+
+
 def pseudospectrum_radius(A, eps: float, z0: complex = 0.0, N: int | None = None,
                           rmatvec: Callable | None = None, direction: complex = 1.0,
                           r_max: float | None = None, k: int = 96,
@@ -414,6 +443,12 @@ def pseudospectrum_radius(A, eps: float, z0: complex = 0.0, N: int | None = None
     (`iters` halvings).  Note: with a matvec, σ_min is itself a Lanczos
     estimate; near a deep defect it is ill-conditioned — that IS the phenomenon.
     Report the resolution, never a headline.
+
+    Scale: the default search box (4 s, grown ×4 up to 10⁶ s) is measured in
+    s = the power of two nearest the operator's RMS size (‖A‖_F/√N, or ‖Av‖
+    for a random unit v with a matvec), so the radius is covariant:
+    radius(c·A, c·eps, z0=c·z0) = c·radius(A, eps, z0) for any c > 0
+    (s = 1 for an O(1) operator — the box is then the classical [0, 4]).
     """
     if not eps > 0.0:
         raise ValueError(f"eps must be positive; got {eps}")
@@ -427,8 +462,9 @@ def pseudospectrum_radius(A, eps: float, z0: complex = 0.0, N: int | None = None
     direction /= abs(direction)
     sm = lambda r: sigma_min(A, z0 + r * direction, N=N, rmatvec=rmatvec, k=k)
     if r_max is None:
-        r_max = 4.0
-        while sm(r_max) < eps and r_max < 1e6:
+        s = _box_unit(A, N, z0, eps)
+        r_max = 4.0 * s
+        while sm(r_max) < eps and r_max < 1e6 * s:
             r_max *= 4.0
     if sm(r_max) < eps:
         return float(r_max)                               # bloom exceeds the search box

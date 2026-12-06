@@ -212,7 +212,12 @@ def _rie_shrink(lam, q, eta, loo):
         g = ((n - 1) * g_loo + w * (1j / eta_r)) / ((n - 1) + w)
         return lam / np.abs(1.0 - q + q * x * g) ** 2, w
     if eta is None:
-        eta = 1.0 / np.sqrt(n)
+        # dimensionless units, as for loo=True: η = N^{-1/2} on λ / median|λ|,
+        # so that ξ(c·λ) = c·ξ(λ) (an absolute η would mix units)
+        scale = float(np.median(np.abs(lam))) or 1.0
+        x = lam / scale
+        g = _stieltjes_at(x, x, 1.0 / np.sqrt(n))
+        return lam / np.abs(1.0 - q + q * x * g) ** 2, np.ones(n)
     g = _stieltjes_at(lam, lam, eta)
     return lam / np.abs(1.0 - q + q * lam * g) ** 2, np.ones(n)
 
@@ -270,8 +275,11 @@ def rie_clean(eigenvalues: Sequence[float], q: float, eta: float | None = None,
     below the 3.x estimator in 77/84; the 3×3 array case of GitHub #2
     [83.6, 257.6, 55675.3], q = 1/12 keeps its spike (55675 → 55647) instead
     of returning 0.008.  (The ¼ was set on one benchmark — then held out.)
-    loo=False: the 3.x estimator (absolute η = N^{-1/2}, self-term included)
-    — kept for reproducibility; it crushes spikes ≫ √N/q in bulk units.
+    loo=False: the 3.x estimator (η = N^{-1/2}, self-term included) — kept
+    for reproducibility; it crushes spikes ≫ √N/q in bulk units.  Since 5.2.1
+    the default η is taken in the same bulk units (λ / median|λ|) as for
+    loo=True, so this estimator is scale-covariant too, ξ(c·λ) = c·ξ(λ);
+    before, η = N^{-1/2} was subtracted from λ in its own physical units.
 
     preserve_trace=True (default since 5.2): for a full-rank PSD spectrum the
     cleaned values are rescaled so that Σ ξ_i = Σ λ_i.  This is an identity of
@@ -372,11 +380,23 @@ def rie_clean_additive(eigenvalues: Sequence[float], sigma: float,
     i.e. subtract the semicircle ⊞-component at the eigenvalue level (the
     additive counterpart of `rie_clean`; measured: reaches the oracle).
     Same limit: E's eigenvectors are kept.
+
+    eta : smoothing width in the units of λ.  Default: N^{-1/2} in units of
+          the spectrum's natural scale s = max(std λ, σ, 1e-12·max|λ|), i.e.
+          η = s·N^{-1/2} — so the cleaning is scale-covariant,
+          ξ(c·λ, c·σ) = c·ξ(λ, σ).  (Before 5.2.1 the default was the absolute
+          η = N^{-1/2}, which mixed units.)
     """
     lam = np.asarray(eigenvalues, float)
     if eta is None:
-        eta = 1.0 / np.sqrt(len(lam))
-    g = _stieltjes_at(lam, lam, eta)
+        n = max(len(lam), 1)
+        top = float(np.abs(lam).max()) if len(lam) else 0.0
+        scale = max(float(np.std(lam)) if len(lam) else 0.0, abs(float(sigma)),
+                    1e-12 * top) or 1.0
+        x = lam / scale
+        g = _stieltjes_at(x, x, 1.0 / np.sqrt(n)) / scale
+    else:
+        g = _stieltjes_at(lam, lam, eta)
     xi = lam - 2.0 * sigma ** 2 * np.real(g)
     if np.any(xi < 0.0) and np.all(lam >= 0.0):
         warnings.warn(

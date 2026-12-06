@@ -3,6 +3,90 @@
 All notable changes to resona.  The discipline throughout: every number below
 is printed by a test or a gallery stand, not asserted by hand.
 
+## [5.2.1] — 2026-12-05
+Numerical and scale fixes; no API change (same names, signatures and return
+types; new optional keywords only at the end: `minres(atol=0.0)` and the
+private `_arnoldi_ritz(full=False)`).
+Local suite: 812 passed / 155 skipped (no GPU); RTX 5090 (before the edge
+pass below): 748 passed / 71 skipped, torch.cuda 33 / 33 entry points in
+float64 and float32.  Timing against 5.2.0 (single-threaded BLAS, min of 28
+runs): every entry point within 1.13×; `rayleigh_polish` at default iters
+0.79×.
+
+### Fixed
+- `solve.catastrophe_solve`: exact Yun square-free factorisation over the
+  integers / Gaussian rationals (pure Python `int` and `Fraction`, subresultant
+  GCD) before root finding; each square-free factor solved separately
+  (Aberth–Ehrlich fallback).  44 / 44 multiple-root test polynomials, including
+  (x − 1/3)¹², (x − 1000)¹², Wilkinson W₃₀ and W₃₄ and (x² + 1)⁶, with exact
+  multiplicities (25 raised `NoConvergence` before).  Complex coefficients are
+  accepted.  `q` keeps its documented meaning (float64 cluster order).
+- `solve.rayleigh_polish`: `iters` is a hard cap on linear solves; the first
+  one or two steps keep the shift at `sigma`, Rayleigh steps that raise the
+  residual more than 2× are rejected, and a run that provably ends farther
+  from `sigma` than the certified distance warns.  Non-symmetric operators use
+  the two-sided quotient when an adjoint is available and warn instead of
+  silently returning `sigma` on pseudo-eigenvalues.  GOE seeds landing on a
+  non-nearest eigenvalue: 5 / 30 silent → 1 / 30, warned.
+- `solve.joint_diag`: stops after two stagnant sweeps; `RuntimeWarning` when
+  `max_iter` is exhausted while the rotations are still moving.
+- `cloud.cloud` validates `N`, `k`, `probes` ≥ 1 and finite input;
+  `Cloud.certify` adds two checks read off the stored k×k Hessenberg
+  projections (zero operator calls): a first-order error bound
+  κ_j·(ρ_j + ε‖H‖) against `tol` and half the Ritz gap, and invariance across
+  independent probes.  Kept far-from-spectrum nodes, 4 probes, tol 0.05:
+  Jordan₁₆ 60 → 0, Hatano–Nelson (g = 1) 155 → 0, triangular 70×70 171 → 0;
+  a normal control keeps 30 / 30 eigenvalues.
+- `free.rie_clean(loo=False)` and `free.rie_clean_additive` with `eta=None`
+  work in units of the spectrum's scale: f(cλ) = c·f(λ) to 1e-15 for
+  c ∈ [1e-8, 1e8] (values at unit scale move by 2–3 % for `loo=False`,
+  0.3–0.6 % additive; oracle error unchanged or lower).
+- `subordination.pastur` / `pastur_grid`: relative convergence test (identical
+  iteration counts for c·A, c = 1e-10 … 1e10) and early stop on stagnation
+  (a stalled real-axis point stops after ~450 iterations instead of 2000).
+- Lanczos / Arnoldi / `eigsh`: breakdown and convergence thresholds relative
+  to the operator's scale.  `of`, `apply`, `eigsh` and `of(deflate=…)` agree
+  to 3.5e-14 for c·A, c = 1e-15 … 1e13 (`of(1e-13·A)` returned 4 nodes
+  instead of 160).
+- `Spectral.of`, `apply`, `quadform`, `local_spectrum`, `local_density`,
+  `eigsh`: `ValueError` on non-finite operator output.  `Spectral.zoom` and
+  `reprobe` detect an operator mutated after `of` (e.g. `A *= 2` inside
+  `lambda v: A @ v`) from a fingerprint taken on the existing probe call.
+- `_krylov.eigsh` and `Spectral.of(deflate=K)` recover repeated eigenvalues
+  by deflated continuation from fresh probes: all 3 / 6 copies on I₃ ⊗ C₁₀₀
+  and I₆ ⊗ C₅₀₀, the start-vector blind zone ([8, 9, 10] → [10, 10, 10]), and
+  three exact zeros below a dense bulk; `k = 1` with a user `v0` orthogonal to
+  the extreme eigenvector.  Cost on a simple spectrum: eigsh(k=4) +10 %
+  operator calls.
+- `cost.mp_shrink` / `cost.mp_spikes` reject non-finite input before any
+  factorisation (one reduced check, on the input's device);
+  `mp_shrink(sigma=None)` on a single row or column raises instead of
+  returning zeros (one singular value carries no bulk to read σ from).
+- `cost.level_spacing_ratio`: the degeneracy cut `eps` is relative to the
+  spectrum's extent — ⟨r⟩ is invariant under λ → c·λ (NaN for c ≤ 1e-9 before).
+- `flow.shock_time` (caustic and grid reads): no absolute pads; exact law
+  t_c(c·A) = c²·t_c(A) for c ∈ [1e-12, 1e12] (grid: with t_max → c²·t_max,
+  eta → c·eta).
+- `lift.r_transform`: bracket and residual relative to the spectral scale,
+  R_{cA}(w) = c·R_A(c·w) (raised "out of achievable range" for c ≤ 1e-9);
+  `beta.beta_spectrum`: covariant support tolerance.
+- `defect.pseudospectrum_radius`: search box in units of the operator's RMS
+  size (radius was clipped by 99 % at c = 1e9); `defect._adjoint` test purely
+  relative; matrix-free `sigma_min` no longer pays for the multiplicity
+  check of `eigsh` (its start vector is random).
+- `_krylov.eigs_shift_invert`: relative orthogonality, restart and
+  convergence thresholds (eigenvalue error 3e-6 → 3e-13 at c = 1e-13).
+- `_krylov.minres` checks the true residual before reporting success, refines
+  when the recurrence under-estimated it, and returns `info = 2` at the
+  rounding floor (κ = 1e8: reported success at 14× the tolerance before).  New
+  optional keyword `atol=0.0`.
+- `of`, `Spectral.of`, `cloud`: arrays that are not 2-D square raise
+  `ValueError("expected a 2-D square matrix, got shape …")`.
+- `Spectral.density(eta=None)` (opt-in; the default stays `eta=0.1`) uses
+  0.1 × the measure's standard deviation — covariant under A → c·A.
+- `subordination.pastur_grid` iterates only unconverged points (compacted
+  active set): the relative test and stall rule cost nothing extra.
+
 ## [5.2.0] — 2026-12-05
 Three new spectral-algebra functions (batched, on the input's device), a
 memoised `mp_spikes`, and fixes to edge cases found in 5.1.  Local suite: 464

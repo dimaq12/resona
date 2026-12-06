@@ -128,9 +128,12 @@ def test_noiseless_low_rank_is_returned_exactly(mode):
 
 @pytest.mark.parametrize("shape", [(1, 40), (40, 1), (1, 1)])
 def test_degenerate_shapes(shape):
+    # one singular value carries no bulk: sigma must be given explicitly
     X = np.random.default_rng(10).standard_normal(shape)
     for mode in MODES:
-        out = cost.mp_shrink(X, mode)
+        with pytest.raises(ValueError, match="needs min"):
+            cost.mp_shrink(X, mode)
+        out = cost.mp_shrink(X, mode, sigma=0.5)
         assert out.shape == shape and np.all(np.isfinite(out))
 
 
