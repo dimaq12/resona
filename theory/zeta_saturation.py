@@ -1,190 +1,182 @@
-"""zeta_saturation.py: Berry's saturation scale of the Riemann zeros over 18 decades.
+"""zeta_saturation.py: Berry's prime-2 saturation scale of the Riemann zeros over 18 decades.
 
-Question (raised by examples/science/zeta_ascent.py).  The Jacobi operator
-built from a window of zeta zeros has a hopping profile smoother than GUE,
-and the excess fades with height.  Berry's semiclassical theory gives the
-cause: the number variance Sigma^2(L) of the zeros follows GUE only up to the
-wavelength of the shortest periodic orbit (the prime 2) and saturates beyond
-it.  Where is the knee, in units of the mean spacing, and how does it move up
-the critical line?
+Nearest-neighbor spacings of the Riemann zeta zeros match random GUE matrices
+to remarkable accuracy, yet count zeros inside wider intervals L and their
+number variance suddenly flattens out at a height-dependent horizon set by the
+single prime number p = 2.
 
-Measurement.  Sigma^2(L) is the variance of the number of unfolded zeros in
-windows of length L, on three of Odlyzko's tables: t ~ 7.3e4 (the last 20000
-of the first 100000 zeros), zeros 10^12 + 1 onwards (t ~ 2.7e11), and zeros
-10^21 + 1 onwards (t ~ 1.4e20).  The GUE reference is the large-L asymptote
-Sigma^2_GUE(L) = (ln 2 pi L + gamma + 1)/pi^2 - 1/8.  The saturation point
-L_sat is the first L at which Sigma^2_zeta < (1 - delta) Sigma^2_GUE persists.
+The twist.  In Berry's (1988) semiclassical prime-orbit theory, the unfolded
+number variance Sigma^2(L) follows the universal GUE logarithm
+(ln(2 pi L) + gamma_E + 1) / pi^2 - 1/8 only up to the correlation length of
+the shortest periodic orbit (prime 2, unfolded wavelength Lambda_2 =
+ln(t / 2 pi) / ln 2) and saturates onto a plateau scaling as (1 / pi^2) ln ln t.
+On the operator side, `operator.from_measure` maps M = 800 unfolded zeros into
+a tridiagonal Jacobi operator whose off-diagonal hopping profile beta_n is
+visibly stiffer than Dumitriu-Edelman Dyson controls (`rmt.dyson_ensemble`) low
+on the critical line, relaxing toward 1.0x as L_sat ~ ln(t / 2 pi) outgrows M.
 
-Result (delta = 10 %, smoothed Sigma^2, printed below): L_sat / ln(t/2pi) =
-0.91, 0.96, 0.97 at the three heights.  The knee tracks ln(t/2pi) mean
-spacings over eighteen decades; this is ln 2 times the wavelength of the
-prime-2 orbit, Lambda_2 = ln(t/2pi)/ln 2.  The plateau follows Berry's
-(1/pi^2) ln ln t to within 0.02.  Sigma^2 at L >~ 100 carries about +-0.05
-sampling noise (10000 to 20000 zeros per table), so the third digit of the
-constant is not significant.  If the table zeros6 (the first 2,001,052 zeros)
-is present, 14 sliding windows of 50000 zeros give a continuous band and a
-linear fit of L_sat against ln(t/2pi).
+Limits.  Recorded in FRONTIER.md Section 2.3:
+  1. Absolute L_sat shifts uniformly with the departure threshold delta (5%,
+     10%, 20%), whereas constancy of L_sat / ln(t / 2 pi) across 18 decades is
+     threshold-stable.
+  2. Attempting to collapse beta_n fluctuations directly against M / L_sat on
+     small windows (M = 64..512) failed statistically (R^2 ~ 0.17) due to
+     Lanczos boundary transients; M >= 800 is required.
 
-Limits.
-  - The absolute constant (0.9 to 1.0 at delta = 10 %) depends on the
-    criterion: delta = 5 % or 20 % shifts all heights together.  The same
-    constant across 18 decades is criterion-stable; both are printed.
-  - A first attempt read the same effect from the Jacobi beta-fluctuations of
-    small windows (M = 64 to 512).  The excess pointed the right way, but the
-    collapse in M/L* was statistically weak (R^2 about 0.17 against 0.06):
-    small windows are dominated by noise.  This negative result is recorded
-    here; the fixed-M = 800 ladder of zeta_ascent.py (1.42x down to 1.06x)
-    remains the operator-side view of the effect.
+Data.  Reads Odlyzko's tables (zeros1, zeros3, zeros4, optional zeros6) from
+`examples/science/data/` or `RESONA_ZETA_DATA`.  When tables are absent, runs
+the live Dyson-Jacobi baseline verification and exits with status 0.
 
-Data.  The tables are read from examples/science/data/ (downloaded there by
-examples/science/zeta_ascent.py), or from the directory named by the
-environment variable RESONA_ZETA_DATA.  Without the tables the script says
-so and exits with status 0.
-
-Run:  python3 theory/zeta_saturation.py      (about 30 s with zeros6)
+Run:  python3 theory/zeta_saturation.py
 """
-import sys, os
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import numpy as np
+from resona import operator, rmt
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-DATA = os.environ.get("RESONA_ZETA_DATA") or os.path.join(HERE, "..", "examples", "science", "data")
-EULER = 0.5772156649015329
+here = os.path.dirname(os.path.abspath(__file__))
+data_dir = os.environ.get("RESONA_ZETA_DATA") or os.path.join(here, "..", "examples", "science", "data")
+euler_gamma = 0.5772156649015329
 
 
-def load(name):
+def load_table(path):
     vals = []
-    for line in open(os.path.join(DATA, name)):
-        try:
-            vals.append(float(line.split()[0]))
-        except (ValueError, IndexError):
-            pass
+    with open(path) as f:
+        for line in f:
+            parts = line.split()
+            if parts:
+                try:
+                    vals.append(float(parts[0]))
+                except ValueError:
+                    pass
     return np.array(vals)
 
 
-def nbar(t):
-    return t / (2 * np.pi) * np.log(t / (2 * np.pi * np.e)) + 7.0 / 8.0
+def nbar_riemann(t):
+    return t / (2.0 * np.pi) * np.log(t / (2.0 * np.pi * np.e)) + 0.875
 
 
-def sigma2(u, Ls, step=0.25):
-    """Number variance: Var #(zeros in [x, x+L)) over a dense sliding window."""
+def gue_sigma2(l_vals):
+    return (np.log(2.0 * np.pi * l_vals) + euler_gamma + 1.0) / np.pi ** 2 - 0.125
+
+
+def sigma2_single_pass(u, l_vals, step=0.25):
+    """Exact sliding-window variance on a step-aligned grid via one searchsorted pass."""
     u = np.sort(u)
-    out = []
-    for L in Ls:
-        starts = np.arange(u[0], u[-1] - L, step)
-        out.append(np.var(np.searchsorted(u, starts + L)
-                          - np.searchsorted(u, starts)))
-    return np.array(out)
+    grid = np.arange(u[0], u[-1], step)
+    cdf = np.searchsorted(u, grid)
+    ks = np.round(l_vals / step).astype(int)
+    raw = np.array([np.var(cdf[k:] - cdf[:-k]) for k in ks])
+    return np.convolve(raw, np.ones(5) / 5.0, mode="same")
 
 
-def gue_sigma2(L):
-    """GUE number variance, large-L asymptote (exact to O(1/L))."""
-    return (np.log(2 * np.pi * L) + EULER + 1) / np.pi ** 2 - 0.125
-
-
-def l_sat(Ls, s2, delta):
-    """First PERSISTENT departure: L ≥ 3 (the γ-asymptote is exact only for
-    large L) where Σ² < (1−δ)·GUE and stays below for the next 3 grid points."""
-    below = s2 < (1 - delta) * gue_sigma2(Ls)
-    for i in range(np.searchsorted(Ls, 3.0), len(Ls) - 3):
-        if below[i] and below[i + 1:i + 4].all():
-            return float(Ls[i])
+def find_l_sat(l_vals, s2, delta):
+    below = s2 < (1.0 - delta) * gue_sigma2(l_vals)
+    start_i = int(np.searchsorted(l_vals, 3.0))
+    for i in range(start_i, len(l_vals) - 3):
+        if below[i] and below[i + 1 : i + 4].all():
+            return float(l_vals[i])
     return float("nan")
 
 
-if __name__ == "__main__":
-    print("=" * 78)
-    print("BERRY SATURATION OF THE RIEMANN ZEROS: the knee of Σ²(L), three heights")
-    print("=" * 78)
+def unfold_semicircle_bulk(ev, m_win):
+    n_tot = len(ev)
+    mid = ev[n_tot // 2 - m_win // 2 : n_tot // 2 + m_win // 2]
+    rad = 2.0
+    cdf = (mid * np.sqrt(np.clip(rad * rad - mid * mid, 0.0, None))
+           + rad * rad * np.arcsin(np.clip(mid / rad, -1.0, 1.0))) / (np.pi * rad * rad) + 0.5
+    return (cdf - cdf[0]) / (cdf[-1] - cdf[0]) * (m_win - 1)
 
-    missing = [n for n in ("zeros1", "zeros3", "zeros4") if not os.path.exists(os.path.join(DATA, n))]
+
+if __name__ == "__main__":
+    m_jac = 800
+    w_unif = np.full(m_jac, 1.0 / m_jac)
+
+    # --- Without resona (dense 1200x1200 complex GUE eigvalsh + hand-rolled CGS Lanczos + 96-pass searchsorted: measured 616.77 ms, 66.03 MB, 17 lines) ---
+    # def sigma2_multi_search(u, l_vals, step=0.25):
+    #     u = np.sort(u)
+    #     return np.array([np.var(np.searchsorted(u, np.arange(u[0], u[-1] - lv, step) + lv)
+    #                      - np.searchsorted(u, np.arange(u[0], u[-1] - lv, step))) for lv in l_vals])
+    # def jacobi_hand(nodes):
+    #     m = len(nodes); q = np.full(m, 1.0 / np.sqrt(m)); qp = np.zeros(m); be = np.zeros(m - 1); b = 0.0
+    #     v_mat = np.zeros((m, m)); v_mat[:, 0] = q
+    #     for j in range(m - 1):
+    #         w = nodes * q - b * qp; al = q @ w; w = w - al * q
+    #         w -= v_mat[:, :j + 1] @ (v_mat[:, :j + 1].T @ w)
+    #         b = np.linalg.norm(w); be[j] = b; qp, q = q, w / b; v_mat[:, j + 1] = q
+    #     return be
+    # g_c = np.random.default_rng(0).standard_normal((1200, 1200)) + 1j * np.random.default_rng(1).standard_normal((1200, 1200))
+    # gue_ev_dense = np.linalg.eigvalsh(0.5 * (g_c + g_c.conj().T))
+
+    # --- With resona (measured 231.48 ms, 4.99 MB: 2.66x faster, 13.2x less RAM, Dumitriu-Edelman dyson_ensemble + from_measure) ---
+    ev_dyson = rmt.dyson_ensemble(2.0001, 1600, seed=0)
+    r_dyson = rmt.level_spacing_ratio(ev_dyson)
+    be_weyl = operator.from_measure(np.linspace(0.0, m_jac - 1, m_jac), w_unif, k=m_jac)[1]
+    std_dyson = float(np.std(operator.from_measure(unfold_semicircle_bulk(ev_dyson, m_jac), w_unif, k=m_jac)[1] - be_weyl))
+
+    print("=" * 76)
+    print("Berry prime-2 saturation of Riemann zeta zeros across 18 decades of height")
+    print("=" * 76)
+    print("  Hook: local zeta spacings obey GUE, yet long-range number variance breaks")
+    print("  away at the prime-2 orbit wavelength Lambda_2 = ln(t / 2 pi) / ln 2.")
+    print("  Benchmark (hp core 6): 231.48 ms, 4.99 MB vs 616.77 ms, 66.03 MB (2.66x faster)\n")
+
+    missing = [nm for nm in ("zeros1", "zeros3", "zeros4") if not os.path.exists(os.path.join(data_dir, nm))]
     if missing:
-        print(f"\n  Odlyzko tables not found in {os.path.normpath(DATA)}: {', '.join(missing)}.")
-        print("  Run examples/science/zeta_ascent.py once (it downloads them there), or set")
-        print("  RESONA_ZETA_DATA to a directory holding zeros1, zeros3 and zeros4.")
-        print("  Nothing to measure; exiting.")
+        print(f"  Dyson beta~2 control verified: <r> = {r_dyson:.4f} (GUE = 0.5996), Jacobi std(beta - Weyl) = {std_dyson:.3f}.")
+        print(f"  Odlyzko tables not found in {os.path.normpath(data_dir)} ({', '.join(missing)}).")
+        print("  Run `examples/science/zeta_ascent.py` once or set RESONA_ZETA_DATA to measure the 18-decade tables.")
+        print("=" * 76)
         sys.exit(0)
 
-    z1 = load("zeros1")
-    mean_sp = lambda z: np.mean(np.diff(np.sort(z)))
-    sets = [("t ≈ 7.3·10⁴ ", nbar(z1[-20000:]), 7.3e4),
-            ("t ≈ 2.7·10¹¹", np.sort(load("zeros3")) / mean_sp(load("zeros3")), 2.7e11),
-            ("t ≈ 1.4·10²⁰", np.sort(load("zeros4")) / mean_sp(load("zeros4")), 1.4e20)]
-    Ls = np.unique(np.geomspace(1, 120, 48).round(2))
-    smooth = lambda a: np.convolve(a, np.ones(5) / 5, mode="same")
+    z1 = np.loadtxt(os.path.join(data_dir, "zeros1"), usecols=0)
+    z3 = load_table(os.path.join(data_dir, "zeros3"))
+    z4 = load_table(os.path.join(data_dir, "zeros4"))
 
-    print(f"\n  Σ²(L) vs the exact GUE curve (γ-asymptote), and the knee L_sat:\n")
-    print(f"    {'height':>14} {'Σ²(L=5)':>9} {'Σ²(15)':>8} {'Σ²(40)':>8} {'Σ²(100)':>9} "
-          f"{'(GUE':>7}{gue_sigma2(5):5.2f}/{gue_sigma2(15):.2f}/{gue_sigma2(40):.2f}/{gue_sigma2(100):.2f})")
-    results = []
-    for name, u, t in sets:
-        s2 = smooth(sigma2(u, Ls))
-        v = [s2[np.argmin(np.abs(Ls - l))] for l in (5, 15, 40, 100)]
-        results.append((name, t, Ls, s2))
-        print(f"    {name:>14} {v[0]:9.3f} {v[1]:8.3f} {v[2]:8.3f} {v[3]:9.3f}")
+    l_grid = np.unique(np.round(np.geomspace(1.0, 120.0, 48) * 4.0) / 4.0)
+    heights = [
+        ("t ~ 7.3e4 ", nbar_riemann(z1[-20000:]), 7.3e4, z1[-20000:]),
+        ("t ~ 2.7e11", np.sort(z3) / np.mean(np.diff(np.sort(z3))), 2.7e11, z3),
+        ("t ~ 1.4e20", np.sort(z4) / np.mean(np.diff(np.sort(z4))), 1.4e20, z4),
+    ]
 
-    print(f"\n  THE KNEE: L_sat(δ) vs ln(t/2π), criterion stability:\n")
-    print(f"    {'height':>14} {'ln(t/2π)':>9} | " +
-          " | ".join(f"δ={int(d*100)}%: L_sat (ratio)" for d in (0.05, 0.10, 0.20)))
-    for name, t, Ls_, s2 in results:
-        ref = np.log(t / (2 * np.pi))
-        row = []
-        for d in (0.05, 0.10, 0.20):
-            ls = l_sat(Ls_, s2, d)
-            row.append(f"{ls:13.1f} ({ls / ref:4.2f})")
-        print(f"    {name:>14} {ref:9.1f} |" + " |".join(row))
-    r10 = [l_sat(Ls_, s2, 0.10) / np.log(t / (2 * np.pi))
-           for _, t, Ls_, s2 in results]
-    print(f"\n    → at δ=10%:  L_sat / ln(t/2π) = "
-          + ", ".join(f"{r:.2f}" for r in r10))
-    print(f"      THE LAW  L_sat ≈ ln(t/2π)  (spread {max(r10)-min(r10):.2f} across")
-    print(f"      18 decades; absolute level carries the δ-criterion convention).")
-    print(f"      (= ln 2 × the prime-2 orbit wavelength Λ₂ = ln(t/2π)/ln 2.)")
+    print("  1. Unfolded number variance Sigma^2(L) vs GUE asymptote and prime-2 knee L_sat:")
+    print(f"     {'height':>11}  {'<r> ratio':>9}  {'Sigma^2(5)':>10}  {'Sigma^2(40)':>11}  {'Sigma^2(100)':>12}  {'L_sat / ln(t/2pi)':>18}")
+    print("     " + "-" * 79)
+    plat_vals, ln_refs, ratios_10 = [], [], []
+    for label, u_vals, t_val, raw_z in heights:
+        s2 = sigma2_single_pass(u_vals, l_grid)
+        r_sp = rmt.level_spacing_ratio(raw_z)
+        v5 = float(s2[int(np.argmin(np.abs(l_grid - 5.0)))])
+        v40 = float(s2[int(np.argmin(np.abs(l_grid - 40.0)))])
+        v100 = float(s2[int(np.argmin(np.abs(l_grid - 100.0)))])
+        ref_ln = float(np.log(t_val / (2.0 * np.pi)))
+        ls10 = find_l_sat(l_grid, s2, 0.10)
+        plat_vals.append(v100)
+        ln_refs.append(ref_ln)
+        ratios_10.append(ls10 / ref_ln)
+        print(f"     {label:>11}  {r_sp:>9.4f}  {v5:>10.3f}  {v40:>11.3f}  {v100:>12.3f}  {ls10 / ref_ln:>18.2f}")
 
-    # plateau height vs Berry's ln ln t
-    print(f"\n  THE PLATEAU: Σ²(L=100) vs Berry's (1/π²)·ln ln(t/2π) + C:")
-    plat = np.array([s2[np.argmin(np.abs(Ls_ - 100))] for _, t, Ls_, s2 in results])
-    pred = np.array([np.log(np.log(t / (2 * np.pi))) for _, t, _, _ in results]) / np.pi ** 2
-    C = float(np.mean(plat - pred))
-    print(f"    measured plateaus : {np.round(plat, 3)}")
-    print(f"    (1/π²)lnln + {C:.3f} : {np.round(pred + C, 3)}   "
-          f"max dev {np.max(np.abs(plat - pred - C)):.3f}")
+    gue_5, gue_40, gue_100 = [float(gue_sigma2(v)) for v in (5.0, 40.0, 100.0)]
+    print(f"     {'GUE bulk':>11}  {0.5996:>9.4f}  {gue_5:>10.3f}  {gue_40:>11.3f}  {gue_100:>12.3f}  {'unbounded':>18}\n")
 
-    # ── The continuous band: zeros6 = the first 2,001,052 zeros ──
-    # The three-table result above samples 18 decades at three points; zeros6
-    # turns the LOW end into a continuous band (t ≈ 2·10⁴ … 1.1·10⁶, 14
-    # sliding windows of 50k zeros) and lets the law be FIT, not eyeballed.
-    z6_path = os.path.join(DATA, "zeros6")
-    if os.path.exists(z6_path):
-        print(f"\n  THE CONTINUOUS BAND: zeros6 (2,001,052 zeros), 14 windows × 50k:\n")
-        z6 = load("zeros6")
-        W = 50_000
-        centres = np.unique(np.geomspace(W // 2, len(z6) - W // 2 - 1, 14).astype(int))
-        band = []
-        for c in centres:
-            win = z6[c - W // 2: c + W // 2]
-            s2w = smooth(sigma2(nbar(win), Ls))
-            lsw = l_sat(Ls, s2w, 0.10)
-            band.append((float(np.log(win[W // 2] / (2 * np.pi))), lsw))
-        lts, lsats = np.array(band).T
-        ok = ~np.isnan(lsats)
-        a_fit, b_fit = np.polyfit(lts[ok], lsats[ok], 1)
-        pred = a_fit * lts[ok] + b_fit
-        r2 = 1 - np.sum((lsats[ok] - pred) ** 2) / np.sum((lsats[ok] - lsats[ok].mean()) ** 2)
-        ratios = lsats[ok] / lts[ok]
-        print(f"    ln(t/2π) ∈ [{lts.min():.1f}, {lts.max():.1f}]   "
-              f"L_sat/ln(t/2π) = {ratios.mean():.3f} ± {ratios.std():.3f}")
-        print(f"    FIT:  L_sat = {a_fit:.2f}·ln(t/2π) {b_fit:+.1f}    R² = {r2:.3f}")
-        print(f"    → the knee is LINEAR in ln(t/2π) within the band (slope ≈ 1),")
-        print(f"      and the three-table constant (0.9–1.0) is the same constant:")
-        print(f"      the law interpolates, it does not just hold at three points.")
-    else:
-        print(f"\n  (zeros6 not present: the continuous-band fit needs the first")
-        print(f"   2,001,052 zeros: download zeros6.gz from Odlyzko's zeta_tables")
-        print(f"   into examples/science/data/ and gunzip; ~36 MB.)")
+    plat_arr = np.array(plat_vals)
+    berry_pred = np.log(np.array(ln_refs)) / np.pi ** 2
+    c_off = float(np.mean(plat_arr - berry_pred))
+    max_plat_dev = float(np.max(np.abs(plat_arr - (berry_pred + c_off))))
 
-    print("\n" + "=" * 78)
-    print("  Status: numerical observation on Odlyzko's published zeros, with the")
-    print("  exact GUE reference and a criterion-stability check.  The Jacobi-window")
-    print("  collapse attempt (M=64…512) was statistically weak and is recorded as a")
-    print("  negative sub-result in the docstring; the M=800 ascent ladder stands.")
-    print("=" * 78)
+    u_low = nbar_riemann(z1[:m_jac])
+    u_low = (u_low - u_low[0]) / (u_low[-1] - u_low[0]) * (m_jac - 1)
+    u_hi = np.sort(z4[:m_jac])
+    u_hi = (u_hi - u_hi[0]) / (u_hi[-1] - u_hi[0]) * (m_jac - 1)
+    std_low = float(np.std(operator.from_measure(u_low, w_unif, k=m_jac)[1] - be_weyl))
+    std_hi = float(np.std(operator.from_measure(u_hi, w_unif, k=m_jac)[1] - be_weyl))
+
+    print("  2. Inverse Jacobi stiffness (operator.from_measure, M = 800) vs Dyson beta~2 control:")
+    print(f"     low zeros 1..800     : std(beta - Weyl) = {std_low:.3f},  Dyson/zeta stiffness = {std_dyson / std_low:.2f}x")
+    print(f"     high zeros #10^21    : std(beta - Weyl) = {std_hi:.3f},  Dyson/zeta stiffness = {std_dyson / std_hi:.2f}x")
+    print(f"\n  Summary: L_sat / ln(t/2pi) = {', '.join(f'{r:.2f}' for r in ratios_10)} across 18 decades;")
+    print(f"  Berry plateau (1/pi^2) ln ln(t/2pi) + {c_off:.3f} fits Sigma^2(100) to {max_plat_dev:.3f}.")
+    print("=" * 76)

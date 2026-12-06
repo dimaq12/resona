@@ -144,6 +144,25 @@ active mode barycentres: [2. 5.] amplitudes: [0.002  0.0139]
 
 Both excited Fourier modes (`k = 2` and `k = 5`) are recovered cleanly from the solver's truncation error alone.
 
+When testing a general time-stepping routine `step(u, dt)` of nominal order `p`, checking three-grid convergence `log2(‖U_n - U_{2n}‖ / ‖U_{2n} - U_{4n}‖) ≈ p` alone cannot catch a bug that converges smoothly at order `p` to the *wrong* generator `L`. `defect.semigroup_certificate(step, u0, t, n_steps, *, nominal_order=1, rtol=0.1, safety=2.0, generator=None)` runs `n, 2n, 4n` steps and, when `generator=L` is given, extrapolates `(step(u0, h) - u0) / h - L u0` as `h -> 0` by Neville's tableau, classifying `'accept'`, `'roundoff'`, `'pre_asymptotic'`, `'unstable'`, or `'inconsistent'`:
+
+```python
+V_pot = 0.4 + 0.3 * np.cos(x_grid)
+L_gen = lambda u: np.fft.ifft(-lam_d * np.fft.fft(u)).real - V_pot * u
+step_good = lambda u, dt: np.exp(-0.5 * dt * V_pot) * np.fft.ifft(np.exp(-dt * lam_d) * np.fft.fft(np.exp(-0.5 * dt * V_pot) * u)).real
+step_wrong = lambda u, dt: np.exp(-0.25 * dt * V_pot) * np.fft.ifft(np.exp(-dt * lam_d) * np.fft.fft(np.exp(-0.25 * dt * V_pot) * u)).real
+
+sc_ok = defect.semigroup_certificate(step_good, u0_d, 1.0, 16, nominal_order=2, generator=L_gen)
+sc_bad = defect.semigroup_certificate(step_wrong, u0_d, 1.0, 16, nominal_order=2, generator=L_gen)
+print(f"good Strang: verdict={sc_ok.verdict} p_obs={sc_ok.p_obs:.3f} E_est={sc_ok.E_est:.2e}")
+print(f"wrong 0.5*V: verdict={sc_bad.verdict} p_obs={sc_bad.p_obs:.3f} cons_limit={sc_bad.consistency_limit:.3f}")
+```
+
+```text
+good Strang: verdict=accept p_obs=2.000 E_est=1.45e-06
+wrong 0.5*V: verdict=inconsistent p_obs=2.000 cons_limit=0.242
+```
+
 ## Pseudospectra and `smallest_singular_value`
 
 For non-normal operators (`A A* != A* A`, quantified matrix-free by `defect.normality_defect`), transient growth and `GMRES` convergence depend on the `ε`-pseudospectrum `Λ_ε(A) = {z : σ_min(A - z I) < ε}` rather than on eigenvalues alone:
@@ -210,5 +229,6 @@ Iterative routines hitting `max_iter` do not raise `ResonaError`; instead, check
 
 - Certified log-determinants and quadratic forms: [`examples/certified_logdet.py`](../examples/certified_logdet.py)
 - Generator symbols and dispersion from defects: [`examples/defect_spectroscopy.py`](../examples/defect_spectroscopy.py)
+- Lax-Richtmyer semigroup certificates and checkpointed Duhamel adjoints: [`examples/semigroup_cert_and_duhamel.py`](../examples/semigroup_cert_and_duhamel.py)
 - Pseudospectra and `GMRES` convergence: [`examples/spectral_phenomena/nonnormal_convergence.py`](../examples/spectral_phenomena/nonnormal_convergence.py)
 - Machine-precision eigenvalues and root clusters: [`examples/spectra_to_machine_precision.py`](../examples/spectra_to_machine_precision.py) and [`examples/wild/certifying_catastrophe.py`](../examples/wild/certifying_catastrophe.py)

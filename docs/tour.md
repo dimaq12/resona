@@ -2,9 +2,9 @@
 
 <p align="center"><img src="assets/tour-map.svg" alt="Guided tour across the resona subsystems" width="950"></p>
 
-Most numerical linear algebra libraries begin by asking you for the entries of an `N x N` matrix. When `N` is a hundred thousand (a graph Laplacian, a discretized partial differential equation, a neural-network Hessian, or a quantum spin chain), forming that matrix is already too expensive, and calling a dense eigensolver is out of the question.
+Ask a textbook linear algebra library for the log-determinant or extreme eigenvalues of a `100,000 x 100,000` operator and its first demand is `80 GB` of RAM just to store the entries, before `O(N^3)` factorization even starts. Yet across computational physics, inverse problems, and statistical learning, multiplying `v -> A @ v` remains cheap long after forming `A` is impossible: a graph Laplacian or PDE stencil is one sparse sweep, a neural-network Hessian is one backward pass, and a quantum spin chain is one bit-flip sum.
 
-`resona` works from a lighter contract: if you can multiply your operator by a vector, you can read its spectrum, evaluate matrix functions, bracket quadratic forms, compose operators, and diagnose numerical trouble. This eight-stop tour introduces each of the seven `resona 6.0.0` subsystems through short, runnable examples. Every block below shares one Python session and runs in about a second on a laptop.
+`resona` works from that minimal contract: if you can multiply your operator by a vector, you can read its global spectrum, trap quadratic forms inside deterministic brackets, predict the spectrum of `A + B` without forming their sum, strip finite-sample random-matrix noise, linearize nonlinear trajectories, and certify matrix factorizations or nonsmooth optima. This eight-stop tour walks through all seven `resona 6.0.0` subsystems in one shared Python session that runs in about a second on a laptop.
 
 ```python
 import numpy as np
@@ -19,9 +19,9 @@ rng = np.random.default_rng(7)
 
 ## Stop 1: Probing an operator from its `matvec`
 
-Suppose we have a positive-definite operator `A` of dimension `N = 200`, exposed only through a function `mv(v)` that returns `A @ v`. Calling `operator.probe` runs stochastic Lanczos quadrature: it applies `mv` along a small batch of random starting vectors and builds a quadrature approximation to the spectral measure of `A`.
+Factoring an `N x N` positive-definite operator by Cholesky just to obtain `log|A|` pays `O(N^2)` memory and `O(N^3)` arithmetic even when `A` is exposed only through a fast black-box function `mv(v)` returning `A @ v`. Stochastic Lanczos quadrature (`operator.probe`) skips matrix assembly altogether: it drives `mv` along a small batch of random starting vectors and compresses their Krylov recurrences into Gauss quadrature nodes and weights approximating the global spectral measure of `A`.
 
-Passing `certify=True` adds one extra Lanczos pass to attach a `KrylovCert`, which checks the Frobenius-Paige residual of the three-term recurrence and measures any loss of orthogonality.
+Finite-precision Lanczos carries a classic trap, however: rounding can silently erode basis orthogonality and clone duplicate Ritz values. Passing `certify=True` adds one extra Lanczos pass to attach a `KrylovCert`, auditing both the Frobenius-Paige three-term recurrence residual and exact basis orthogonality loss.
 
 ```python
 N = 200
@@ -50,9 +50,9 @@ From one `HermitianSpectrum` object you can evaluate any smooth spectral trace (
 
 ## Stop 2: Certified quadratic forms and operator functions
 
-Often we do not need the full trace of `f(A)`, only its action on a single vector `b`: either the scalar quadratic form `bᵀ f(A) b` (for example, a Gaussian-process posterior variance `bᵀ A⁻¹ b`) or the vector `f(A) b` (solving `A x = b`, diffusing heat `exp(-t A) b`, or evolving a quantum state `exp(-i t H) b`).
+Inverting an `N x N` matrix just to read one Gaussian-process predictive variance `b^T A^{-1} b`, or calling dense `expm(-t A)` just to diffuse a single initial state `b`, burns `O(N^3)` flops to answer a single-vector question, while stopping an iterative solver early usually leaves an unknown truncation error.
 
-For functions whose derivatives have known sign (`"inv"`, `"log"`, `"sqrt"`, `"exp"`), Golub-Meurant quadrature pairs standard Gauss nodes with Gauss-Radau nodes pinned at a known lower bound of the spectrum. Because `operator.quadform` uses `b` directly without random probes, `certified=True` returns a deterministic interval `[lo, hi]` guaranteed to contain `bᵀ f(A) b` in exact arithmetic. Meanwhile, `operator.apply` evaluates `f(A) b` on the Krylov subspace directly.
+For functions whose derivatives keep a fixed sign across the spectrum (`"inv"`, `"log"`, `"sqrt"`, `"exp"`), Golub-Meurant quadrature pairs interior Gauss nodes with Gauss-Radau nodes pinned at a known spectral lower bound. Because `operator.quadform` starts its Lanczos chain directly at `b` with zero random sampling, `certified=True` encloses `b^T f(A) b` inside a deterministic `[lo, hi]` bracket guaranteed to hold in exact arithmetic, while `operator.apply` evaluates `f(A) b` directly on the small Krylov subspace.
 
 ```python
 b = rng.standard_normal(N)
@@ -71,15 +71,15 @@ bracket=[148.14948703, 148.14948710]  contains_exact=True
 solve_residual=2.5e-15  diffused_norm=9.488
 ```
 
-Sixteen Lanczos steps pin down `bᵀ A⁻¹ b` to seven decimal places, and 48 steps solve `A x = b` to machine precision. More details are in [precision-and-defects](precision-and-defects.md) and [solving-and-evolving](solving-and-evolving.md).
+Sixteen Lanczos steps pin down `b^T A^{-1} b` to seven decimal places, and 48 steps solve `A x = b` to machine precision. More details are in [precision-and-defects](precision-and-defects.md) and [solving-and-evolving](solving-and-evolving.md).
 
 ---
 
 ## Stop 3: Composing spectra with free probability
 
-Suppose you know the spectra of two operators `A` and `B`, measured separately, and want the spectrum of `A + B`. If their eigenbases are in generic relative position (asymptotically free, as happens when `B` is rotated by a random orthogonal matrix), Voiculescu's free additive convolution `free.boxplus` predicts the moments of `A + B` from the individual spectral measures alone, without ever applying `A + B` jointly.
+Knowing every eigenvalue of `A` and every eigenvalue of `B` separately does not determine the spectrum of `A + B`: depending on how their eigenvectors align, the sum's eigenvalues can roam across the entire Horn polytope. Yet in high dimensions, when `A` and `B` sit in generic relative position (asymptotically free, as when `B` is rotated by a random orthogonal matrix), Voiculescu's free additive convolution `free.boxplus` predicts the moments of `A + B` analytically from the two separate spectral measures without ever forming or applying `A + B`.
 
-Because freeness is a strong geometric assumption rather than an automatic property, `free.freeness_defect` tests it from matrix-vector products by estimating the alternating centered trace `|τ(Å B̊ Å B̊)|`. Within the same subsystem, `free.caustic_time` solves Biane's algebraic equation for the exact variance `t_c` at which two separated spectral bands merge under semicircular disorder (`A + sqrt(t) W`).
+Because freeness is a testable geometric property rather than an automatic guarantee, `free.freeness_defect` audits it directly from matrix-vector products via the alternating centered trace. In the same subsystem, `free.caustic_time` solves Biane's exact algebraic equation for the critical disorder variance `t_c` at which two separated spectral bands collide and merge under semicircular noise `A + sqrt(t) W`.
 
 ```python
 Q, _ = np.linalg.qr(rng.standard_normal((N, N)))
@@ -103,15 +103,15 @@ boxplus moments: [1.48  3.173 8.354] true: [1.491 3.291 9.079]
 defect(A, B)=5.5e-03  defect(A, A^2)=63.3  caustic_t=1.098373
 ```
 
-`A` and `B` have a near-zero freeness defect (`5.5e-3`), so `boxplus` tracks the true moments closely; `A` and `A²` share an eigenbasis, and `freeness_defect` immediately flags them (`63.3`). See [composing-operators](composing-operators.md).
+`A` and `B` have a near-zero freeness defect (`5.5e-3`), so `boxplus` tracks the true moments closely; `A` and `A^2` share an eigenbasis, and `freeness_defect` immediately flags them (`63.3`). See [composing-operators](composing-operators.md).
 
 ---
 
 ## Stop 4: Separating signal from finite-sample noise
 
-When you form a sample covariance `C = Rᵀ R / T` from `T = 200` observations of `p = 80` variables, finite-sample fluctuations spread a unit-variance bulk across the Marchenko-Pastur interval `[(1 - sqrt(p/T))², (1 + sqrt(p/T))²]` and severely bias `C⁻¹`.
+Estimate an `80 x 80` sample covariance `C = R^T R / T` from `T = 200` observations and finite-sample fluctuations smear a unit-variance floor across the wide Marchenko-Pastur interval `[(1 - sqrt(p/T))^2, (1 + sqrt(p/T))^2]`, crushing the smallest sample eigenvalues toward zero so `np.linalg.inv(C)` blows the precision matrix error past `140%`.
 
-`rmt.spikes` fits the noise floor and counts how many singular values of `R` clear the Baik-Ben Arous-Peche threshold. `rmt.clean_covariance` applies the leave-one-out rotation-invariant estimator to shrink noisy bulk eigenvalues while preserving genuine spikes; passing `inverse=True` returns a cleaned precision matrix that avoids the eigenvalue blow-up of naive matrix inversion.
+`rmt.spikes` fits the bulk noise floor and counts how many singular values of `R` clear the Baik-Ben Arous-Peche transition threshold. Then `rmt.clean_covariance` applies the Bun-Bouchaud-Potters leave-one-out rotation-invariant Stieltjes estimator to shrink noisy bulk eigenvalues while preserving genuine factor spikes; passing `inverse=True` returns a debiased precision matrix directly.
 
 ```python
 p, T = 80, 200
@@ -139,9 +139,9 @@ All three planted factors (`25, 12, 6`) stand clear of the bulk edge at `2.53`, 
 
 ## Stop 5: Certified matrix factorizations and subspace geometry
 
-Standard library routines ask you to trust their output blindly. In `resona.algebra`, factorizations carry fast, independently verifiable certificates.
+Checking a polar decomposition `M = Q P` by verifying `||M - Q P|| ~ 0` and `Q^H Q = I` misses a critical failure mode: flipping an eigenvalue sign inside both `Q` and `P` leaves `Q P = M` exact while quietly making `P` indefinite, and checking `eigvalsh(P)` deterministically costs `O(n^3)`.
 
-`algebra.polar(M)` factors `M = Q P` into an isometric polar factor `Q` and a positive semidefinite factor `P`. Checking `‖M - Q P‖` alone cannot catch a sign flip that makes `P` indefinite, so `PolarResult` exposes an eigensystem witness `(V, s)` for `P = V diag(s) Vᴴ` and verifies `s >= 0`, `Vᴴ V = I`, and `M (V r) = Q (V (s * r))` on 30 random Freivalds probes. Similarly, `algebra.joint_diag` finds an orthogonal or unitary basis that approximately diagonalizes a family of commuting operators and certifies stationarity and orthogonality.
+In `resona.algebra`, factorizations carry fast `O(m n)` randomized certificates that close that loophole. `algebra.polar(M)` exposes an eigensystem witness `(V, s)` for `P = V diag(s) V^H` and verifies `s >= 0`, `V^H V = I`, and `M (V r) = Q (V (s * r))` across 30 random Freivalds probes. Similarly, `algebra.joint_diag` finds an orthogonal or unitary basis that simultaneously diagonalizes a commuting operator family and certifies orthogonality, Jacobi stationarity, and off-diagonal residual bounds.
 
 ```python
 M5 = rng.standard_normal((60, 40))
@@ -164,11 +164,11 @@ joint_diag: off_F=5.9e-15  converged=True  accept=True
 
 ## Stop 6: Learning linear dynamics from nonlinear data
 
-Nonlinear or affine evolution laws become tractable when expressed in coordinates where the propagator is linear. `resona.dynamics` provides three complementary tools:
+Standard data-driven modal decompositions stumble on three everyday dynamical features: a nonzero equilibrium offset `w*` injects a fake unit eigenvalue `1.0` into raw Dynamic Mode Decomposition; a translating soliton forces stationary Proper Orthogonal Decomposition (`POD`) into dozens of modes; and sorting eigenvalues by value along a parameter sweep swaps branch identities at every level crossing. `resona.dynamics` resolves each bottleneck in its natural coordinates:
 
-1. `dynamics.koopman` fits a reduced linear operator to trajectory snapshots. With `affine=True` (the default), it works on state increments so a nonzero equilibrium `w*` does not masquerade as an unstable mode, and decides discrete-time stability via an exact rational Schur-Cohn test.
-2. `dynamics.reduced_order_model` decomposes space-time fields into Fourier modulus and unwrapped phase, compressing translating solitons to rank 2 where standard proper orthogonal decomposition (`POD`) requires dozens of modes.
-3. `dynamics.track_branches` follows eigenvalues of `A(k) = A0 + Σ k_j B_j` along a parameter path by eigenvector continuation, keeping branch labels consistent right through exact crossings.
+1. `dynamics.koopman` fits a reduced linear propagator on state increments (`affine=True` by default) so a nonzero equilibrium `w*` never masquerades as a marginal mode, and decides discrete-time stability in exact rational arithmetic via a Schur-Cohn test.
+2. `dynamics.reduced_order_model` lifts space-time fields into Fourier modulus and unwrapped phase, compressing translating waves to rank 2 where stationary `POD` needs dozens of modes.
+3. `dynamics.track_branches` continues eigenpairs of `A(k) = A0 + sum_j k_j B_j` along a parameter path by maximal eigenvector overlap, keeping branch labels intact right through exact crossings.
 
 ```python
 d = 20
@@ -205,10 +205,10 @@ Notice the last line: naive eigenvalue sorting would report `[-1., 1.]` at both 
 
 ## Stop 7: Pseudospectra and discretization defects
 
-Numerical errors carry geometric structure when you measure them directly instead of ignoring them:
+Perturb a `3 x 3` nilpotent Jordan block `J` by `epsilon = 1e-6` and its triple eigenvalue at `0` explodes onto a complex ring of radius `epsilon^(1/3) = 0.01`, ten thousand times wider than the perturbation itself. `resona.defect` treats both non-normal sensitivity and solver truncation error as structured geometric observables rather than nuisance noise:
 
-- For a non-normal matrix such as a `3 x 3` Jordan block `J` with eigenvalue `0`, perturbations of size `ε = 1e-6` move eigenvalues onto a disk of radius `ε^(1/3) = 0.01`. `defect.pseudospectral_radius` measures this pseudospectral bloom directly from singular values of `J - z I`.
-- When a quadrature rule or PDE solver runs at grid sizes `n` and `2n`, `defect.discretization_defect(P_n, P_2n)` isolates the leading asymptotic error term, and `defect.richardson_extrapolate` cancels it to boost accuracy by orders of magnitude.
+- On non-normal operators, `defect.pseudospectral_radius` tracks this `epsilon`-pseudospectral bloom directly from the smallest singular values of `J - z I`.
+- Across coarse solver runs at steps `n` and `2n`, `defect.discretization_defect(P_n, P_2n)` isolates the leading asymptotic error term so `defect.richardson_extrapolate` can cancel it and jump several orders of magnitude in accuracy.
 
 ```python
 J = np.diag([1.0, 1.0], 1)
@@ -232,11 +232,11 @@ defect=4.19e-04  raw_err=1.40e-04 -> richardson_err=9.10e-09
 
 ## Stop 8: Eigenvalue polishing, exact polynomial roots, and nonsmooth ravines
 
-Our final stop visits `resona.solve` for problems where standard double-precision solvers lose digits or stall on kinks:
+Double-precision arithmetic and smooth quasi-Newton solvers hit sharp walls on three classic problems: stochastic Lanczos traces resolve individual eigenvalues to only a few digits, `numpy.roots` loses binary64 precision inside tightly clustered polynomial roots, and `L-BFGS-B` stalls the moment an iterate crosses a sharp `L_1` kink. Our final stop visits `resona.solve`, which pairs each pathology with the right mathematical engine:
 
-1. `solve.rayleigh_polish` refines an approximate Ritz value from Stop 1 to machine precision in a handful of Rayleigh-quotient iterations.
-2. `solve.polynomial_roots_exact` takes exact rational coefficients (`Fraction` or `int`), detects root clusters of order `q`, escalates internal decimal precision to `dps`, and certifies real roots with Sturm sequences and Krawczyk intervals.
-3. `solve.nonsmooth_ravine` minimizes nonsmooth objectives with sharp V-shaped valleys via a limited-memory space-dilation (`L-Shor`) metric.
+1. `solve.rayleigh_polish` refines a coarse Ritz value from Stop 1 to machine precision in a few cubically convergent Rayleigh-quotient solves.
+2. `solve.polynomial_roots_exact` accepts exact `int` or `Fraction` coefficients, detects root cluster order `q`, escalates internal working precision to `dps` digits, and encloses real roots inside certified Sturm and Krawczyk intervals.
+3. `solve.nonsmooth_ravine` glides down sharp V-shaped valleys via Shor's limited-memory space-dilation (`L-Shor`) metric where smooth line searches jam.
 
 ```python
 ev_A = np.linalg.eigvalsh(A)

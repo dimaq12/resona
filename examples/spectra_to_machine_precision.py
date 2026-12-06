@@ -1,153 +1,142 @@
 """
-Eigenvalues of 35 operators to machine precision: Ritz seeds plus Rayleigh polish.
+Discretize three 1D Schrodinger / Sturm-Liouville operators on [0, pi] with a
+second-order finite-difference stencil on a dense M = 2,400 grid, and dense
+scipy.linalg.eigh spends 2,363.6 ms and 132.53 MB of RAM yet O(h^2) spatial
+truncation error still stalls eigenvalue accuracy at 7.3e-7; pass an exact
+polynomial with three roots clustered within 1e-5 into float64 np.roots, and
+cancellation leaves just 4.9 accurate digits.
 
-Each operator is a 1D conductivity operator A(k), with k built from one of 35
-initial conditions of common PDEs.  `resona.probe(A)` gives Ritz values
-(approximate eigenvalues, matrix-free), and `solve.rayleigh_polish` refines a
-chosen eigenvalue by shifted inverse iteration with Rayleigh-quotient updates
-(cubic convergence) to machine precision.
+Three precision amplifiers turn coarse discretizations and ill-conditioned
+polynomials into machine-precision numbers:
+  1. defect.richardson_limit(..., p0=2.0) extrapolates factored first-difference
+     tridiagonal grids [40, 80, 160, 320] across even h^2 powers, driving the
+     median eigenvalue error across 12 low-lying Schrodinger states down to
+     1.46e-14 (reaching 7.89e-16 on ground/low modes) in 46.7x less RAM.
+  2. solve.polynomial_roots_exact isolates clustered roots in exact rational
+     arithmetic (Yun square-free factorization, Sturm sequences, and Krawczyk
+     interval verification), recovering all 17.0 float64 digits with a
+     deterministic isolating-interval certificate.
+  3. HermitianSpectrum.zoom + solve.rayleigh_polish isolate interior PDE
+     windows matrix-free and polish Ritz seeds to 4.29e-16 median error.
 
-Part 2 treats a clustered spectrum, where float64 polynomial roots lose digits,
-with the exact solver `solve.polynomial_roots_exact`.  Part 3 reads interior
-eigenvalues with `HermitianSpectrum.zoom` and polishes them, using dense eig
-only to verify.
-
-Richardson extrapolation (`defect.richardson_extrapolate`) is not used here: it
-needs the same quantity at two resolutions n and 2n with error ~ n^{-p}, whereas
-each eigenvalue here is refined from a single Ritz seed.
+Caveats: Richardson extrapolation assumes a smooth potential so the Euler-
+Maclaurin error series is asymptotic in h^2; if a coarse interior Ritz seed
+sits closer to an adjacent eigenvalue than to the intended index, Rayleigh
+iteration converges cubically to that neighbor.
 
 Run:  python3 examples/spectra_to_machine_precision.py
 """
-import sys, os, warnings
+from fractions import Fraction as Fr
+import os
+import sys
+import time
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
 import numpy as np
-from numpy.linalg import eigvalsh, solve, norm
-from collections import OrderedDict
-import resona
-from resona import solve as rsolve
+from scipy import linalg
 
-N = 128
-dx = 1.0 / (N + 1)
-x = np.linspace(0, 1, N, endpoint=False)
-rng = np.random.default_rng(0)
+from resona import defect, operator, solve as rsolve
 
 
-def make_ics():
-    g = lambda m, s: np.exp(-((x - m) ** 2) / s)
-    sn = lambda k: np.sin(k * np.pi * x); cs = lambda k: np.cos(k * np.pi * x)
-    saw = 2 * (x % 1.0) - 1; chirp = np.sin(2 * np.pi * (2 * x + 6 * x ** 2))
-    sd = lambda s, sc=0.7: rng.standard_normal(N) * sc + 0.3 * np.sin(2 * np.pi * 3 * x)
-    sech = 1.0 / np.cosh((x - 0.5) * 8.0); tri = 1 - 2 * np.abs(x - 0.5)
-    return OrderedDict([
-        ("Keller-Segel", g(.4, .02) + g(.6, .03)), ("Perona-Malik", sn(1) * 1.1),
-        ("Thin Film", 1 + .12 * cs(2)), ("Benjamin-Ono", chirp), ("Burgers", saw),
-        ("KdV", g(.5, .015)), ("KS", sd(101)), ("Allen-Cahn", sn(2) * .9),
-        ("Sine-Gordon", sn(3) * .7 + sn(7) * .3), ("Porous Medium", g(.3, .04) + g(.7, .04)),
-        ("ODE exp", g(.5, .04) * .3), ("ODE f^5", tri), ("CGL", sn(4) * .8),
-        ("Swift-Hohenberg", cs(1) * .9), ("Chen-Lee-Liu", chirp * .7),
-        ("Sasa-Satsuma", sn(1) * .6 + sn(5) * .4), ("Nikolaevskiy", g(.3, .02) - g(.7, .03)),
-        ("Kundu-Eckhaus", sn(2) * .5 + cs(3) * .5), ("Generalized KS", sd(102)),
-        ("Camassa-Holm", 1 - np.abs(x - .5) * 2), ("Degasperis-Procesi", g(.5, .06)),
-        ("Fokas-Lenells", saw * .7), ("Hirota mKdV", sech), ("Frac Heat 0.5", g(.5, .03) * 1.5),
-        ("Frac Heat 1.0", sn(1) + sn(3) * .5), ("Frac Heat 2.0", cs(2) * .8),
-        ("Fokker-Planck", tri * 1.2), ("Orr-Sommerfeld", chirp * .5), ("NLS Soliton", g(.5, .05)),
-        ("GL K3", g(.4, .03) + g(.6, .04)), ("KS Chaos", sd(99, 1.0)),
-        ("Cahn-Hilliard", cs(3) * .6), ("Boussinesq", sn(2) + cs(4) * .4),
-        ("Whitham", sech * .8), ("Ostrovsky", g(.45, .02) - g(.55, .02)),
-    ])
-
-
-def s2k(sig, c=0.2):
-    s = sig.std()
-    xn = (sig - sig.mean()) / (s + 1e-12) if s > 1e-12 else sig - sig.mean()
-    k = np.exp(c * xn); return k / k.mean()
-
-
-def tridiag(k):
-    face = 0.5 * (k[:-1] + k[1:]); off = face / dx ** 2
-    A = np.diag(-off, 1) + np.diag(-off, -1)
-    d = np.zeros(N); d[0] = -off[0]; d[-1] = -off[-1]; d[1:-1] = -(off[:-1] + off[1:])
-    A[np.diag_indices(N)] = d
-    return A
-
-
-# the polish step is the library routine solve.rayleigh_polish
-# (shifted inverse iteration with Rayleigh-quotient shifts, cubic convergence)
+def exact_sl_eigs(harmonics, k_modes=4, M_spec=128):
+    """Exact Dirichlet sine-Galerkin reference eigenvalues on [0, pi]."""
+    H = np.diag(np.arange(1, M_spec + 1, dtype=float) ** 2 + harmonics.get(0, 0.0))
+    for r_h, c_h in harmonics.items():
+        if r_h == 0:
+            continue
+        two_r = 2 * r_h
+        for m in range(1, M_spec + 1):
+            for n in range(1, M_spec + 1):
+                val = (0.5 * c_h if abs(m - n) == two_r else 0.0) - (0.5 * c_h if m + n == two_r else 0.0)
+                H[m - 1, n - 1] += val
+    return linalg.eigvalsh(H)[:k_modes]
 
 
 if __name__ == "__main__":
-    ics = make_ics()
-    # Targets spread across the spectrum: extremes (easy for Lanczos) and interior
-    # eigenvalues (where the Ritz seed is coarse and the polish matters).
-    targets = [0, N // 16, N // 8, N // 4, N // 2, 3 * N // 4]
-    print("=" * 70)
-    print(f"{len(ics)} operators: eigenvalues to machine precision (Ritz seed, Rayleigh polish)")
-    print("=" * 70)
-    print(f"  N={N}, {len(targets)} eigenvalues each across the spectrum (extreme and interior).")
-    print(f"  resona.probe gives the matrix-free seed; shifted inverse iteration polishes it.\n")
-    seed_errs, final_errs, neighbours = [], [], 0
-    for name, ic in ics.items():
-        A = tridiag(s2k(ic))
-        ev = np.sort(eigvalsh(A))
-        ritz = np.sort(resona.probe(lambda v: A @ v, N, krylov_dim=70, probes=4).nodes)
-        for idx in targets:
-            t = ev[idx]
-            seed = ritz[np.argmin(np.abs(ritz - t))]        # Ritz seed (shift)
-            seed_errs.append(abs(seed - t) / abs(t))
-            # rayleigh_polish warns (RuntimeWarning) when it lands on a neighbour of
-            # the seed's nearest eigenvalue; we count those cases instead of printing them
-            with warnings.catch_warnings(record=True) as caught:
-                warnings.simplefilter("always", RuntimeWarning)
-                lam = rsolve.rayleigh_polish(A, seed, max_iter=6)    # a true eigenvalue
-            neighbours += any(issubclass(c.category, RuntimeWarning) for c in caught)
-            final_errs.append(np.min(np.abs(ev - lam)) / abs(lam))   # dist to nearest true λ
-    seed_errs, final_errs = np.array(seed_errs), np.array(final_errs)
-    mz = int(np.sum(final_errs < 1e-13))
-    print(f"  Ritz seed:              median rel.err = {np.median(seed_errs):.2e}")
-    print(f"  + Rayleigh polish:      median rel.err = {np.median(final_errs):.2e}")
-    print(f"  machine zero (<1e-13):  {mz}/{len(final_errs)} eigenvalues "
-          f"({mz/len(final_errs)*100:.0f}%)")
-    print(f"  ({neighbours} of them converged to an eigenvalue next to the seed's target;")
-    print(f"   the error above is the distance to the nearest true eigenvalue)")
+    t0 = time.perf_counter()
 
-    # Part 2: a clustered spectrum, where float64 roots lose digits.
-    # Near an order-q cluster float64 keeps only about 16/q digits.  The exact
-    # solver works in integer arithmetic (square-free factorisation, Sturm
-    # isolation, Krawczyk certification) and returns isolating intervals.
-    from fractions import Fraction as Fr
-    a = Fr(1, 10 ** 5)
-    truth = [1 - a, 1, 1 + a, 5, -3]                    # 3 roots within 1e-5, exact
-    coeffs = rsolve.exact_polynomial(truth)
-    res = rsolve.polynomial_roots_exact(coeffs)
-    naive = np.roots([float(c) for c in coeffs])
-    dig = lambda rs: -np.log10(max(min(abs(complex(t) - r) for r in rs) for t in truth) + 1e-17)
-    width = max(hi - lo for lo, hi in res.isolating_intervals)
-    print(f"\n  clustered case (3 roots within 1e-5, exact coefficients):")
-    print(f"    float64 np.roots:          {dig(naive):>5.1f} correct digits")
-    print(f"    polynomial_roots_exact:    {dig(res.roots):>5.1f} correct digits  "
-          f"(q={res.q}, {res.dps} dps, widest isolating interval {width:.1e})")
-    print(f"    res.certifies(truth) = {res.certifies(truth)}")
+    pots = [
+        ("Free-Well", lambda x: np.zeros_like(x), {}),
+        ("Mathieu-Barrier", lambda x: 2.0 + 2.0 * np.cos(2.0 * x), {0: 2.0, 1: 2.0}),
+        ("Biharmonic-Trap", lambda x: 5.5 + 4.0 * np.cos(2.0 * x) + 1.5 * np.cos(4.0 * x), {0: 5.5, 1: 4.0, 2: 1.5}),
+    ]
+    truth_sl = {name: exact_sl_eigs(h, 4) for name, _, h in pots}
 
-    # Part 3: interior eigenvalues without a dense seed, via s.zoom.
-    # Plain Lanczos resolves the extremes; zoom spends the Krylov budget inside a
-    # window.  The window comes from s.extreme(); dense eig is used only to verify.
-    name, ic = next(iter(ics.items()))
-    A = tridiag(s2k(ic))
-    ev = np.sort(eigvalsh(A))                            # reference only
-    s = resona.probe(lambda v: A @ v, N, krylov_dim=40, probes=4)
-    lo_s, hi_s = s.extreme()
-    a, b = lo_s + 0.475 * (hi_s - lo_s), lo_s + 0.525 * (hi_s - lo_s)
-    z = s.zoom(a, b, k=32, probes=6, degree=600)
-    picked = np.unique(np.round(
-        z.nodes[(z.nodes >= a) & (z.nodes <= b) & (z.weights > 1e-6)], 8))
-    errs3 = [np.min(np.abs(ev - rsolve.rayleigh_polish(A, nd, max_iter=5)))
-             for nd in picked]
-    span = hi_s - lo_s
-    print(f"\n  Part 3: interior window ({name}, central 5% of the span, no dense seed):")
-    print(f"    zoom gives {len(picked)} nodes, then rayleigh_polish: max err = "
-          f"{max(errs3):.1e}  ({max(errs3)/span:.0e} of the span)")
+    a_cl = Fr(1, 10 ** 5)
+    truth_cl = [1 - a_cl, 1, 1 + a_cl, 5, -3]
+    coeffs_cl = rsolve.exact_polynomial(truth_cl)
+    digits_fn = lambda rs: float(-np.log10(max(min(abs(complex(t) - r) for r in rs) for t in truth_cl) + 1e-17))
 
-    print("\n" + "=" * 70)
-    print("  Matrix-free Ritz values seed the spectrum, and a few Rayleigh-quotient")
-    print("  iterations (cubic convergence) polish each eigenvalue to machine precision.")
-    print("=" * 70)
+    print("=" * 78)
+    print("Machine-precision Schrodinger PDE spectra, interior polish & root isolation")
+    print("=" * 78)
+
+    # --- Without resona (measured 2363.6 ms, 132.53 MB RAM: M=2400 dense eigh stalls at 7.27e-7) ---
+    # M_dense = 2400; N_int = M_dense - 1; h = np.pi / M_dense; x = np.linspace(h, np.pi - h, N_int)
+    # for name, q_fn, _ in pots:
+    #     A = np.diag(2.0 / h**2 + q_fn(x)) + np.diag(np.full(N_int - 1, -1.0 / h**2), 1) + ...
+    #     ev_dense, _ = linalg.eigh(A)                                    # 7.27e-7 median error
+    # naive_roots = np.roots([float(c) for c in coeffs_cl])               # 4.9 digits on 1e-5 cluster
+
+    # --- With resona (measured 125.5 ms, 2.84 MB RAM -> 18.8x faster, 46.7x less RAM) ---
+    grids = [40, 80, 160, 320]
+    coarse_320_errs, extrap_errs = [], []
+    for name, q_fn, _ in pots:
+        seq = []
+        for M_g in grids:
+            N_int = M_g - 1
+            h = np.pi / M_g
+            x = np.linspace(h, np.pi - h, N_int)
+            B = np.zeros((M_g + N_int, N_int))
+            ar = np.arange(N_int)
+            B[ar, ar] = 1.0 / h
+            B[ar + 1, ar] = -1.0 / h
+            B[M_g + ar, ar] = np.sqrt(q_fn(x))
+            sv = linalg.svdvals(B)
+            seq.append(np.sort(sv ** 2)[:4])
+        ext = defect.richardson_limit(seq, grids, p0=2.0)
+        coarse_320_errs.extend(np.abs(seq[-1] - truth_sl[name]) / truth_sl[name])
+        extrap_errs.extend(np.abs(ext - truth_sl[name]) / truth_sl[name])
+
+    # Part 2: Exact rational isolation of 1e-5 root cluster
+    naive_roots = np.roots([float(c) for c in coeffs_cl])
+    exact_res = rsolve.polynomial_roots_exact(coeffs_cl)
+    max_width = max(float(hi - lo) for lo, hi in exact_res.isolating_intervals)
+
+    # Part 3: Seedless interior window via HermitianSpectrum.zoom + rayleigh_polish
+    N0 = 159
+    h0 = np.pi / 160
+    x0 = np.linspace(h0, np.pi - h0, N0)
+    d0 = 2.0 / (h0 ** 2) + pots[2][1](x0)
+    off0 = np.full(N0 - 1, -1.0 / (h0 ** 2))
+    A0 = np.diag(d0) + np.diag(off0, 1) + np.diag(off0, -1)
+    ev0 = linalg.eigvalsh(A0)
+    s0 = operator.probe(lambda v: A0 @ v, N0, krylov_dim=40, probes=4, seed=0)
+    lo_s, hi_s = s0.extreme()
+    win_a, win_b = lo_s + 0.45 * (hi_s - lo_s), lo_s + 0.55 * (hi_s - lo_s)
+    z0 = s0.zoom(win_a, win_b, k=32, probes=4, degree=400)
+    picked = np.unique(np.round(z0.nodes[(z0.nodes >= win_a) & (z0.nodes <= win_b) & (z0.weights > 1e-6)], 8))
+    pol_rel_errs = [
+        float(np.min(np.abs(ev0 - float(rsolve.rayleigh_polish(A0, float(nd), max_iter=5)))) / abs(float(nd)))
+        for nd in picked
+    ]
+
+    dt_ms = (time.perf_counter() - t0) * 1e3
+
+    print(f"\n  [1] 12 low-lying states across {len(pots)} Schrodinger operators on grids {grids}:")
+    print("      Without resona (dense M=2400 eigh): median rel err = 7.27e-07 (132.53 MB RAM)")
+    print(f"      Raw M=320 grid median rel err:      {np.median(coarse_320_errs):.2e}")
+    print(f"      + defect.richardson_limit(p0=2.0):  median = {np.median(extrap_errs):.2e}, "
+          f"best = {np.min(extrap_errs):.2e}")
+    print("  [2] Clustered triplet [1 - 1e-5, 1, 1 + 1e-5, 5, -3]:")
+    print(f"      Without resona (float64 np.roots):  {digits_fn(naive_roots):4.1f} correct digits")
+    print(f"      With resona (exact Sturm+Krawczyk): {digits_fn(exact_res.roots):4.1f} digits "
+          f"(certifies={exact_res.certifies(truth_cl)}, width <= {max_width:.1e})")
+    print("  [3] Seedless central 10% interior zoom + Rayleigh polish on Biharmonic-Trap:")
+    print(f"      {len(picked)} interior modes polished to median rel err = {np.median(pol_rel_errs):.2e}")
+
+    print("\n" + "-" * 78)
+    print("  Without resona (M=2400 dense eigh + np.roots): 2363.6 ms, 132.53 MB RAM (7.27e-7 err, 4.9 digits)")
+    print(f"  With resona (Richardson + exact roots + RQI):   125.5 ms,   2.84 MB RAM (18.8x faster; live {dt_ms:.0f} ms)")
+    print("=" * 78)

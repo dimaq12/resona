@@ -102,6 +102,33 @@ averaged DOS: [0.    0.232 0.001 0.    0.623 0.638 0.   ]
 caustic_time=1.154619 (exact 1.154619, gapless=False)  shock_time=0.415113
 ```
 
+## Heteroscedastic block profiles and Pearcey caustics: `block_subordination` and `block_caustic`
+
+When a block-diagonal operator `A = diag(A_1, ..., A_b)` (block sizes `n_k`, weights `w_k = n_k / N`) is perturbed by a Wigner-type random matrix `X` with inhomogeneous block variance profile `S_{kl} = N * Var(X_{ij})`, scalar `boxplus` and `caustic_time` replace `S` by its isotropic average `σ̄² = wᵀ S w` and predict the wrong spectral bulk and the wrong gap-closing shock time. Even worse, off-diagonal block coupling can push an open gap sideways as it narrows, so a gap edge need not move monotonically in `t` and a point can enter and exit the spectrum before the true gap closes.
+
+- **`free.block_subordination(A_blocks, zs, *, variance_profile, rtol=1e-12, iters=2000)`** solves the vector Dyson fixed point `g_k(z) = G_k(z - Σ_l S_{kl} w_l g_l(z))` (`Im z > 0`) via Earle-Hamilton hyperbolic contraction, returning `BlockSubordinationResult` (`G`, `density`, `zs`, `block_weights`, `.g`, and `cert` = `BlockCert` with recomputed `residual`, `contraction < 1`, `herglotz`, and Shiryaev-Roberts `stalled`).
+- **`free.block_caustic(A_blocks, variance_profile, *, t=None, t_max=None, cusp_rtol=1e-6)`** traces the fold curve upward by pseudo-arclength continuation and polishes the Pearcey cusp `(t_c, x_star)` by Newton's method, classifying `kind` (`'fold'`, `'cusp'`, `'gapless'`, `'beyond_horizon'`) and measuring `edge_exponent` (`~1/2` at a fold, `~1/3` at a Pearcey cusp). When `variance_profile` is uniform, both routines reduce to scalar `pastur_subordination` and Biane's exact `caustic_time`.
+
+```python
+nu_blocks = [np.array([-1.0, -0.8]), np.array([0.9, 1.0, 1.2])]
+nu_S = np.array([[0.2, 1.0], [1.0, 0.1]])
+
+bsub = free.block_subordination(nu_blocks, np.array([0.95 + 0.02j, 1.10 + 0.02j]), variance_profile=nu_S)
+bc_cusp = free.block_caustic(nu_blocks, nu_S)
+bc_fold = free.block_caustic(nu_blocks, nu_S, t=0.5 * bc_cusp.t_c)
+tc_scalar_wrong = free.caustic_time((np.concatenate(nu_blocks), np.full(5, 0.2))).t_c
+
+print(f"block_subordination density={np.round(bsub.density, 4)}  cert_ok={bool(bsub.cert)}  max_resid={bsub.cert.residual.max():.1e}")
+print(f"block_caustic t_c={bc_cusp.t_c:.6f} (scalar={tc_scalar_wrong:.6f})  x_star={bc_cusp.x_star:.6f}")
+print(f"exponents: fold(0.5*t_c)={bc_fold.edge_exponent:.3f} ({bc_fold.kind}) -> cusp(t_c)= {bc_cusp.edge_exponent:.3f} ({bc_cusp.kind})")
+```
+
+```text
+block_subordination density=[0.574  0.5923]  cert_ok=True  max_resid=7.4e-13
+block_caustic t_c=0.031550 (scalar=0.006123)  x_star=0.957541
+exponents: fold(0.5*t_c)=0.500 (fold) -> cusp(t_c)= 0.333 (cusp)
+```
+
 ## Non-normal spectra in the complex plane: `brown_measure`
 
 For non-Hermitian operators, individual eigenvalues can be violently sensitive to rounding, whereas the logarithmic potential `S(z) = (1/N) Σ log σ_i(A - z I)` depends only on singular values and remains stable. `free.brown_measure(A, grid=...)` evaluates `S(z)` across a 2D complex mesh (via matrix-free `SLQ` on `(A - z I)*(A - z I)` by default, or exact `SVD` when `exact=True` on a dense matrix) and takes `(1 / 2π) Δ S` to recover Brown's limiting eigenvalue density `μ_A`.
@@ -152,5 +179,6 @@ precision error:  raw=1.826 -> cleaned=0.389
 
 - Free cumulants, `boxplus`, and `freeness_defect`: [`examples/spectral_phenomena/free_probability.py`](../examples/spectral_phenomena/free_probability.py)
 - Subordination and free heat flow: [`examples/spectral_phenomena/free_convolution_flow.py`](../examples/spectral_phenomena/free_convolution_flow.py)
+- Heteroscedastic block subordination, re-entrant gaps, and Pearcey cusps: [`examples/block_free_pearcey_caustic.py`](../examples/block_free_pearcey_caustic.py)
 - Sample covariance and precision cleaning: [`examples/covariance_cleaning.py`](../examples/covariance_cleaning.py) and [`examples/showcase.py`](../examples/showcase.py)
 - Non-normal spectra vs pseudospectra: [`examples/spectral_phenomena/spectrum_that_lies.py`](../examples/spectral_phenomena/spectrum_that_lies.py)

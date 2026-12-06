@@ -1,4 +1,4 @@
-# resona — spectral algebra of operators and data, matrix-free
+# resona: spectral algebra of operators and data, matrix-free
 
 <p align="center"><img src="https://raw.githubusercontent.com/dimaq12/resona/main/docs/assets/hero.png" alt="resona: matrix-free operator spectroscopy, free probability, and random-matrix denoising" width="820"></p>
 
@@ -11,9 +11,9 @@
   <a href="https://github.com/dimaq12/resona/blob/main/LICENSE"><img src="https://img.shields.io/pypi/l/resona" alt="License: MIT"></a>
 </p>
 
-In large-scale scientific computing and statistical learning, you can often apply a linear operator `v -> A @ v` long after storing `A` in memory (`O(N^2)`) or diagonalizing it (`O(N^3)`) has become impossible. A Hessian-vector product is a single backward pass; a graph Laplacian or PDE stencil is a sparse sweep; a kernel operator is a fast multipole or feature product.
+At a million variables, storing an `N x N` matrix demands terabytes of RAM (`O(N^2)`) and dense diagonalization demands weeks of compute (`O(N^3)`), yet applying `v -> A @ v` often takes milliseconds: a Hessian-vector product is a single reverse-mode pass, a PDE stencil or graph Laplacian is one sparse sweep, and a stationary kernel is one fast transform.
 
-`resona` extracts spectral information directly from that matrix-vector product. Starting from `v -> A @ v`, it estimates spectral densities, log-determinants, extreme eigenvalues, matrix functions `f(A)v`, and provable Gauss-Radau brackets on quadratic forms. Beyond single operators, it composes spectra of independent operators without forming their sum or product via free probability, removes finite-sample Marchenko-Pastur noise from empirical covariances and singular values, fits reduced Koopman models to trajectories, and computes self-certifying matrix factorizations, exact polynomial roots, and nonsmooth ravine minimizers.
+`resona` turns that lone matrix-vector product into a spectral laboratory. From `v -> A @ v` alone, it reads global spectral densities and log-determinants, traps quadratic forms `v^H f(A) v` inside deterministic Gauss-Radau brackets, evaluates Krylov and inner-product-free Chebyshev operator actions `f(A)v`, certified fractional powers `A^beta v`, and time-stepper resolvents `(zI - L)^{-1} b`, and polishes eigenvalues to machine precision. Beyond single operators, it predicts composite and block-structured spectra via Voiculescu's scalar and operator-valued free probability (including non-monotone Pearcey caustics), strips finite-sample Marchenko-Pastur noise from empirical covariances and singular values, classifies KAM quasi-periodicity versus chaos via weighted Birkhoff averages, differentiates nonlinear trajectories in `O(sqrt(n))` checkpointed memory, audits PDE time-steppers against generator consistency, and computes self-certifying matrix factorizations, exact polynomial roots, and nonsmooth ravine minimizers.
 
 NumPy is the only required runtime dependency. When a C compiler is present at install time, an optional ISO C99 extension (`resona._core._accel`) accelerates the inner quadrature, free-cumulant, Hessenberg determinant, and Beta quantile loops; without a compiler, pure NumPy fallbacks produce identical results. Tensors from PyTorch, CuPy, or any array-API library stay in their native namespace and on their own device.
 
@@ -23,6 +23,8 @@ pip install "resona[exact]"   # adds mpmath for arbitrary-precision complex poly
 ```
 
 ## Quickstart: 60 seconds
+
+Five self-contained calls span the library: matrix-free Lanczos spectroscopy with a recurrence audit, free spectral addition without forming `A + B`, Freivalds-certified polar factorization, Marchenko-Pastur precision cleaning, and exact multiplicity-certified polynomial roots.
 
 ```python
 import numpy as np
@@ -63,7 +65,7 @@ r.roots, r.multiplicity, r.certifies([2, 2, 3])   # (array([2., 3.]), array([2, 
 
 ## Seven subsystems around one core
 
-`resona` is organized as a strict star of seven domain subsystems around `resona._core`. Every subsystem imports only `resona._core` and never imports another subsystem, an architectural invariant verified automatically in the test suite. That separation keeps responsibilities clear: you can pull in `resona.rmt` for covariance cleaning or `resona.solve` for nonsmooth optimization without entangling unrelated machinery.
+Scientific libraries rot from the inside when optimization routines quietly import statistics helpers that import dynamics solvers, pulling half the package into every call. `resona` enforces a strict star topology around `resona._core`: every subsystem imports only `resona._core` and never imports a sibling subsystem, an architectural invariant verified automatically in the test suite so `resona.rmt` or `resona.solve` always carries an isolated, predictable footprint.
 
 ```
                     operator ─┐        ┌─ free
@@ -75,35 +77,35 @@ r.roots, r.multiplicity, r.certifies([2, 2, 3])   # (array([2., 3.]), array([2, 
 
 | Subsystem | Focus and mathematical scope | Main entry points |
 |-----------|------------------------------|-------------------|
-| `operator` | Matrix-free spectroscopy: empirical spectral measures via stochastic Lanczos quadrature and KPM, `f(A)v`, certified quadratic forms, local density of states, inverse Jacobi reconstruction, quantum typicality | `probe`, `apply`, `quadform`, `HermitianSpectrum`, `NonHermitianSpectrum`, `from_measure`, `from_eigenbasis`, `local_density`, `local_spectrum`, `grad_trace`, `thermal_state`, `thermal_expectation` |
-| `free` | Free probability and non-normal spectral laws: Cauchy, R-, and S-transforms, free cumulants, additive free convolution, Pastur subordination, free heat flow caustics, and 2-D Brown measures | `cauchy`, `r_transform`, `s_transform`, `cumulants`, `boxplus`, `freeness_defect`, `pastur_subordination`, `averaged_density`, `burgers_flow`, `shock_time`, `caustic_time`, `brown_measure`, `brown_boxplus` |
+| `operator` | Matrix-free spectroscopy: empirical spectral measures via stochastic Lanczos quadrature and KPM, Krylov and Chebyshev `f(A)v`, Balakrishnan `A^beta v`, stepper resolvents, certified quadratic forms, local density of states, Jacobi reconstruction, quantum typicality | `probe`, `apply`, `fractional_power`, `z_resolvent`, `quadform`, `HermitianSpectrum`, `NonHermitianSpectrum`, `from_measure`, `from_eigenbasis`, `local_density`, `local_spectrum`, `grad_trace`, `thermal_state`, `thermal_expectation` |
+| `free` | Free probability and non-normal spectral laws: Cauchy, R-, and S-transforms, free cumulants, additive free convolution, scalar and block-profile subordination, Biane and Pearcey free heat-flow caustics, and 2-D Brown measures | `cauchy`, `r_transform`, `s_transform`, `cumulants`, `boxplus`, `freeness_defect`, `pastur_subordination`, `averaged_density`, `burgers_flow`, `shock_time`, `caustic_time`, `block_subordination`, `block_caustic`, `brown_measure`, `brown_boxplus` |
 | `rmt` | Random-matrix denoising and universality: Marchenko-Pastur bulk fitting, outlier spike counting, singular-value shrinkage, rotation-invariant covariance and precision cleaning, `SAVE` conditional spikes, Dyson ensembles | `marchenko_pastur`, `spikes`, `mp_rank`, `shrink_singular`, `clean_covariance`, `conditional_covariance_spikes`, `level_spacing_ratio`, `classify_ensemble`, `weyl_exponent`, `beta_levels`, `fit_beta_levels`, `levels`, `dyson_ensemble` |
 | `algebra` | Certified matrix factorizations and subspace geometry: polar decomposition with optional RMT shrinkage, approximate joint diagonalization, Procrustes alignment, streaming SVD, commutator order matrices | `polar`, `joint_diag`, `procrustes`, `streaming_svd`, `subspace_angles`, `orthogonal_projector`, `hermitian_dilation`, `cross_similarity` |
-| `dynamics` | Linearizing nonlinear and parametric systems: shift-invariant and denoised Koopman / DMD, Carleman lifts, modulus-phase reduced models, Hellmann-Feynman branch tracking, biorthogonal exceptional points | `koopman`, `carleman`, `conserved_quantities`, `reduced_order_model`, `response_kernel`, `spectral_hessian`, `design_perturbation`, `track_branches`, `exceptional_point`, `thermal_correlator` |
-| `defect` | Truncation error and non-normality as observables: discretization defects, Richardson extrapolation, backward-Euler generator symbols, pseudospectra, departure from normality, avoided-crossing scans | `discretization_defect`, `richardson_extrapolate`, `generator_symbol`, `dispersion_phase`, `band_barycentres`, `smallest_singular_value`, `pseudospectrum`, `pseudospectral_radius`, `normality_defect`, `hard_points`, `spectral_mismatch` |
+| `dynamics` | Linearizing nonlinear and parametric systems: shift-invariant and denoised Koopman / DMD, weighted Birkhoff regularity, checkpointed Duhamel adjoints, Carleman lifts, modulus-phase reduced models, Hellmann-Feynman branch tracking, exceptional points | `koopman`, `birkhoff_probe`, `duhamel_grad`, `carleman`, `conserved_quantities`, `reduced_order_model`, `response_kernel`, `spectral_hessian`, `design_perturbation`, `track_branches`, `exceptional_point`, `thermal_correlator` |
+| `defect` | Truncation error and non-normality as observables: discretization defects, Richardson extrapolation, Lax-Richtmyer semigroup certificates, backward-Euler generator symbols, pseudospectra, departure from normality, avoided-crossing scans | `discretization_defect`, `richardson_extrapolate`, `semigroup_certificate`, `generator_symbol`, `dispersion_phase`, `band_barycentres`, `smallest_singular_value`, `pseudospectrum`, `pseudospectral_radius`, `normality_defect`, `hard_points`, `spectral_mismatch` |
 | `solve` | Matrix-free Krylov solvers, Rayleigh eigenvalue polishing, exact integer/rational polynomial root isolation, limited-memory space-dilation nonsmooth minimization, extraction-cost scaling | `minres`, `gmres`, `block_cg`, `eigsh`, `shift_invert_eigs`, `rayleigh_polish`, `polynomial_roots_exact`, `exact_polynomial`, `nonsmooth_ravine`, `extraction_cost`, `spectral_complexity` |
 
 For convenience in interactive work, `resona.probe`, `resona.apply`, `resona.quadform`, and `resona.ResonaError` are also exposed directly at the top level.
 
 ### What lives in `resona._core`
 
-All shared numerical building blocks live in `resona._core` and are written once:
+Instead of duplicating Lanczos reorthogonalization or root-finding across seven domains, every shared numerical engine lives once in `resona._core` and is tested in one place:
 
 - **Zero-copy array dispatch** (`namespace`, `asarray`, `is_numpy`): inspects operands and preserves their array library, device, and floating-point precision (`float32` stays `float32`).
-- **Orthogonalization and Krylov recurrences**: two-pass classical Gram-Schmidt (`cgs2`), scale-covariant Lanczos and Arnoldi engines, and Golub-Meurant Gauss-Radau bracketing rules.
-- **Randomized and structural certificates**: `freivalds`, `freivalds_identity`, `FreivaldsCertificate`, and `KrylovCert`.
-- **Self-contained dense and scalar kernels**: Brent root-finding (`brentq`), Householder reduction (`hessenberg`), Jonker-Volgenant assignment (`linear_sum_assignment`), Stieltjes evaluation (`stieltjes`), shrinkage weight laws (`shrink_weights`), and optional C99 loops (`_accel`).
+- **Orthogonalization, Krylov, and Chebyshev recurrences**: two-pass classical Gram-Schmidt (`cgs2`), scale-covariant Lanczos and Arnoldi engines, inner-product-free Jacobi-Anger Chebyshev propagation (`ChebyshevCert`), Neville-Richardson extrapolation tables, and Golub-Meurant Gauss-Radau bracketing rules.
+- **Randomized and structural certificates**: `freivalds`, `freivalds_identity`, `FreivaldsCertificate`, `KrylovCert`, and sequential Shiryaev-Roberts stall detection.
+- **Self-contained dense and scalar kernels**: Brent root-finding (`brentq`), Householder reduction (`hessenberg`), Jonker-Volgenant assignment (`linear_sum_assignment`), scalar and block Stieltjes evaluation (`stieltjes`, `_block_stieltjes`), shrinkage weight laws (`shrink_weights`), and optional C99 loops (`_accel`).
 - **Typed error hierarchy**: `ResonaError` and its eleven failure codes.
 
 ## Batches and GPU / array-API devices
 
-Matrix routines that commonly process collections of blocks or covariance windows accept leading batch dimensions `(..., m, n)` out of the box: `algebra.polar`, `algebra.joint_diag`, `rmt.shrink_singular`, `rmt.clean_covariance`, `algebra.procrustes`, `algebra.orthogonal_projector`, and `algebra.hermitian_dilation`. Each slice in a batch produces the same numerical result as an unbatched call, scalar diagnostics such as `rank`, `off_F`, `converged`, and `stalled` become arrays matching the batch shape, and batch certificates accept if and only if every slice passes.
+Writing Python `for` loops over sliding covariance windows or multi-head weight blocks forfeits vectorized throughput and scatters convergence flags across ad-hoc lists. Matrix routines that naturally process collections of blocks accept leading batch dimensions `(..., m, n)` out of the box: `algebra.polar`, `algebra.joint_diag`, `rmt.shrink_singular`, `rmt.clean_covariance`, `algebra.procrustes`, `algebra.orthogonal_projector`, and `algebra.hermitian_dilation`. Each slice in a batch produces the exact same numerical result as an unbatched call, scalar diagnostics such as `rank`, `off_F`, `converged`, and `stalled` become arrays matching the batch shape, and batch certificates accept if and only if every slice passes.
 
 When you pass a PyTorch tensor, a CuPy array, or a matvec callable acting on device tensors, `resona` keeps vectors on that device. In Krylov routines (`operator.probe`, `operator.apply`, `operator.quadform`, `solve.eigsh`), all basis vectors and matrix-vector products remain on the accelerator; only the small `k x k` tridiagonal or Hessenberg projections travel to the host. One practical precision detail is worth keeping in mind: PyTorch defaults to `float32`, which limits stochastic Lanczos quadrature to roughly 2 to 3 significant digits on stiff functions. Use `float64` tensors when you want double-precision agreement with NumPy.
 
 ## Self-certifying results
 
-Whenever a routine claims more than an informal floating-point heuristic, its return record carries an explicit, cheap verification check whose assumptions are stated in plain terms:
+Floating-point algorithms fail most dangerously when they fail without raising an exception: finite-precision Lanczos loses orthogonality and clones ghost Ritz values, Arnoldi clouds trace non-normal pseudospectra instead of eigenvalues, companion-matrix solvers shatter multiple roots into complex rings, and smooth optimizers halt on nonconvex kinks reporting convergence. Whenever a `resona` routine claims a structural property beyond a bare point estimate, its return record carries an explicit, cheap verification certificate whose assumptions are stated in plain terms:
 
 | Routine and field | Certificate mechanism | What is verified |
 |-------------------|-----------------------|------------------|
@@ -113,12 +115,15 @@ Whenever a routine claims more than an informal floating-point heuristic, its re
 | `operator.probe(..., certify=True)` -> `krylov_cert` | Frobenius-Paige Lanczos audit (`KrylovCert`) | Measures `\|\|AV - VT - beta v e^T\|\|_F / \|\|T\|\|_2`, basis orthogonality loss `\|\|V^H V - I\|\|_F`, and Kaniel-Paige-Saad `hidden_spike_alert` near spectral edges. |
 | `NonHermitianSpectrum.certify(tol)` | Zero-matvec Hessenberg audit | Filters Arnoldi Ritz values by relative residual, isolated Bauer-Fike perturbation discs, and cross-probe stability to discard numerical-range ghosts. |
 | `operator.quadform(..., certified=True)` and `s.trace(f, certified=True)` | Golub-Meurant Gauss-Radau brackets | Encloses `v^H f(A) v` unconditionally (or per-probe Krylov truncation of `Tr f(A)`) inside rigorous `[lower, upper]` bounds for `f` in `{'log', 'inv', 'sqrt', 'exp'}` given a valid support bound. |
+| `operator.apply(..., engine='chebyshev')`, `fractional_power`, and `z_resolvent` | Bessel factorial tail + `\|\|T_K v\|\|`, widened-window sinc rule, and Richardson order check | Bounds Chebyshev truncation and checks interval containment without loop inner products; certifies `A^beta v` against `h/2` on a `ln(10^4)`-widened window; verifies observed Richardson order of `(zI - L)^{-1} rhs`. |
+| `free.block_subordination` -> `BlockCert` and `defect.semigroup_certificate` | Recomputed vector Dyson residual + Herglotz check; 3-grid order + Neville generator limit | Audits hyperbolic contraction and physical half-plane branch per `z`; separates `'accept'`, `'pre_asymptotic'`, `'unstable'`, and `'inconsistent'` time-steppers (catching schemes converging to the wrong generator). |
+| `dynamics.duhamel_grad` -> `DuhamelCertificate` | Bit-exact `O(sqrt(n))` checkpoint replay + directional VJP check | Verifies deterministic segment replay (`memory='checkpoint'`), checks `<grad, r>` against a directional finite difference (`certify=True`), and tracks Richardson adjoint convergence. |
 | `solve.polynomial_roots_exact` -> `RootsResult.certifies(...)` | Exact integer Yun + Sturm + Krawczyk / Weierstrass discs | Isolates distinct roots in disjoint outward-rounded intervals or complex discs with exact multiplicities; rejects shifted roots or wrong multiplicities. |
 | `solve.nonsmooth_ravine(..., verify_quasidiff=True)` | Demyanov-Rubinov stationarity (`-d_upper f <= d_lower f`) | Certifies true stationarity when given an exact DC zonotope or quasidifferential oracle, or refutes false Clarke points along a computed descent witness and continues minimizing. |
 
 ## Migrating from 5.x
 
-Every public 5.2.1 module, function, method, and default continues to work in 6.0.0 with unchanged numerical behavior, emitting a one-time `DeprecationWarning` that names its 6.0 replacement. The mapping is formalized in `resona._legacy._functor.MIGRATIONS`, and `resona._legacy._functor.translate(old_name, *args, **kwargs)` rewrites any 5.x call into its exact 6.0 equivalent.
+Upgrading an existing `5.x` codebase to `6.0.0` breaks zero working scripts: every public `5.2.1` module, function, method, and default continues to run with unchanged numerical behavior, emitting a one-time `DeprecationWarning` that names its `6.0` replacement. The full mapping is formalized in `resona._legacy._functor.MIGRATIONS`, and `resona._legacy._functor.translate(old_name, *args, **kwargs)` rewrites any `5.x` call into its exact `6.0` equivalent programmatically.
 
 | 5.x spelling | 6.0 replacement |
 |--------------|-----------------|
@@ -150,7 +155,7 @@ Three deliberate improvements distinguish the new 6.0 entry points from the lega
 
 ## Errors
 
-Every intentional input or domain failure raises a `resona.ResonaError` carrying one of eleven mutually exclusive codes, inspectable either by catching the specific subclass from `resona._core.errors` or by reading `err.code`. Because `ResonaError` inherits from `ValueError` (and `UnsupportedType` also inherits from `TypeError`, while `PrecisionLoss` also inherits from `ArithmeticError`), existing `except ValueError:` blocks continue to work seamlessly.
+Catching a generic `ValueError` tells you a call rejected its input, not whether an operator failed a randomized self-adjointness probe, an aspect ratio crossed `N / T = 1`, or a device tensor hit a host-only solver. Every intentional input or domain failure in `resona` raises a `resona.ResonaError` carrying one of eleven mutually exclusive codes, inspectable either by catching the specific subclass from `resona._core.errors` or by reading `err.code`. Because `ResonaError` inherits from `ValueError` (and `UnsupportedType` also inherits from `TypeError`, while `PrecisionLoss` also inherits from `ArithmeticError`), existing `except ValueError:` blocks continue to work without modification.
 
 | Code | Raised when |
 |------|-------------|
@@ -170,6 +175,8 @@ Iterative non-convergence is treated as a diagnostic outcome rather than an exce
 
 ## Numerical scope and limits
 
+Every `O(N)` or `O(N^2)` spectral shortcut trades brute-force `O(N^3)` diagonalization for an explicit mathematical hypothesis; knowing where those hypotheses bend prevents silent misinterpretation:
+
 - **Inner Ritz bounds on conditioning**: `HermitianSpectrum.condition()` reads extreme Ritz values from the Krylov hull, so it is always a lower bound on the true condition number. Isolated edges converge rapidly, whereas a dense near-zero tail can hide behind finite `krylov_dim`.
 - **Freeness is a testable hypothesis**: `free.boxplus` predicts the spectrum of `A + B` under asymptotic freeness (for instance, independent random bases). When two operators share eigenvector structure, check `free.freeness_defect(Amv, Bmv, N)` first; an `O(1)` value warns that cross-moments cannot be ignored.
 - **Stochastic traces vs machine-precision eigenvalues**: stochastic Lanczos quadrature (`with_err=True`) typically yields 2 to 4 digits on global spectral traces at modest probe budgets. When you need 15-digit accuracy on specific eigenvalues, feed Ritz candidates into `solve.rayleigh_polish`.
@@ -183,7 +190,7 @@ Iterative non-convergence is treated as a diagnostic outcome rather than an exce
 - [Mathematical Theory](THEORY.md): derivations, operator algebras, subordination fixed points, and exact assumptions.
 - [Asymptotic Complexity & Accelerators](COMPLEXITY.md): matvec counts, memory footprints, C99 `_accel` kernels, and GPU behavior.
 - [Open Problems & Frontier](FRONTIER.md): known mathematical boundaries and active research questions.
-- [Release Notes (6.0.0)](RELEASE_NOTES_6.0.0.md) and [Changelog](CHANGELOG.md): full summary of the 6.0 architecture and version history.
+- [Release Notes for 6.0.0](RELEASE_NOTES_6.0.0.md) and [Changelog](CHANGELOG.md): full summary of the 6.0.0 architecture and version history.
 
 ## License
 

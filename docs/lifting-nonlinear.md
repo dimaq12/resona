@@ -50,6 +50,32 @@ denoised oscillator: r_mp=2  rank=2
 
 Notice how `affine=True` recovers the true contraction factor `1 - 0.85 * 0.06 = 0.9490` and certifies Schur stability, whereas `affine=False` hallucinates an unstable multiplier at `1.0194`. Caveat: in wide, heavy-noise datasets where noise approaches signal strength, shrinkage weight inversion can over-correct damping; pass `denoise=False, rank=r_mp` there instead.
 
+## Separating periodic, KAM quasi-periodic, and chaotic orbits: `dynamics.birkhoff_probe`
+
+Along a smooth quasi-periodic KAM torus, an unweighted time average `(1 / T) Σ x_t` converges at `O(1 / T)` because sharp window endpoints leak Fourier energy. `dynamics.birkhoff_probe(trajectory, *, max_period=None, rtol=1e-8)` windows both halves of a trajectory (`n_times >= 256`) with the smooth `C^∞` bump `w(s) = exp(-1 / (s (1 - s)))`, collapsing regular half-window disagreement (`drift_rel`) super-algebraically to machine roundoff while leaving chaotic orbits at `O(T^(-1/2))`. It classifies `'periodic'` (with integer `.period`), `'quasi_periodic'` (with `.rotation_number`), `'chaotic'`, `'undetermined'`, or `'constant'`:
+
+```python
+ns_bp = np.arange(512)
+qp_sig = np.cos(2.0 * np.pi * ((np.sqrt(5.0) - 1.0) / 2.0) * ns_bp) + 0.3 * np.sin(4.0 * np.pi * ((np.sqrt(5.0) - 1.0) / 2.0) * ns_bp)
+per_sig = np.cos(2.0 * np.pi * ns_bp / 5.0)
+xl = 0.2; ch_sig = np.empty(512)
+for k_bp in range(512):
+    xl = 4.0 * xl * (1.0 - xl); ch_sig[k_bp] = xl
+
+r_per = dynamics.birkhoff_probe(per_sig)
+r_qp = dynamics.birkhoff_probe(qp_sig)
+r_ch = dynamics.birkhoff_probe(ch_sig)
+print(f"periodic: class={r_per.orbit_class} period={r_per.period} drift={r_per.drift_rel:.1e}")
+print(f"KAM qp:   class={r_qp.orbit_class} rot={r_qp.rotation_number:.6f} drift={r_qp.drift_rel:.1e}")
+print(f"logistic: class={r_ch.orbit_class} drift={r_ch.drift_rel:.2e}")
+```
+
+```text
+periodic: class=periodic period=5 drift=1.6e-11
+KAM qp:   class=quasi_periodic rot=0.381966 drift=4.3e-13
+logistic: class=chaotic drift=1.45e-01
+```
+
 ## Transport without mode explosion: `dynamics.reduced_order_model`
 
 Standard `POD` struggles on advection and travelling waves: translating a narrow pulse across a domain excites every spatial Fourier phase, forcing `POD` rank to grow with travel distance. In Fourier modulus and unwrapped phase coordinates, however, a rigid wave has constant modulus and linearly growing phase.
@@ -137,6 +163,7 @@ order matrix K_01: ABAB=-256.0  Thue-Morse=0.0
 
 - Cole-Hopf integration of viscous Burgers: [`examples/nonlinear_pde.py`](../examples/nonlinear_pde.py)
 - Koopman dynamics on oscillators and chaotic flows: [`examples/science/koopman_dynamics.py`](../examples/science/koopman_dynamics.py)
+- KAM tori, Poincare-Birkhoff islands, and chaos on the Chirikov map: [`examples/birkhoff_kam_torus.py`](../examples/birkhoff_kam_torus.py)
 - Boolean and ternary Carleman circuits: [`examples/logic/boolean_carleman.py`](../examples/logic/boolean_carleman.py) and [`examples/logic/ternary_carleman.py`](../examples/logic/ternary_carleman.py)
 - Conserved quantities vs chaotic spin chains: [`examples/quantum/integrability_detector.py`](../examples/quantum/integrability_detector.py)
 - Soliton `ROM`, affine Koopman, and Thue-Morse Trotter schedules: [`examples/showcase.py`](../examples/showcase.py)

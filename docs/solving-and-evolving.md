@@ -1,6 +1,6 @@
 # Solving, Evolving, and Minimizing
 
-Once a problem is cast in terms of an operator `A` (or a nonsmooth objective with sharp ravines), you want to compute states, solutions, eigenpairs, thermal averages, or minimizers without forming dense matrices. This guide covers `operator.apply`, the matrix-free Krylov solvers and nonsmooth optimizer in `resona.solve`, and quantum typicality thermodynamics in `operator` and `dynamics`.
+Once a problem is cast in terms of an operator `A` (or a nonsmooth objective with sharp ravines), you want to compute states, solutions, eigenpairs, fractional powers, stepper resolvents, reverse-mode gradients, thermal averages, or minimizers without forming dense matrices. This guide covers `operator.apply` (`engine="krylov"` and `engine="chebyshev"`), `operator.fractional_power`, `operator.z_resolvent`, `dynamics.duhamel_grad`, the matrix-free Krylov solvers and nonsmooth optimizer in `resona.solve`, and quantum typicality thermodynamics in `operator` and `dynamics`.
 
 ## Matrix-function actions: `operator.apply`
 
@@ -30,6 +30,61 @@ unitary norm conservation: 8.9e-15
 ```
 
 Important rule of thumb: `hermitian` describes `A`, never `f`. For unitary evolution `exp(-i t H) psi` with Hermitian `H`, keep the default `hermitian=True` so `apply` stays on the fast three-term Lanczos recurrence while retaining complex scalar weights `f(θ_i)`. Pass an `(N, p)` matrix `V` instead of a 1D vector `v` to evaluate `f(A) V` in a single block Krylov run.
+
+## Chebyshev propagation, fractional powers, and stepper resolvents
+
+Three matrix-free operator engines handle cases where Krylov inner products stall on GPUs, fractional branch cuts slow polynomial approximations, or the generator `L` is hidden inside a black-box time stepper:
+
+- **`operator.apply(matvec, ("exp", s), v, engine="chebyshev", spectral_interval=..., rtol=..., certify=True)`:** expands `exp(s A) v` for Hermitian `A` in Chebyshev polynomials with Miller-scaled Bessel coefficients. The recurrence holds four vectors, executes zero inner products (`cert.inner_products == 0`), returns `(y, ChebyshevCert)`, and checks `‖T_K(X) v‖ <= (1 + sqrt(eps)) ‖v‖` so eigenvalues escaping `spectral_interval` raise `DomainError`.
+- **`operator.fractional_power(A, exponent, v, n_nodes=None, rtol=1e-10, certify=True)`:** computes `A^β v` (`0 < β < 1`, accretive `Re σ(A) >= 0` off `(-∞, 0)`, singular zero modes mapped to `0`) via exponentially convergent sinc quadrature of Balakrishnan's integral over shifted `MINRES` / `GMRES` solves, certifying both step spacing `h/2` and tail truncation on a window widened by `ln(10⁴)`.
+- **`operator.z_resolvent(step, z, rhs, dt, nominal_order=None, richardson_levels=3, growth_bound=None, rtol=1e-10)`:** evaluates `(z I - L)⁻¹ rhs` (`Re z > ω`) directly from a variable-step propagator `step(u, dt) ≈ exp(dt L) u` by Richardson-extrapolating the trapezoidal discrete Laplace transform across `dt, dt/2, dt/4, ...` without forming `L`.
+
+```python
+y_ch, cert_ch = operator.apply(
+    lambda v: A @ v, ("exp", -0.8j), b,
+    engine="chebyshev", spectral_interval=(0.4, 4.6), certify=True,
+)
+fp_res = operator.fractional_power(lambda v: A @ v, 0.4, b, rtol=1e-6, certify=True)
+
+lam_z, vec_z = np.linalg.eigh(A)
+ref_ch = vec_z @ (np.exp(-0.8j * lam_z) * (vec_z.T @ b))
+ref_fp = vec_z @ ((lam_z ** 0.4) * (vec_z.T @ b))
+
+step_exact = lambda u, dt: vec_z @ (np.exp(-dt * lam_z) * (vec_z.T @ u))
+zr_res = operator.z_resolvent(step_exact, 2.5, b, dt=0.04, nominal_order=None, richardson_levels=4, growth_bound=-0.5)
+ref_zr = np.linalg.solve(2.5 * np.eye(N) + A, b)
+
+print(f"chebyshev K={cert_ch.K} inner_products={cert_ch.inner_products} err={np.linalg.norm(y_ch - ref_ch):.1e} accept={cert_ch.accept}")
+print(f"fractional_power err={np.linalg.norm(fp_res.y - ref_fp) / np.linalg.norm(ref_fp):.1e} est={fp_res.estimate:.1e} accept={fp_res.accept}")
+print(f"z_resolvent err={np.linalg.norm(zr_res.y - ref_zr) / np.linalg.norm(ref_zr):.1e} orders={np.round(zr_res.orders_observed, 2).tolist()} accept={zr_res.accept}")
+```
+
+```text
+chebyshev K=16 inner_products=0 err=3.3e-14 accept=True
+fractional_power err=2.1e-10 est=6.4e-07 accept=True
+z_resolvent err=1.4e-13 orders=[2.0, 2.0] accept=True
+```
+
+## Checkpointed reverse-mode Duhamel gradients: `dynamics.duhamel_grad`
+
+For an `n`-step nonlinear evolution `u_{k+1} = step(u_k, t / n, theta)` with terminal loss `L(theta) = Re <cotangent, u_n(theta)>`, `dynamics.duhamel_grad(step, vjp_step, u0, cotangent, t, n_steps, *, theta, memory="checkpoint", certify=True, richardson_levels=0, nominal_order=1)` computes the exact discrete Duhamel reverse-mode gradient `dL / dtheta`. With `memory="checkpoint"`, only every `ceil(sqrt(n))`-th state is stored (`<= 2 ceil(sqrt(n)) + 1` live vectors instead of `n + 1`), deterministic segment replay guarantees a gradient bitwise identical to `memory="full"`, and `certify=True` checks `<grad, r>` against a central finite difference along a random unit direction:
+
+```python
+th_du = np.array([0.6, 0.3])
+u0_du = np.linspace(0.1, 0.8, 16)
+cot_du = np.ones(16)
+step_nl = lambda u, dt, th: u - dt * (th[0] * u + th[1] * u ** 3)
+vjp_nl = lambda u, dt, th, w: ((1.0 - dt * th[0] - 3.0 * dt * th[1] * u ** 2) * w,
+                               np.array([-dt * float(u @ w), -dt * float((u ** 3) @ w)]))
+
+dg_cp = dynamics.duhamel_grad(step_nl, vjp_nl, u0_du, cot_du, 1.0, 100, theta=th_du, memory="checkpoint", certify=True)
+dg_fl = dynamics.duhamel_grad(step_nl, vjp_nl, u0_du, cot_du, 1.0, 100, theta=th_du, memory="full")
+print(f"peak_vectors={dg_cp.certificate.peak_vectors} (vs {dg_fl.certificate.peak_vectors}) bitwise_eq={np.array_equal(dg_cp.grad, dg_fl.grad)} accept={dg_cp.certificate.accept}")
+```
+
+```text
+peak_vectors=21 (vs 101) bitwise_eq=True accept=True
+```
 
 ## Dedicated Krylov linear and eigen solvers (`resona.solve`)
 
@@ -151,6 +206,8 @@ Re C(t): [1.    0.721 0.258 0.13  0.262]
 ## Related examples
 
 - Reusable Krylov solves: [`examples/spectral_phenomena/universal_solver.py`](../examples/spectral_phenomena/universal_solver.py)
+- Inner-product-free Chebyshev propagation, fractional powers, and stepper resolvents: [`examples/chebyshev_and_fractional.py`](../examples/chebyshev_and_fractional.py)
+- Checkpointed Duhamel adjoints and Lax-Richtmyer semigroup certificates: [`examples/semigroup_cert_and_duhamel.py`](../examples/semigroup_cert_and_duhamel.py)
 - Exponential integrators on stiff systems: [`examples/spectral_phenomena/affine_flow.py`](../examples/spectral_phenomena/affine_flow.py)
 - Heisenberg thermodynamics and dynamical structure factors: [`examples/quantum/heisenberg_thermo.py`](../examples/quantum/heisenberg_thermo.py) and [`examples/quantum/thermal_response.py`](../examples/quantum/thermal_response.py)
 - Quasidifferential escape from Clarke points: [`examples/showcase.py`](../examples/showcase.py)

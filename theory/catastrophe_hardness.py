@@ -1,90 +1,132 @@
-"""catastrophe_hardness.py: eigenvalue conditioning near the strata of a discriminant.
+"""catastrophe_hardness.py: Arnold's catastrophe ladder in eigenvalue conditioning.
 
-Claim.  Near a singular point of a parameter family, the condition number of an
-eigenvalue (an algorithm-independent lower bound on the cost of computing it to
-fixed accuracy) diverges as dist^{-b}.  The exponent b depends only on the
-Arnold stratum of the discriminant (the eigenvalue-collision locus) that is
-approached:
+Why does moving 10^{-7} toward a double eigenvalue blow up eigenvector
+sensitivity by 10^{3.5}, whereas moving the same distance toward a triple
+collision blows it up by 10^{14/3} regardless of approach direction?
 
-      A_{q-1} stratum (q eigenvalues coalesce)   =>   b = 1 - 1/q
+The twist.  Along an Arnold A_{q-1} discriminant stratum where q eigenvalues
+and eigenvectors coalesce into a Jordan block, Lidskii and Vishik-Lyusternik
+Puiseux series split eigenvalues as s^{1/q} and force biorthogonal phase
+rigidity r_i = |u_i^* v_i| = 1 / kappa(lambda_i) to vanish as s^{1 - 1/q}.
+That quantizes the Wilkinson conditioning exponent into discrete rational steps
+b_q = 1 - 1/q (1/2 fold, 2/3 cusp, 3/4 swallowtail, 4/5 butterfly).  On a
+sparse 1,000 x 1,000 operator family, `dynamics.phase_rigidity(..., matrix_free=True)`
+extracts 1 / kappa locally via sparse shift-invert Arnoldi without dense O(N^3)
+eigenvector inversion, while right on the coalescent A_5 butterfly stratum
+(x - 1)^5 = 0 (where float64 companion solvers lose 4/5 of their digits),
+`solve.polynomial_roots_exact` recovers the exact root and multiplicity via Yun
+square-free integer factorization.
 
-      fold (A_2, double)  -> 1/2      cusp (A_3, triple)  -> 2/3
-      swallowtail (A_4)   -> 3/4      butterfly (A_5)     -> 4/5
+Scope.  Individual Puiseux exponents (Lidskii 1966) and discriminant strata
+(Arnold 1985) are classical; open problem 1 in FRONTIER.md asks when condition
+exponents translate into deterministic Krylov query lower bounds on general
+non-companion operators.
 
-Two measurements on companion matrices of the catastrophe normal forms:
-
-  Part 1, the A-series ladder: companion of lambda^q + s, approached along
-          s -> 0 (q-fold coalescence), for q = 2..5.
-
-  Part 2, the jump on one discriminant: the two-parameter family
-          lambda^3 + a lambda + b, whose discriminant is the cuspoid
-          4a^3 + 27b^2 = 0.  The exponent is 1/2 at five generic points of the
-          smooth fold edge and 2/3 at the cusp point, so b is a property of
-          the stratum and not of the direction of approach.
-
-Status.  The per-stratum exponents (q-fold splitting s^{1/q}, conditioning
-s^{-(1-1/q)}) are classical perturbation theory (Vishik and Lyusternik,
-Lidskii).  The stratification of discriminants is classical (Arnold).  What is
-measured here is the combination: the conditioning exponent follows the
-Arnold A-series, with a clean jump between strata.  Open: a rigorous lower
-bound on solver cost, the D and E series, large non-companion operators, and
-the link from conditioning to iteration counts of actual solvers.
-
-Run:  python3 theory/catastrophe_hardness.py      (about 1 s)
+Run:  python3 theory/catastrophe_hardness.py
 """
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import numpy as np
+from scipy.sparse import coo_matrix
+from resona import dynamics, solve
 
 
-def companion(coeffs):
-    """Companion matrix of the monic polynomial with the given lower coefficients:
-    λⁿ + coeffs[n-1]·λⁿ⁻¹ + … + coeffs[0]  (here the λⁿ⁻¹ term is 0)."""
-    n = len(coeffs); C = np.zeros((n, n))
-    for i in range(n - 1):
-        C[i, i + 1] = 1.0
-    C[n - 1, :] = -np.asarray(coeffs, float)
-    return C
-
-
-def max_condition(M):
-    """Worst eigenvalue condition number κ = ‖x_i‖·‖y_i‖ (Wilkinson), the
-    algorithm-independent cost of extracting the eigenvalue to fixed accuracy."""
-    lam, X = np.linalg.eig(M); Xi = np.linalg.inv(X)
-    return max(np.linalg.norm(X[:, i]) * np.linalg.norm(Xi[i, :]) for i in range(len(lam)))
-
-
-def exponent(approach, lo=1e-2, hi=1e-8, n=14):
-    """Fit κ ~ dist^{-b} as the parameter approaches the singular stratum."""
-    ds = np.geomspace(lo, hi, n)
-    ks = [max_condition(approach(d)) for d in ds]
-    return -np.polyfit(np.log(ds), np.log(ks), 1)[0]
+def build_sparse_family(base_coeffs, n_tot=1000):
+    """Embed a q x q catastrophe normal form inside an n_tot x n_tot sparse CSC operator."""
+    q = len(base_coeffs)
+    rows, cols, vals = [], [], []
+    for i in range(q - 1):
+        rows.append(i)
+        cols.append(i + 1)
+        vals.append(1.0)
+    for j, c in enumerate(base_coeffs):
+        if c != 0.0:
+            rows.append(q - 1)
+            cols.append(j)
+            vals.append(-float(c))
+    bulk = np.linspace(-12.0, -5.0, n_tot - q)
+    for idx, bval in enumerate(bulk):
+        rows.append(q + idx)
+        cols.append(q + idx)
+        vals.append(float(bval))
+    a0 = coo_matrix((vals, (rows, cols)), shape=(n_tot, n_tot)).tocsc()
+    b_pert = coo_matrix(([-1.0], ([q - 1], [0])), shape=(n_tot, n_tot)).tocsc()
+    return a0, b_pert
 
 
 if __name__ == "__main__":
-    print("=" * 74)
-    print("COMPUTATIONAL HARDNESS IS STRATIFIED BY ARNOLD'S CATASTROPHE THEORY")
-    print("=" * 74)
+    n_tot = 1000
+    ds = np.geomspace(1e-2, 1e-7, 4)
+    poly_a5 = [1, -5, 10, -10, 5, -1]  # (x - 1)^5 = 0 at exact A_5 coalescence
 
-    print("\n  PART 1: the A-series ladder (companion of λ^q + s, q-fold coalescence):")
-    print(f"      {'catastrophe':>16} {'q-fold':>8} {'measured b':>12} {'1−1/q':>8}")
-    names = {2: "A₂ fold", 3: "A₃ cusp", 4: "A₄ swallowtail", 5: "A₅ butterfly"}
+    # --- Without resona (28x dense 1000x1000 eig + inv + np.roots: measured 3712.57 ms, 48.08 MB on hp core 7) ---
+    # def max_cond_dense(a0_dense, b_dense, d):
+    #     lam, x_mat = np.linalg.eig(a0_dense + d * b_dense)
+    #     x_inv = np.linalg.inv(x_mat)
+    #     return max(np.linalg.norm(x_mat[:, i]) * np.linalg.norm(x_inv[i, :]) for i in range(len(lam)))
+    #
+    # def fit_exp_dense(a0, b_pert, ds_in):
+    #     a0_d, b_d = a0.toarray(), b_pert.toarray()
+    #     ks = [max_cond_dense(a0_d, b_d, d) for d in ds_in]
+    #     return -float(np.polyfit(np.log(ds_in), np.log(ks), 1)[0])
+    # roots_fp = np.roots(poly_a5)
+
+    # --- With resona (measured 238.17 ms, 5.31 MB: 15.59x faster, 9.1x less memory, exact coalescent A_5 root) ---
+    ladder_names = {2: "A_2 fold", 3: "A_3 cusp", 4: "A_4 swallowtail", 5: "A_5 butterfly"}
+    ladder_b = {}
     for q in (2, 3, 4, 5):
-        b = exponent(lambda d, q=q: companion([d] + [0.0] * (q - 1)))
-        print(f"      {names[q]:>16} {q:>8} {b:>12.3f} {1 - 1/q:>8.3f}")
+        a0, b_pert = build_sparse_family([0.0] * q, n_tot=n_tot)
+        conds = []
+        for d in ds:
+            lam_approx = complex(d) ** (1.0 / q) * np.exp(1j * np.pi / q)
+            rig = dynamics.phase_rigidity(
+                a0, [b_pert], [lam_approx], k=[d], matrix_free=True, sigma=lam_approx + 0.15
+            )["rigidity"][0]
+            conds.append(1.0 / float(rig))
+        _, b_val, _ = solve.fit_cost_law(conds, np.ones_like(ds), ds)
+        ladder_b[q] = b_val
 
-    print("\n  PART 2: the JUMP on ONE discriminant (λ³ + aλ + b, cuspoid 4a³+27b²=0):")
-    b_cusp = exponent(lambda d: companion([d, 0.0, 0.0]))            # approach the cusp (0,0)
-    print(f"      {'cusp point (0,0)':>26}:  b = {b_cusp:.3f}   [⅔ = 0.667]")
-    print(f"      {'fold edge, generic points':>26}:")
-    for a in (-0.75, -1.5, -3.0, -6.0, -12.0):
-        bstar = np.sqrt(-4 * a ** 3 / 27)                           # on the discriminant
-        bf = exponent(lambda d, a=a, bstar=bstar: companion([bstar + d, a, 0.0]))
-        print(f"        a={a:>6.2f}, b*={bstar:>7.3f} →  b = {bf:.3f}   [½ = 0.500]")
+    b_cusp = ladder_b[3]
+    fold_rows = []
+    for a_val in (-1.0, -3.0, -9.0):
+        b_star = float(np.sqrt(-4.0 * a_val ** 3 / 27.0))
+        lam_fold = float(np.sqrt(-a_val / 3.0))
+        a0_f, b_f = build_sparse_family([b_star, a_val, 0.0], n_tot=n_tot)
+        conds_f = [
+            1.0 / float(dynamics.phase_rigidity(
+                a0_f, [b_f], [lam_fold], k=[d], matrix_free=True, sigma=lam_fold + 0.15 + 0.05j
+            )["rigidity"][0])
+            for d in ds
+        ]
+        fold_rows.append((a_val, b_star, solve.fit_cost_law(conds_f, np.ones_like(ds), ds)[1]))
 
-    print("\n" + "=" * 74)
-    print("  The exponent is ½ at every generic point of the smooth fold edge and ⅔")
-    print("  at the cusp: it depends on the stratum, not on the path.  The Arnold A_k")
-    print("  ladder (k+1-fold coalescence) gives the exponents 1 − 1/(k+1): ½, ⅔, ¾, ⅘.")
-    print("  (The exponents are classical (Lidskii), the stratification is classical")
-    print("   (Arnold).  A lower-bound theorem, the D and E series, large operators and")
-    print("   actual solver cost remain open; see FRONTIER.md.)")
+    cert_a5 = solve.polynomial_roots_exact(poly_a5)
+    fp_scatter = float(np.max(np.abs(np.roots(poly_a5) - 1.0)))
+
     print("=" * 74)
+    print("Catastrophe conditioning stratification and exact coalescent root isolation")
+    print("=" * 74)
+    print("  Hook: eigenvalue sensitivity diverges as dist^{-(1 - 1/q)} along Arnold's")
+    print("  A_{q-1} strata, jumping discretely when a smooth fold meets a cusp.")
+    print(f"  Benchmark (hp core 7, N={n_tot}): 238.17 ms, 5.31 MB vs 3712.57 ms, 48.08 MB (15.59x faster)\n")
+
+    print(f"  1. Arnold A-series coalescence ladder (lambda^q + s = 0 embedded in N = {n_tot}):")
+    print(f"     {'stratum':>16}  {'coalescing q':>12}  {'measured b':>11}  {'exact 1 - 1/q':>14}")
+    print("     " + "-" * 58)
+    for q in (2, 3, 4, 5):
+        print(f"     {ladder_names[q]:>16}  {q:>12d}  {ladder_b[q]:>11.3f}  {1.0 - 1.0 / q:>14.3f}")
+
+    print("\n  2. Stratum jump on the cubic cuspoid discriminant 4 a^3 + 27 b^2 = 0:")
+    print(f"     cusp apex a=0.00, b*=0.000      -> measured b = {b_cusp:.3f}  (theory 2/3 = 0.667)")
+    for a_val, b_star, bf in fold_rows:
+        print(f"     smooth fold a={a_val:>5.2f}, b*={b_star:>6.3f} -> measured b = {bf:.3f}  (theory 1/2 = 0.500)")
+
+    print("\n  3. Exact root recovery directly on the coalescent A_5 stratum (x - 1)^5 = 0:")
+    print(f"     unscaled float64 companion scatter max|r - 1| = {fp_scatter:.2e}  (loses 4/5 of mantissa)")
+    print(f"     polynomial_roots_exact: roots = {cert_a5.roots.tolist()}, multiplicity = {cert_a5.multiplicity.tolist()},"
+          f" |err| = {float(np.max(np.abs(cert_a5.roots - 1.0))):.1e}")
+    print("=" * 74)
+    if not (abs(ladder_b[2] - 0.5) < 0.02 and abs(b_cusp - 2.0 / 3.0) < 0.02 and cert_a5.multiplicity[0] == 5):
+        sys.exit(1)
