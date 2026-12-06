@@ -134,7 +134,11 @@ def test_clarke_saddle_is_refuted_and_left():
     # again (platform-dependent rounding) -- only the escape is guaranteed, not certification
     r = solve.nonsmooth_ravine(lambda x: model(x), x0, verify_quasidiff=True)
     assert r.f == pytest.approx(-0.5, abs=1e-5)
-    assert abs(abs(r.x @ model.u2) - 1.0) < 1e-5
+    # near ±u2, f − f* = |u1ᵀx| + ½‖x ∓ u2‖² ≥ ½‖x ∓ u2‖²: the iterate is pinned only to the
+    # square root of the value gap (2.4e-4 off u2 at a 3e-8 gap on manylinux OpenBLAS)
+    # (the computed f carries a few ε of rounding on O(1) terms, hence the 8ε floor)
+    gap = max(r.f + 0.5, 0.0) + 8 * np.finfo(float).eps
+    assert abs(abs(r.x @ model.u2) - 1.0) <= np.sqrt(2.0 * gap)
     assert r.quasidiff["cert_level"] == "refute_only"
     assert not (r.quasidiff["refuted"] and r.converged)        # a refuted point is never reported converged
 
