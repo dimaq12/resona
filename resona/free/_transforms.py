@@ -19,6 +19,8 @@ library's spectral reads land on dynamics data.
 """
 from __future__ import annotations
 
+from .._core.errors import DomainError
+
 from typing import Callable, Sequence, Union
 
 import numpy as np
@@ -90,7 +92,7 @@ def r_transform(s: Spectrum, w: ArrayLike, tol: float = 1e-7) -> Union[float, np
             hi = np.where(high, hi, mid)
         mid = 0.5 * (lo + hi)
         if np.any(np.abs(G(mid) - wp) > tol * np.maximum(1.0 / scale, np.abs(wp))):
-            raise ValueError("r_transform: target out of achievable range "
+            raise DomainError("r_transform: target out of achievable range "
                              "(no z > λmax realizes this w)")
         out[pos] = mid - 1.0 / wp
     return float(out[0]) if np.isscalar(w) else out
@@ -120,7 +122,7 @@ def s_transform(s: Spectrum, w: ArrayLike, tol: float = 1e-7) -> Union[float, np
         hi = np.where(low, hi, mid)
     mid = 0.5 * (lo + hi)
     if np.any(np.abs(psi(mid) - wq) > tol * np.maximum(1.0, np.abs(wq))):
-        raise ValueError("s_transform: target out of achievable range")
+        raise DomainError("s_transform: target out of achievable range")
     out = (1 + wq) / wq * mid
     return float(out[0]) if np.isscalar(w) else out
 
@@ -154,13 +156,13 @@ def s_inverse(s: Spectrum, value: ArrayLike, w_max: float = 1.0,
 def _monotone_invert(fn, ws, rs, value, name, w_max):
     d = np.diff(rs)
     if not (np.all(d > 0) or np.all(d < 0)):
-        raise ValueError(f"{name} is not monotone on (0, {w_max}]: the "
+        raise DomainError(f"{name} is not monotone on (0, {w_max}]: the "
                          "inverse is ill-posed there — shrink w_max")
     sign = 1.0 if d[0] > 0 else -1.0
     v = np.atleast_1d(np.asarray(value, float))
     lo_r, hi_r = min(rs[0], rs[-1]), max(rs[0], rs[-1])
     if v.min() < lo_r or v.max() > hi_r:
-        raise ValueError(f"value outside {name}'s range [{lo_r:.6g}, "
+        raise DomainError(f"value outside {name}'s range [{lo_r:.6g}, "
                          f"{hi_r:.6g}] on (0, {w_max}]")
     idx = np.searchsorted(sign * rs, sign * v).clip(1, len(ws) - 1)
     lo, hi = ws[idx - 1].astype(float), ws[idx].astype(float)

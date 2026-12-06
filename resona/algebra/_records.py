@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Optional
 
-__all__ = ["PolarResult", "JointDiagResult"]
+__all__ = ["PolarResult", "JointDiagResult", "ProcrustesResult", "StreamingSVDResult"]
 
 
 @dataclass(frozen=True)
@@ -51,3 +51,34 @@ class JointDiagResult:
 
     def __iter__(self):
         return iter((self.basis, self.diagonals))
+
+
+@dataclass(frozen=True)
+class ProcrustesResult:
+    """Orthogonal Procrustes fit B ≈ scale · A R (``algebra.procrustes``).
+
+    ``rotation``  R, orthogonal / unitary (n, n), batched (..., n, n)
+    ``scale``     the optimal isotropic scale (1 unless ``scaling=True``)
+    ``residual``  ‖scale · A R − B‖_F
+    """
+
+    rotation: Any
+    scale: Any
+    residual: Any
+
+
+@dataclass(frozen=True)
+class StreamingSVDResult:
+    """Truncated SVD of a column stream (``algebra.streaming_svd``).
+
+    ``basis``                 U (m, rank), orthonormal columns
+    ``singular_values``       s (rank,), descending
+    ``n_samples``             number of columns seen
+    ``truncation_error_bound`` rigorous bound on ‖X − U Uᴴ X‖_F (sum of the
+                              norms of every discarded component)
+    """
+
+    basis: Any
+    singular_values: Any
+    n_samples: int
+    truncation_error_bound: float

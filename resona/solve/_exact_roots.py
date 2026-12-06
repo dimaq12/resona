@@ -1,0 +1,631 @@
+"""Certified polynomial roots in exact arithmetic.
+
+Pipeline (Python integers and Fractions throughout; no step depends on a
+fixed-width integer, so coefficient and Sturm-sequence growth never overflow):
+
+1. Yun square-free factorisation P = c·∏ Q_m^m over ℤ (or ℤ[i]) from the first
+   step: every Q_m is square-free, so each root of Q_m has multiplicity m.
+2. Real-coefficient factors: Sturm sequence, bisection on dyadic points with
+   exact integer sign evaluation, one real root per interval.
+3. Krawczyk test on each interval with a centred Taylor enclosure of q'
+   (q'(m + t) = Σ d_k t^k, so q'(X) ⊂ d₀ ± Σ_{k≥1}|d_k| r^k, free of the
+   dependency blow-up of a Horner enclosure).  K(X) ⊂ int X proves a unique
+   root; the interval is contracted to the working precision.
+4. Non-real roots: approximations at the working precision, then Gerschgorin
+   discs of the Weierstrass matrix diag(z) − w1ᵀ (wᵢ = q(zᵢ)/(lc·∏_{j≠i}(zᵢ − zⱼ)))
+   evaluated exactly: pairwise disjoint discs D(zᵢ − wᵢ, (n−1)|wᵢ|) each hold
+   exactly one root.  For a real factor the approximations are made
+   conjugation-symmetric, so the real-centred discs hold the real roots and
+   the others the non-real ones.
+5. Cluster order q (the precision the float64 roots lose): Mirkin additive
+   clustering of the float64 roots on s_ij = log((ρᵢ + ρⱼ)/|zᵢ − zⱼ|) with
+   threshold π = 0, ρᵢ = n|p(zᵢ)/p'(zᵢ)| the a-posteriori inclusion radius
+   evaluated exactly (π = 0: the inclusion discs overlap).  The largest
+   cluster is checked by Pellet's test on a disc around its median.
+"""
+from __future__ import annotations
+
+import itertools
+import math
+from fractions import Fraction as Fr
+
+import numpy as np
+
+from .._core.errors import PrecisionLoss
+
+__all__ = ["certify_polynomial"]
+
+
+# ------------------------------------------------------------------ ascending univariate helpers
+def _trim(p):
+    p = list(p)
+    while p and p[-1] == 0:
+        p.pop()
+    return p
+
+
+def _deriv(p):
+    return _trim([i * p[i] for i in range(1, len(p))])
+
+
+def _divmod(a, b):
+    a, b = _trim(a), _trim(b)
+    q = [Fr(0)] * max(1, len(a) - len(b) + 1)
+    r = [Fr(x) for x in a]
+    lb = b[-1]
+    while len(r) >= len(b) and r:
+        c = r[-1] / lb
+        dd = len(r) - len(b)
+        q[dd] = c
+        for i, y in enumerate(b):
+            r[i + dd] -= c * y
+        r = _trim(r)
+    return _trim(q), r
+
+
+def _ev(p, x):
+    acc = 0 * x
+    for c in reversed(p):
+        acc = acc * x + c
+    return acc
+
+
+def _taylor_shift(p, m):
+    """Coefficients of p(m + t), ascending, exact."""
+    c = list(p)
+    n = len(c)
+    for i in range(n):
+        for j in range(n - 2, i - 1, -1):
+            c[j] += m * c[j + 1]
+    return c
+
+
+def _int_primitive(p):
+    """Rational polynomial → integer polynomial with the same signs (positive scaling)."""
+    L = 1
+    for c in p:
+        c = Fr(c)
+        L = L * c.denominator // math.gcd(L, c.denominator)
+    ip = [int(Fr(c) * L) for c in p]
+    g = 0
+    for c in ip:
+        g = math.gcd(g, abs(c))
+    return [c // g for c in ip] if g else ip
+
+
+def _sturm(q):
+    s = [_trim([Fr(c) for c in q]), _deriv([Fr(c) for c in q])]
+    while s[-1] and len(s[-1]) > 1:
+        _, r = _divmod(s[-2], s[-1])
+        r = _trim([-x for x in r])
+        if not r:
+            break
+        s.append(r)
+    return s
+
+
+def _max_bits(seq):
+    b = 0
+    for p in seq:
+        for c in p:
+            c = Fr(c)
+            b = max(b, abs(c.numerator).bit_length(), c.denominator.bit_length())
+    return b
+
+
+def _to_dyadic(x):
+    x = Fr(x)
+    e = max(0, (x.denominator - 1).bit_length())
+    if x.denominator != 1 << e:
+        raise ArithmeticError("not dyadic")
+    return x.numerator, e
+
+
+def _sign_dyadic(ip, N, e):
+    """sign of p(N / 2^e), integer Horner (exact)."""
+    d = len(ip) - 1
+    acc = 0
+    for i in range(d, -1, -1):
+        acc = acc * N + ip[i] * (1 << (e * (d - i)))
+    return (acc > 0) - (acc < 0)
+
+
+def _sign_changes(iseq, x):
+    N, e = _to_dyadic(x)
+    vals = [v for v in (_sign_dyadic(p, N, e) for p in iseq) if v != 0]
+    return sum(1 for u, v in zip(vals, vals[1:]) if (u > 0) != (v > 0))
+
+
+def _round_rel(x, bits):
+    """x rounded to a dyadic with ``bits`` significant bits (nearest)."""
+    x = Fr(x)
+    if x == 0:
+        return x
+    e = abs(x.numerator).bit_length() - x.denominator.bit_length()
+    sh = bits - e
+    if sh >= 0:
+        return Fr(round(x * (1 << sh)), 1 << sh)
+    return Fr(round(x / (1 << -sh)) * (1 << -sh))
+
+
+def _floor_rel(x, ref, bits, up):
+    """x rounded outward (down / up) on the dyadic grid 2^(exp(ref) − bits)."""
+    x, ref = Fr(x), Fr(ref)
+    if ref == 0:
+        return x
+    e = abs(ref.numerator).bit_length() - ref.denominator.bit_length() - bits
+    sc = Fr(1 << -e) if e < 0 else Fr(1, 1 << e)       # 1 / grid
+    y = x * sc
+    k = math.ceil(y) if up else math.floor(y)
+    return Fr(k) / sc
+
+
+# ------------------------------------------------------------------ real roots: Sturm + Krawczyk
+def _isolate_real(q):
+    """Disjoint dyadic intervals (a, b], one real root each, of the square-free q (ascending ints)."""
+    seq = _sturm(q)
+    iseq = [_int_primitive(p) for p in seq]
+    lead = Fr(q[-1])
+    cb = 1 + max(abs(Fr(c) / lead) for c in q[:-1])
+    B = Fr(1 << (int(cb) + 1).bit_length())
+    stack, out = [(-B, B)], []
+    iq = iseq[0]
+    while stack:
+        a, b = stack.pop()
+        n = _sign_changes(iseq, a) - _sign_changes(iseq, b)
+        if n == 0:
+            continue
+        if n == 1:
+            out.append((a, b))
+            continue
+        mid = (a + b) / 2
+        k = 2
+        while _sign_dyadic(iq, *_to_dyadic(mid)) == 0:      # a root on the split point: shift
+            mid = (a + b) / 2 + (b - a) / (1 << (k + 3))
+            k += 1
+        stack.append((a, mid))
+        stack.append((mid, b))
+    return sorted(out), _max_bits(seq)
+
+
+def _iv_mul(x, y):
+    p = (x[0] * y[0], x[0] * y[1], x[1] * y[0], x[1] * y[1])
+    return min(p), max(p)
+
+
+def _taylor_shift_dyadic(p, m):
+    """p(m + t) for an integer polynomial p and a dyadic m = N/2^e, in integer arithmetic:
+    2^(e·n)·p((N + s)/2^e) = Σ c_k s^k, so the coefficient of t^k is c_k / 2^(e(n−k))."""
+    N, e = _to_dyadic(m)
+    n = len(p) - 1
+    c = [int(p[i]) << (e * (n - i)) for i in range(n + 1)]
+    for i in range(n + 1):
+        for j in range(n - 1, i - 1, -1):
+            c[j] += N * c[j + 1]
+    return [Fr(c[k], 1 << (e * (n - k))) for k in range(n + 1)]
+
+
+def _deriv_enclosure(dq, m, r):
+    try:
+        d = _taylor_shift_dyadic(dq, m)
+    except (ArithmeticError, TypeError, ValueError):
+        d = _taylor_shift(dq, m)
+    B = Fr(0)
+    rk = Fr(1)
+    for k in range(1, len(d)):
+        rk *= r
+        B += abs(d[k]) * rk
+    return d[0] - B, d[0] + B
+
+
+def _krawczyk(q, X, bits):
+    """Krawczyk certification of [a, b] (one simple root of q inside), then contraction.
+
+    The Krawczyk test runs at a short precision (≤ 64 bits); once K(X) ⊂ int X
+    the root is unique in X and q changes sign across it, so the interval is
+    contracted to hi − lo ≤ 2^-bits·max(|lo|, |hi|) by exact dyadic sign
+    bisection (integer Horner, no rational normalisation).
+    """
+    ok, (a, b) = _krawczyk_core(q, X, min(bits, 64))
+    if not ok or a == b:
+        return ok, (a, b)
+    sa = _sign_dyadic(q, *_to_dyadic(a))
+    if sa == 0:
+        return True, (a, a)
+    tol = Fr(1, 1 << bits)
+    while (b - a) > tol * max(abs(a), abs(b)):
+        mid = (a + b) / 2
+        sm = _sign_dyadic(q, *_to_dyadic(mid))
+        if sm == 0:
+            return True, (mid, mid)
+        if sm == sa:
+            a = mid
+        else:
+            b = mid
+    return True, (a, b)
+
+
+def _krawczyk_core(q, X, bits):
+    a, b = Fr(X[0]), Fr(X[1])
+    dq = _deriv(q)
+    certified = False
+    sa = _ev(q, a)
+    for _ in range(4 * bits + 400):
+        if certified and (b - a) <= Fr(1, 1 << bits) * max(abs(a), abs(b)):
+            break
+        m = (a + b) / 2
+        dm = _ev(dq, m)
+        progressed = False
+        if dm != 0:
+            Y = _round_rel(1 / dm, 64)            # any Y is valid; a short dyadic keeps rationals small
+            D = _deriv_enclosure(dq, m, (b - a) / 2)
+            lo1, hi1 = sorted((1 - Y * D[0], 1 - Y * D[1]))
+            Kc = m - Y * _ev(q, m)
+            R = _iv_mul((lo1, hi1), (a - m, b - m))
+            K = (Kc + R[0], Kc + R[1])
+            if a < K[0] and K[1] < b:
+                certified = True
+            elif K[1] < a or K[0] > b:
+                return False, (a, b)
+            na, nb = max(a, K[0]), min(b, K[1])
+            ref = max(abs(na), abs(nb))
+            na = max(a, _floor_rel(na, ref, bits + 32, up=False))
+            nb = min(b, _floor_rel(nb, ref, bits + 32, up=True))
+            if nb - na < (b - a) * Fr(3, 4):
+                a, b = na, nb
+                sa = _ev(q, a)
+                progressed = True
+        if not progressed:                         # bisect toward the sign change
+            mid = (a + b) / 2
+            sm = _ev(q, mid)
+            if sm == 0:
+                return True, (mid, mid)
+            if (sa > 0) != (sm > 0) or sa == 0:
+                b = mid
+            else:
+                a, sa = mid, sm
+    return certified, (a, b)
+
+
+# ------------------------------------------------------------------ complex roots: Weierstrass discs
+def _gauss(c):
+    """(re, im) Fractions of an exact coefficient (Fraction / int / _GaussQ)."""
+    if hasattr(c, "re") and hasattr(c, "im") and not isinstance(c, (int, Fr)):
+        return Fr(c.re), Fr(c.im)
+    return Fr(c), Fr(0)
+
+
+def _cmul(x, y):
+    return x[0] * y[0] - x[1] * y[1], x[0] * y[1] + x[1] * y[0]
+
+
+def _cdiv(x, y):
+    n = y[0] * y[0] + y[1] * y[1]
+    return (x[0] * y[0] + x[1] * y[1]) / n, (x[1] * y[0] - x[0] * y[1]) / n
+
+
+def _cev(p_asc, z):
+    acc = (Fr(0), Fr(0))
+    for c in reversed(p_asc):
+        acc = _cmul(acc, z)
+        acc = (acc[0] + c[0], acc[1] + c[1])
+    return acc
+
+
+def _discs_disjoint(c, r2, n1):
+    """Pairwise disjointness of discs D(cᵢ, n1·√r2ᵢ), exact."""
+    k = len(c)
+    for i in range(k):
+        for j in range(i + 1, k):
+            dx, dy = c[i][0] - c[j][0], c[i][1] - c[j][1]
+            D2 = dx * dx + dy * dy
+            L = D2 - n1 * n1 * (r2[i] + r2[j])
+            if L <= 0 or L * L <= 4 * n1 ** 4 * r2[i] * r2[j]:
+                return False
+    return True
+
+
+def _weierstrass(q_asc, z):
+    """Exact Gerschgorin–Weierstrass discs for approximations z (list of (re, im) Fractions).
+
+    Returns (centres, squared |w|, n − 1) or None when two approximations coincide."""
+    n = len(z)
+    lead = q_asc[-1]
+    cen, r2 = [], []
+    for i in range(n):
+        den = lead
+        for j in range(n):
+            if j != i:
+                dz = (z[i][0] - z[j][0], z[i][1] - z[j][1])
+                if dz == (0, 0):
+                    return None
+                den = _cmul(den, dz)
+        w = _cdiv(_cev(q_asc, z[i]), den)
+        cen.append((z[i][0] - w[0], z[i][1] - w[1]))
+        r2.append(w[0] * w[0] + w[1] * w[1])
+    return cen, r2, n - 1
+
+
+def _mp_approx(q_high, dps):
+    """All roots of a square-free factor at ``dps`` digits (mpmath; Aberth fallback)."""
+    try:
+        import mpmath as mp
+    except ImportError as exc:                     # the 'exact' extra
+        raise PrecisionLoss("non-real roots need mpmath (pip install resona[exact])") from exc
+    from ._solve_v5 import _aberth, _mp_coeffs, _no_convergence
+    deg = len(q_high) - 1
+    old = mp.mp.dps
+    try:
+        mp.mp.dps = dps
+        cs = _mp_coeffs(mp, q_high)
+        try:
+            z = mp.polyroots(cs[::-1], maxsteps=max(200, 6 * deg), extraprec=2 * dps, asc=True)
+        except (_no_convergence(mp), TypeError):
+            with np.errstate(all="ignore"):
+                z0 = np.roots(np.array([complex(c) for c in q_high]))
+            k = np.arange(deg)
+            z0 = z0 + 1e-10 * (1 + np.abs(z0)) * np.exp(1j * (2.39996 * k + 0.3))
+            z = _aberth(mp, cs, [mp.mpc(complex(x)) for x in z0], 200 + 20 * deg, dps)
+        out = []
+        for x in z:
+            x = mp.mpc(x)
+            out.append((_mpf_to_fr(mp, x.real), _mpf_to_fr(mp, x.imag)))
+        return out
+    finally:
+        mp.mp.dps = old
+
+
+def _mpf_to_fr(mp, x):
+    sign, man, exp, _ = mp.mpf(x)._mpf_
+    man = -int(man) if sign else int(man)
+    return Fr(man) * (Fr(2) ** exp) if exp >= 0 else Fr(man, 1 << -exp)
+
+
+# ------------------------------------------------------------------ clustering (Mirkin, π = 0) + Pellet
+def mirkin_partition(S, pi=0.0):
+    """Sequential additive (ADDI-S) clustering of a similarity matrix at threshold ``pi``.
+
+    Each round seeds with the pair of largest S_ij − π among the free items and
+    grows / shrinks the cluster by the rule a(k, C) > λ(C)/2 (a: mean link of k
+    to C, λ: mean within-C link).  Returns index lists (singletons included).
+    """
+    n = S.shape[0]
+    A = S - pi
+    np.fill_diagonal(A, np.nan)
+    free = set(range(n))
+    clusters = []
+    while len(free) >= 2:
+        idx = sorted(free)
+        sub = A[np.ix_(idx, idx)]
+        if not np.any(np.nan_to_num(sub, nan=-np.inf) > 0):
+            break
+        i, j = np.unravel_index(np.nanargmax(sub), sub.shape)
+        C = {idx[i], idx[j]}
+        for _ in range(4 * n):
+            Cl = sorted(C)
+            lam = float(np.nanmean(A[np.ix_(Cl, Cl)])) if len(Cl) >= 2 else 0.0
+            changed = False
+            for k in idx:
+                links = [A[k, c] for c in Cl if c != k]
+                if not links:
+                    continue
+                a = float(np.mean(links))
+                if k not in C and a > lam / 2 and a > 0:
+                    C.add(k)
+                    changed = True
+                elif k in C and len(C) > 2 and a <= lam / 2:
+                    C.discard(k)
+                    changed = True
+            if not changed:
+                break
+        clusters.append(sorted(C))
+        free -= C
+    clusters += [[k] for k in sorted(free)]
+    return clusters
+
+
+def _naive_roots(p_asc):
+    """float64 roots of p, solved on a power-of-two rescaled copy (no overflow, exact scaling)."""
+    cs = [_gauss(c) for c in p_asc]
+    n = len(cs) - 1
+    lead = cs[-1]
+    lead2 = lead[0] * lead[0] + lead[1] * lead[1]
+    # Fujiwara-type scale 2^k ≈ max |c_i/c_n|^(1/(n−i))
+    best = -math.inf
+    for i, c in enumerate(cs[:-1]):
+        m2 = (c[0] * c[0] + c[1] * c[1]) / lead2
+        if m2:
+            l2 = (math.log2(m2.numerator) - math.log2(m2.denominator)) / 2
+            best = max(best, l2 / (n - i))
+    k = int(math.floor(best)) if math.isfinite(best) else 0
+    s = Fr(2) ** k if k >= 0 else Fr(1, 1 << -k)
+    sc = [(c[0] * s ** i, c[1] * s ** i) for i, c in enumerate(cs)]
+    big = max(max(abs(c[0]), abs(c[1])) for c in sc)
+    with np.errstate(all="ignore"):
+        coeff = np.array([complex(float(c[0] / big), float(c[1] / big)) for c in reversed(sc)])
+        if not np.any(coeff.imag):
+            coeff = coeff.real
+        z = np.roots(coeff) * float(s)
+    return z
+
+
+def _inclusion_radii(p_asc, z):
+    cs = [_gauss(c) for c in p_asc]
+    dcs = [(i * c[0], i * c[1]) for i, c in enumerate(cs)][1:]
+    n = len(cs) - 1
+    rho = []
+    for zi in z:
+        zz = (Fr(float(np.real(zi))), Fr(float(np.imag(zi))))
+        p = _cev(cs, zz)
+        dp = _cev(dcs, zz)
+        np2 = p[0] * p[0] + p[1] * p[1]
+        nd2 = dp[0] * dp[0] + dp[1] * dp[1]
+        if nd2 == 0:
+            rho.append(math.inf)
+        else:
+            rho.append(n * math.sqrt(float(np2 / nd2)) if np2 else 0.0)
+    return np.asarray(rho)
+
+
+def _shifted_log_mags(p_asc, center):
+    """log|a_i| of p(c + t) = Σ a_i t^i (exact Gaussian-rational Taylor shift)."""
+    c = [_gauss(x) for x in p_asc]
+    n = len(c)
+    for i in range(n):
+        for j in range(n - 2, i - 1, -1):
+            t = _cmul(center, c[j + 1])
+            c[j] = (c[j][0] + t[0], c[j][1] + t[1])
+    out = []
+    for a in c:
+        m2 = a[0] * a[0] + a[1] * a[1]
+        out.append(0.5 * _flog(m2) if m2 else -math.inf)
+    return out
+
+
+def _pellet(lmag, R):
+    """Pellet's test on |x − c| < R from the log-magnitudes of the shifted coefficients:
+    |a_q| R^q > Σ_{i≠q} |a_i| R^i proves exactly q roots in the disc.  The root count, or None."""
+    n = len(lmag)
+    lR = _flog(Fr(R))
+    logs = [v + i * lR if v > -math.inf else -math.inf for i, v in enumerate(lmag)]
+    top = max(logs)
+    for qq in range(n):
+        if logs[qq] == -math.inf:
+            continue
+        rest = [v for i, v in enumerate(logs) if i != qq and v > -math.inf]
+        if not rest:
+            return qq
+        mx = max(rest)
+        lrest = mx + math.log(sum(math.exp(v - mx) for v in rest))
+        if logs[qq] > lrest + 1e-9 * max(1.0, abs(top)):     # margin far above float rounding
+            return qq
+    return None
+
+
+def _flog(x):
+    """Natural log of a positive Fraction (no float overflow)."""
+    return math.log(x.numerator) - math.log(x.denominator)
+
+
+def cluster_order(p_asc, cluster_tol):
+    """(q, threshold): the cluster order of the float64 roots and the threshold used."""
+    z = _naive_roots(p_asc)
+    if len(z) <= 1:
+        return 1, (0.0 if cluster_tol == "auto" else float(cluster_tol))
+    if cluster_tol != "auto":
+        tol = float(cluster_tol)
+        return max(int(np.sum(np.abs(z - r) < tol)) for r in z), tol
+    rho = _inclusion_radii(p_asc, z)
+    D = np.abs(z[:, None] - z[None, :])
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        S = np.log((rho[:, None] + rho[None, :]) / np.maximum(D, 1e-320))
+    S = np.where(np.isnan(S), 745.0, np.clip(S, -745.0, 745.0))     # 0/0: coincident float roots
+    cl = mirkin_partition(S, 0.0)
+    big = max(cl, key=len)
+    q = len(big)
+    thr = max((float(D[i, j]) for i, j in itertools.combinations(big, 2)), default=0.0)
+    if q > 1:
+        zc = z[big]
+        med = complex(float(np.median(zc.real)), float(np.median(zc.imag)))
+        cen = (_round_rel(Fr(med.real), 40), _round_rel(Fr(med.imag), 40))
+        spread = float(np.max(np.abs(zc - med)))
+        others = np.delete(z, big)
+        far = float(np.min(np.abs(others - med))) if len(others) else 10.0 * (spread + 1.0)
+        lo, hi = max(spread * 1.01, far * 1e-12, 1e-300), far * 0.99
+        if len(others) and lo < hi:
+            lmag = _shifted_log_mags(p_asc, cen)
+            for R in np.geomspace(lo, hi, 24):
+                k = _pellet(lmag, Fr(float(R)))
+                if k is not None:
+                    break
+            else:
+                k = None
+        else:
+            k = None
+        # only a Pellet-certified cluster raises the order; an uncertified merge (e.g. the
+        # ill-conditioned but well separated roots of Wilkinson's polynomial) does not
+        q = k if (k is not None and k >= 2) else 1
+        if q == 1:
+            thr = 0.0
+    return q, thr
+
+
+# ------------------------------------------------------------------ driver
+def certify_polynomial(exact_high, factors, target_digits, cluster_tol):
+    """Certified distinct roots of the polynomial with exact highest-first coefficients.
+
+    ``factors`` = Yun output [(m, Q_m highest-first integral)].  Returns a dict
+    with roots (list of complex / Fraction midpoints), multiplicity, intervals
+    (('real', lo, hi) Fractions or ('disc', centre (re, im), r²·(n−1)²)),
+    q, dps, threshold, sturm_bits.
+    """
+    p_asc = list(reversed(exact_high))
+    while p_asc and p_asc[-1] == 0:
+        p_asc.pop()
+    maxmult = max(m for m, _ in factors)
+    q, thr = cluster_order(p_asc, cluster_tol)
+    q = max(q, maxmult)
+    dps = q * int(target_digits) + 15
+    bits = int(math.ceil(dps * math.log2(10))) + 8
+    out = []                                       # (kind, value, mult, interval)
+    sturm_bits = 0
+    for m, Qh in factors:
+        cplx = any(hasattr(c, "im") and not isinstance(c, (int, Fr)) for c in Qh)
+        if cplx:
+            qa = [_gauss(c) for c in reversed(Qh)]
+            _complex_roots(Qh, qa, [], m, dps, out)
+            continue
+        qa = [int(Fr(c)) for c in reversed(Qh)]
+        if qa[0] == 0:                             # exact root 0 (square-free: once)
+            out.append(("real", Fr(0), m, (Fr(0), Fr(0))))
+            qa = qa[1:]
+        if len(qa) <= 1:
+            continue
+        if len(qa) == 2:                           # linear: exact rational root
+            r = Fr(-qa[0], qa[1])
+            out.append(("real", r, m, (r, r)))
+            continue
+        ivs, sb = _isolate_real(qa)
+        sturm_bits = max(sturm_bits, sb)
+        reals = []
+        for X in ivs:
+            ok, Y = _krawczyk(qa, X, bits)
+            if not ok:
+                raise PrecisionLoss("polynomial_roots_exact: Krawczyk test failed on an isolated real root")
+            reals.append(Y)
+            out.append(("real", (Y[0] + Y[1]) / 2, m, Y))
+        n_cplx = len(qa) - 1 - len(reals)
+        if n_cplx:
+            Qr = list(reversed(qa))
+            _complex_roots(Qr, [(Fr(c), Fr(0)) for c in qa], reals, m, dps, out)
+    return dict(roots=out, q=q, dps=dps, threshold=thr, sturm_bits=sturm_bits)
+
+
+def _complex_roots(Q_high, qa, reals, m, dps, out):
+    """Certify the non-real roots of a square-free factor by exact Weierstrass discs."""
+    n = len(qa) - 1
+    wp = dps
+    for _ in range(4):
+        z = _mp_approx(Q_high, wp)
+        bits = int(math.ceil(wp * math.log2(10))) + 8
+        z = [(_round_rel(a, bits), _round_rel(b, bits)) for a, b in z]
+        if reals is not None and all(c[1] == 0 for c in qa):
+            # conjugation-symmetric approximations: real midpoints + exact conjugate pairs
+            z.sort(key=lambda t: abs(t[1]))
+            nr = len(reals)
+            rest = z[nr:]
+            upper = sorted([t for t in rest if t[1] > 0], key=lambda t: (t[0], t[1]))
+            if 2 * len(upper) != len(rest):
+                wp *= 2
+                continue
+            z = [((a + b) / 2, Fr(0)) for a, b in reals] + upper + [(t[0], -t[1]) for t in upper]
+        W = _weierstrass(qa, z)
+        if W is not None and _discs_disjoint(W[0], W[1], W[2]):
+            cen, r2, n1 = W
+            for i, (c, rr) in enumerate(zip(cen, r2)):
+                if reals and i < len(reals) and all(cc[1] == 0 for cc in qa):
+                    continue                       # real roots keep their Krawczyk intervals
+                out.append(("disc", c, m, (c, rr * n1 * n1)))
+            return
+        wp *= 2
+    raise PrecisionLoss(f"polynomial_roots_exact: could not certify the non-real roots of a degree-{n} factor")

@@ -62,6 +62,8 @@ primary check.
 """
 from __future__ import annotations
 
+from .._core.errors import OperatorAccessError, ShapeError
+
 import warnings
 
 import numpy as np
@@ -88,10 +90,10 @@ def _coerce(A, N, rmatvec, assume_self_adjoint=False):
     from .._core._backend import _astype, _xp
     if callable(A):
         if N is None:
-            raise ValueError("brown: a matvec needs N (and rmatvec = A^*·x for a "
+            raise OperatorAccessError("brown: a matvec needs N (and rmatvec = A^*·x for a "
                              "non-symmetric / non-Hermitian operator)")
         if rmatvec is None and not assume_self_adjoint:
-            raise ValueError(
+            raise OperatorAccessError(
                 "brown: a non-dense operator needs rmatvec=A^*·x; pass the "
                 "adjoint, or assume_self_adjoint=True for a genuinely "
                 "self-adjoint A")
@@ -139,7 +141,7 @@ def log_potential(A, z, N: int | None = None, rmatvec=None, k: int = 64,
 
     if exact:
         if callable(A):
-            raise ValueError("log_potential(exact=True) needs a dense array A")
+            raise OperatorAccessError("log_potential(exact=True) needs a dense array A")
         M = np.asarray(A, complex)
         n = M.shape[0]
         if eta2 == 0.0:                          # S(z) = (1/N) log|det(M − z)|, O(N²) per z
@@ -216,9 +218,9 @@ def _grid(grid):
     elif len(grid) == 2:
         xs, ys = np.asarray(grid[0], float), np.asarray(grid[1], float)
     else:
-        raise ValueError("grid = (xmin,xmax,ymin,ymax,n) or (xs, ys)")
+        raise ShapeError("grid = (xmin,xmax,ymin,ymax,n) or (xs, ys)")
     if len(xs) < 3 or len(ys) < 3:
-        raise ValueError(
+        raise ShapeError(
             "brown: grid needs ≥3 points per axis (the 5-point Laplacian has an "
             f"empty interior otherwise); got {len(xs)}×{len(ys)}")
     X, Y = np.meshgrid(xs, ys)                   # X[i,j]=xs[j], Y[i,j]=ys[i]
@@ -432,7 +434,7 @@ def brown_boxplus(A, B, N: int | None = None, grid=(-2.2, 2.2, -2.2, 2.2, 21),
     matA, rmvA, n = _coerce(A, N, rmatvecA, assume_self_adjoint)
     matB, rmvB, nB = _coerce(B, N, rmatvecB, assume_self_adjoint)
     if n != nB:
-        raise ValueError(f"A and B must act on the same dimension ({n} vs {nB})")
+        raise ShapeError(f"A and B must act on the same dimension ({n} vs {nB})")
     Ad = np.asarray(A) if exact else None        # dense fast path for the symm. measure
     Bd = np.asarray(B) if exact else None
 

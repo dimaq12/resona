@@ -21,6 +21,8 @@ orientation information the spectrum alone discards (Horn's obstruction).
 """
 from __future__ import annotations
 
+from .._core.errors import DomainError
+
 import warnings
 from typing import Callable, Mapping, Sequence
 
@@ -55,10 +57,10 @@ def order_matrix(seq: Sequence[int], m: int | None = None,
     """
     x = np.asarray(seq, dtype=np.int64).ravel()
     if x.size and x.min() < 0:
-        raise ValueError("order_matrix expects non-negative integer symbols 0..m-1")
+        raise DomainError("order_matrix expects non-negative integer symbols 0..m-1")
     mm = int(m) if m is not None else (int(x.max()) + 1 if x.size else 0)
     if x.size and x.max() >= mm:
-        raise ValueError(f"symbol {int(x.max())} outside alphabet 0..{mm - 1}")
+        raise DomainError(f"symbol {int(x.max())} outside alphabet 0..{mm - 1}")
     H = np.zeros((x.size, mm))
     H[np.arange(x.size), x] = 1.0
     counts = H.sum(axis=0)

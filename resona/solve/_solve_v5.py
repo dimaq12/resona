@@ -40,6 +40,8 @@ from typing import Callable, Sequence
 import numpy as np
 
 from .._core._backend import _xp, _host, _put, _iscomplex, _dtype_of, _astype, _probe_operator
+from .._core.errors import (DomainError, InvalidArgument, NonFiniteInput, OperatorAccessError, PrecisionLoss,
+                            ShapeError, UnsupportedType)
 
 __all__ = ["exact_poly", "catastrophe_solve", "rayleigh_polish"]
 
@@ -141,10 +143,10 @@ def _exact_coeff(c):
     if isinstance(c, (complex, np.complexfloating)):
         c = complex(c)
         if not (np.isfinite(c.real) and np.isfinite(c.imag)):
-            raise ValueError(f"catastrophe_solve: non-finite coefficient {c!r}")
+            raise NonFiniteInput(f"catastrophe_solve: non-finite coefficient {c!r}")
         return _GaussQ(Fraction(c.real), Fraction(c.imag)) if c.imag else Fraction(c.real)
     if isinstance(c, (float, np.floating)) and not np.isfinite(float(c)):
-        raise ValueError(f"catastrophe_solve: non-finite coefficient {c!r}")
+        raise NonFiniteInput(f"catastrophe_solve: non-finite coefficient {c!r}")
     if isinstance(c, np.integer):
         return Fraction(int(c))
     try:
@@ -154,7 +156,7 @@ def _exact_coeff(c):
     try:                                    # mpmath mpf / mpc and the like
         z = complex(c)
     except (TypeError, ValueError):
-        raise TypeError(f"catastrophe_solve: unsupported coefficient {c!r}") from None
+        raise UnsupportedType(f"catastrophe_solve: unsupported coefficient {c!r}") from None
     return _exact_coeff(z)
 
 
@@ -269,7 +271,7 @@ def _yun_square_free(coeffs):
     p = _p_strip([_exact_coeff(c) for c in coeffs])
     if len(p) < 2:
         if not p:
-            raise ValueError("catastrophe_solve: the zero polynomial has no roots")
+            raise DomainError("catastrophe_solve: the zero polynomial has no roots")
         return []
     p = _p_integral(p)
     dp = _p_deriv(p)
@@ -288,7 +290,7 @@ def _yun_square_free(coeffs):
             out.append((m, _p_integral(a)))
         m += 1
     if sum(k * (len(q) - 1) for k, q in out) != len(p) - 1:   # internal consistency
-        raise ArithmeticError("square-free factorization lost degree")
+        raise PrecisionLoss("square-free factorization lost degree")
     return out
 
 
@@ -471,7 +473,7 @@ def catastrophe_solve(coeffs_exact: Sequence, target_digits: int = 15,
     cplx = any(isinstance(c, _GaussQ) for c in exact)
     naive = np.roots([complex(c) if cplx else float(c) for c in exact])  # cheap float64 solve
     if not factors:
-        raise ValueError("catastrophe_solve needs a polynomial of degree >= 1")
+        raise DomainError("catastrophe_solve needs a polynomial of degree >= 1")
     q = max(int(np.sum(np.abs(naive - r) < cluster_tol)) for r in naive) if len(naive) else 1
     q = max(q, max(m for m, _ in factors))
     dps = max(q, 1) * target_digits + 15                   # budget = q × digits
@@ -519,7 +521,7 @@ def _check_hermitian(A, mv, N, dense):
                  + np.linalg.norm(u) * np.linalg.norm(Aw))
         ok = abs(lhs - rhs) <= 1e-9 * scale + 1e-300
     if not ok:
-        raise ValueError("rayleigh_polish(symmetric=True) got a non-Hermitian "
+        raise DomainError("rayleigh_polish(symmetric=True) got a non-Hermitian "
                          "operator; pass symmetric=False or use resona.cloud")
 
 
@@ -580,10 +582,15 @@ def rayleigh_polish(A, sigma: float, N: int | None = None, iters: int = 6,
     polish step as a primitive: resona supplies the matrix-free seed, this
     spends the refinement only on the targeted eigenvalue.
     """
+    return _rayleigh_run(A, sigma, N, iters, v0, seed, tol, symmetric, stacklevel=3)[0]
+
+
+def _rayleigh_run(A, sigma, N, iters, v0, seed, tol, symmetric, stacklevel=2):
+    """Body of rayleigh_polish; returns (lam, info) with info = {solves, scale, residual}."""
     if int(iters) != iters or iters < 0:
-        raise ValueError(f"rayleigh_polish needs an integer iters >= 0, got {iters!r}")
+        raise InvalidArgument(f"rayleigh_polish needs an integer iters >= 0, got {iters!r}")
     if not tol >= 0:
-        raise ValueError(f"rayleigh_polish needs tol >= 0, got {tol!r}")
+        raise InvalidArgument(f"rayleigh_polish needs tol >= 0, got {tol!r}")
     iters = int(iters)
     dense = not callable(A)
     rmv = None
@@ -591,7 +598,7 @@ def rayleigh_polish(A, sigma: float, N: int | None = None, iters: int = 6,
         A = np.asarray(A)
         A = A.astype(complex if np.iscomplexobj(A) else float, copy=False)
         if A.ndim != 2 or A.shape[0] != A.shape[1]:
-            raise ValueError(f"rayleigh_polish needs a square matrix, got shape {A.shape}")
+            raise ShapeError(f"rayleigh_polish needs a square matrix, got shape {A.shape}")
         N = A.shape[0]
         mv = lambda x: A @ x
         if not symmetric:
@@ -599,7 +606,7 @@ def rayleigh_polish(A, sigma: float, N: int | None = None, iters: int = 6,
             rmv = lambda x: AH @ x
     else:
         if N is None:
-            raise ValueError("rayleigh_polish(matvec, ...) needs N")
+            raise OperatorAccessError("rayleigh_polish(matvec, ...) needs N")
         mv = A
         if not symmetric:
             rmv = getattr(A, "rmatvec", None)
@@ -616,9 +623,11 @@ def rayleigh_polish(A, sigma: float, N: int | None = None, iters: int = 6,
     sigma = float(sigma)
     I = np.eye(N) if dense else None
     state = dict(checked=not symmetric)
+    stats = dict(solves=0, scale=0.0)
 
     def shifted_solve(shift, x, adjoint=False):
         """Unit (A − shift)⁻¹x (adjoint: (A − shift)⁻ᴴx), or None if singular."""
+        stats["solves"] += 1
         if dense:
             M = (AH if adjoint else A).copy()
             M.flat[::N + 1] -= np.conj(shift) if adjoint else shift
@@ -690,6 +699,7 @@ def rayleigh_polish(A, sigma: float, N: int | None = None, iters: int = 6,
     r_fixed = rho_prev = None               # last fixed-shift residual / rate
     in_basin = False                        # contraction-rate basin test passed
     Av = np.asarray(mv(v))
+    stats["scale"] = max(stats["scale"], float(np.linalg.norm(Av)))
     Vs, AVs = ([v], [Av]) if symmetric else (None, None)
     for _ in range(iters - 1 if left else iters):
         # the pair is already exact to rounding: the shifted operator is
@@ -714,6 +724,7 @@ def rayleigh_polish(A, sigma: float, N: int | None = None, iters: int = 6,
                 Av = np.asarray(mv(v))
             break                           # matrix-free breakdown: keep the last lam
         Avn = np.asarray(mv(vn))
+        stats["scale"] = max(stats["scale"], float(np.linalg.norm(Avn)))
         theta = quotient(vn, Avn, None)
         res = float(np.linalg.norm(Avn - theta * vn))
         if Vs is not None:
@@ -765,22 +776,24 @@ def rayleigh_polish(A, sigma: float, N: int | None = None, iters: int = 6,
                 f"rayleigh_polish converged to lam = {lam!r}, which is not the "
                 f"eigenvalue nearest sigma = {sigma!r} (an eigenvalue lies within "
                 f"{bound:.2e} of sigma); pass a closer sigma or more iters",
-                RuntimeWarning, stacklevel=2)
+                RuntimeWarning, stacklevel=stacklevel)
     nAv = float(np.linalg.norm(Av))
-    rel = float(np.linalg.norm(Av - lam * v)) / max(1.0, abs(lam), nAv)
+    stats["residual"] = float(np.linalg.norm(Av - lam * v))
+    stats["scale"] = max(stats["scale"], nAv)
+    rel = stats["residual"] / max(1.0, abs(lam), nAv)
     if not rel <= 1e-3:
         warnings.warn(
             f"rayleigh_polish did not converge to a real eigenpair: relative "
             f"residual ||Av - lam v|| / max(1, |lam|, ||Av||) = {rel:.2e} > 1e-3 "
             f"(complex eigenvalues near sigma, a poor seed, or too few iterations)",
-            RuntimeWarning, stacklevel=2)
+            RuntimeWarning, stacklevel=stacklevel)
     elif left_failed is not None:
         warnings.warn(
             f"rayleigh_polish(symmetric=False): no left eigenvector was reached at "
             f"lam = {lam!r} (adjoint relative residual {left_failed:.1e} > 1e-3), so the "
             f"eigenvalue's conditioning cannot be checked; lam may be only a "
             f"pseudo-eigenvalue, possibly far from every eigenvalue of A",
-            RuntimeWarning, stacklevel=2)
+            RuntimeWarning, stacklevel=stacklevel)
     elif u is not None:
         c = abs(np.vdot(u, v)) / max(np.linalg.norm(u) * np.linalg.norm(v), 1e-300)
         if c <= 1e-6:
@@ -790,8 +803,8 @@ def rayleigh_polish(A, sigma: float, N: int | None = None, iters: int = 6,
                 f"vectors, condition number ~{1.0 / max(c, 1e-300):.1e}); lam = {lam!r} "
                 f"is only a pseudo-eigenvalue — exact for a perturbation at the "
                 f"residual level, possibly far from every eigenvalue of A",
-                RuntimeWarning, stacklevel=2)
-    return lam
+                RuntimeWarning, stacklevel=stacklevel)
+    return lam, stats
 
 
 # ── array helpers over numpy and device (torch / CuPy) arrays.  A numpy argument

@@ -12,6 +12,8 @@ O(N), one and two factors of N below dense eig (O(N²)) and diagonalization
 """
 from __future__ import annotations
 
+from .._core.errors import DomainError, NonFiniteInput, OperatorAccessError, ShapeError
+
 import math
 
 import numpy as np
@@ -126,7 +128,7 @@ def _ref_residual(ref, N):
     a REFERENCE spectrum (same operator class/family), on N quantiles."""
     r = np.sort(np.asarray(ref, float).ravel())
     if r.size < 2:
-        raise ValueError("ref needs at least 2 levels")
+        raise ShapeError("ref needs at least 2 levels")
     if r.size != N:                                   # resample to N quantiles
         r = np.interp((np.arange(N) + 0.5) / N, (np.arange(r.size) + 0.5) / r.size, r)
     span = float(r[-1] - r[0])
@@ -161,7 +163,7 @@ def _pair_residual(ref, N):
     r1, r2 = sorted((np.asarray(r, float).ravel() for r in ref), key=len)
     D1, D2 = len(r1), len(r2)
     if D1 < 3:
-        raise ValueError("ref pair: each reference spectrum needs ≥ 3 levels")
+        raise ShapeError("ref pair: each reference spectrum needs ≥ 3 levels")
     a1, b1, x1 = _ab_of(r1)
     a2, b2, x2 = _ab_of(r2)
     q1, q2 = (np.arange(D1) + 0.5) / D1, (np.arange(D2) + 0.5) / D2
@@ -222,14 +224,14 @@ def beta_spectrum(E0: float, Emax: float, mu1, mu2, N: int,
                 np.sort(_beta_ppf((np.arange(N) + 0.5) / N, *ab) + res), 0.0, 1.0)
             return (levels, ab) if return_params else levels
         if mu1 is None or mu2 is None:
-            raise ValueError("pass both mu1 and mu2, or neither")
+            raise OperatorAccessError("pass both mu1 and mu2, or neither")
         levels, ab = beta_spectrum(E0, Emax, mu1, mu2, N, return_params=True)
         levels = np.clip(np.sort(levels + (Emax - E0) * res), E0, Emax)
         return (levels, ab) if return_params else levels
     if mu1 is None or mu2 is None:
-        raise ValueError("beta_spectrum needs mu1 and mu2 (or ref=(lam_D1, lam_D2))")
+        raise OperatorAccessError("beta_spectrum needs mu1 and mu2 (or ref=(lam_D1, lam_D2))")
     if not all(np.isfinite([E0, Emax, mu1, mu2])):
-        raise ValueError(f"beta_spectrum: non-finite input "
+        raise NonFiniteInput(f"beta_spectrum: non-finite input "
                          f"(E0={E0}, Emax={Emax}, mu1={mu1}, mu2={mu2})")
     span = Emax - E0
     if span <= 0:
@@ -241,7 +243,7 @@ def beta_spectrum(E0: float, Emax: float, mu1, mu2, N: int,
     # absolute 1: (E0, Emax, μ1, μ2) → (cE0, cEmax, cμ1, c²μ2) is exactly covariant.
     tol = 1e-9 * span + 4.0 * np.finfo(float).eps * max(abs(E0), abs(Emax))
     if not (E0 - tol <= mu1 <= Emax + tol):
-        raise ValueError(f"beta_spectrum: mu1={mu1} outside support "
+        raise DomainError(f"beta_spectrum: mu1={mu1} outside support "
                          f"[E0={E0}, Emax={Emax}] — inconsistent moments")
     m1 = (mu1 - E0) / span                                  # mean on [0,1]
     m1 = min(max(m1, 0.0), 1.0)                             # clip roundoff into [0,1]

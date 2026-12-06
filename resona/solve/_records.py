@@ -50,6 +50,49 @@ class RootsResult:
     isolating_intervals: Any = None
     engine: str = ""
 
+    def certifies(self, claimed, multiplicity=None) -> bool:
+        """True iff the claimed roots are exactly the certified ones.
+
+        ``claimed``: root values.  With ``multiplicity`` (one per claim) each
+        distinct root must be claimed once with its exact multiplicity;
+        without it, each root must appear as many times as its multiplicity.
+        A claim matches a root when it lies in the root's isolating interval
+        (widened by one ulp at each end) or disc (radius plus one ulp).
+        """
+        import numpy as np
+        claimed = list(np.atleast_1d(np.asarray(claimed)))
+        mult = list(np.asarray(self.multiplicity, dtype=int))
+        ivs = list(self.isolating_intervals)
+        if multiplicity is not None:
+            multiplicity = list(np.atleast_1d(np.asarray(multiplicity, dtype=int)))
+            if len(multiplicity) != len(claimed):
+                return False
+        hits = [0] * len(ivs)
+        for k, z in enumerate(claimed):
+            z = complex(z)
+            found = None
+            for i, iv in enumerate(ivs):
+                if isinstance(iv[0], complex):
+                    c, r = iv
+                    ok = abs(z - c) <= np.nextafter(r, np.inf) + np.spacing(max(abs(c), 1e-300))
+                else:
+                    lo, hi = iv
+                    ok = (z.imag == 0 and np.nextafter(lo, -np.inf) <= z.real <= np.nextafter(hi, np.inf))
+                if ok:
+                    found = i
+                    break
+            if found is None:
+                return False
+            if multiplicity is not None:
+                if multiplicity[k] != mult[found] or hits[found]:
+                    return False
+                hits[found] = 1
+            else:
+                hits[found] += 1
+        if multiplicity is not None:
+            return all(hits)
+        return hits == mult
+
 
 class RayleighResult(float):
     """Polished eigenvalue (a float) carrying its diagnostics.

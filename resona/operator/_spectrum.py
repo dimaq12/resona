@@ -23,6 +23,8 @@ Everything else is read off the same object:
 """
 from __future__ import annotations
 
+from .._core.errors import DomainError, InvalidArgument, OperatorAccessError, ShapeError
+
 import warnings
 from typing import Any, Callable, Optional, Sequence, Tuple, Union
 
@@ -65,7 +67,7 @@ def quadform(matvec: Operator, f: Func, v: ArrayLike, k: int = 48,
         val, _, _ = _gauss_value(al, be, func)
         return nv2 * val
     if fam is None:
-        raise ValueError("certified=True needs f as a family name "
+        raise OperatorAccessError("certified=True needs f as a family name "
                          f"({list(_FAMS)}), not a callable — derivative signs "
                          "must be known for the bracket to be a theorem")
     lo, hi = _bracket(al, be, fam, support)
@@ -83,7 +85,7 @@ class HermitianSpectrum:
                  probe_sizes: Optional[Sequence[int]] = None) -> None:
         nd = np.asarray(nodes)
         if np.iscomplexobj(nd) and np.any(nd.imag != 0):
-            raise ValueError("Spectral nodes must be real (a self-adjoint spectrum); "
+            raise DomainError("Spectral nodes must be real (a self-adjoint spectrum); "
                              "for complex Ritz values of a non-Hermitian operator "
                              "use resona.cloud / resona.Cloud")
         self.nodes = np.asarray(nd.real if np.iscomplexobj(nd) else nd, float)
@@ -95,12 +97,48 @@ class HermitianSpectrum:
         self._slq_scale = 1.0               # complement mass (deflate)
         self._n_atoms = 0                   # exact deflated atoms at the tail
         self._fp = None                     # operator fingerprint (built by of())
+        self._krylov_cert = None            # KrylovCert (attached by operator.probe, else lazy)
+        self._probe_args = None             # (krylov_dim, seed, extra matvecs) of operator.probe
 
     # ── what this instance can do (it depends on how it was built) ──────────
     @property
     def has_matvec(self) -> bool:
         """True iff a live operator is attached (enables +, @, zoom, condition(polish=True))."""
         return self.matvec is not None
+
+    @property
+    def backend(self) -> str:
+        """Array namespace the operator ran on ('numpy', 'torch', 'cupy', …)."""
+        fp = getattr(self, "_fp", None)
+        if fp is None or _xp(fp[1]) is None:
+            return "numpy"
+        return _xp(fp[1]).mod.__name__.partition(".")[0]
+
+    @property
+    def dtype(self):
+        """numpy dtype of the operator's output (None for a hand-built measure)."""
+        fp = getattr(self, "_fp", None)
+        return None if fp is None else np.dtype(_dtype_of(fp[1]))
+
+    @property
+    def krylov_cert(self):
+        """The ``KrylovCert`` of this read: Frobenius–Paige residual
+        ‖AV − VT − βv eᵀ‖_F/‖T‖₂ and orthogonality loss ‖VᴴV − I‖_F of one
+        Lanczos run with its basis kept, the ``hidden_spike_alert`` (an
+        eigenvalue 1 % of the spread outside the Ritz hull cannot be excluded at
+        miss probability 10⁻³ by the Kaniel–Paige–Saad bound) and ``certified``.
+        Attached by ``operator.probe``; built on first access otherwise (one
+        extra Lanczos run); None without a carried matvec."""
+        c = getattr(self, "_krylov_cert", None)
+        if c is None and self.matvec is not None and self.N is not None:
+            from ._certificate import krylov_certificate
+            args = getattr(self, "_probe_args", None) or (None, 0, 0)
+            fp = getattr(self, "_fp", None)
+            if fp is not None and _fingerprint_moved(self.matvec, fp):
+                raise OperatorAccessError(_MUTATED)
+            c = krylov_certificate(self, krylov_dim=args[0], seed=args[1], extra_matvecs=args[2])
+            self._krylov_cert = c
+        return c
 
     @property
     def has_error_bars(self) -> bool:
@@ -240,14 +278,15 @@ class HermitianSpectrum:
         """
         fp = getattr(self, "_fp", None)
         if self.matvec is not None and fp is not None and _fingerprint_moved(self.matvec, fp):
-            raise ValueError(_MUTATED)
+            raise OperatorAccessError(_MUTATED)
         return type(self).of(g_matvec, self.N)
 
     apply = reprobe          # back-compat alias; prefer `reprobe`
 
 
     # ── READ (inverse transform: any spectral functional) ─────────────────────
-    def trace(self, f: Func, with_err: bool = False):
+    def trace(self, f: Func, with_err: bool = False, *, certified: bool = False,
+              support: Optional[Tuple[float, Optional[float]]] = None):
         """Tr f(A) = N · E[f(λ)] = N · Σ w·f(node).
 
         f may be a CALLABLE (``s.trace(np.log)``) or a family NAME
@@ -260,10 +299,25 @@ class HermitianSpectrum:
         For the PROVABLE k-truncation bracket see `trace_certified` (2.0:
         the old ``trace(certified=True)`` spelling is removed — one name
         per return shape).
+
+        6.0: ``trace(f, certified=True, support=...)`` returns the same bracket as
+        `trace_certified` (one verb; ``with_err`` and ``certified`` exclude each
+        other).
         """
+        if certified is not False or support is not None:
+            if type(self).__module__.startswith("resona._legacy"):      # the 5.x class keeps its 2.0 contract
+                raise TypeError("trace() got an unexpected keyword argument 'certified'; "
+                                "use trace_certified")
+            if certified is not True:
+                if certified is not False:
+                    raise InvalidArgument(f"certified must be True or False, got {certified!r}")
+                raise InvalidArgument("trace: support applies to certified=True only")
+            if with_err:
+                raise InvalidArgument("trace: with_err and certified exclude each other")
+            return self.trace_certified(f, support=support)
         f, fam = _resolve_f(f)
         if self.N is None:
-            raise ValueError("Spectral.trace needs N (the operator dimension): pass "
+            raise OperatorAccessError("Spectral.trace needs N (the operator dimension): pass "
                              "N to Spectral(...), or read the unit-mass expectation "
                              "np.sum(s.weights * f(s.nodes))")
         if fam in ("log", "sqrt") and self.nodes.size and float(self.nodes.min()) <= 0.0:
@@ -276,7 +330,7 @@ class HermitianSpectrum:
         if not with_err:
             return total
         if not self.probe_sizes or len(self.probe_sizes) < 2:
-            raise ValueError("error bars need the probe structure from "
+            raise OperatorAccessError("error bars need the probe structure from "
                              "Spectral.of with probes >= 2")
         p = len(self.probe_sizes)
         ests, i = [], 0
@@ -305,12 +359,12 @@ class HermitianSpectrum:
         certificate of a probe-free quantity, see `quadform`."""
         f, fam = _resolve_f(f)
         if fam is None:
-            raise ValueError("trace_certified needs f as a family name "
+            raise OperatorAccessError("trace_certified needs f as a family name "
                              f"({list(_FAMS)}), not a callable — derivative "
                              "signs must be known for the bracket to be a "
                              "theorem")
         if not self._tridiags:
-            raise ValueError("certificates need the probe recurrences: "
+            raise OperatorAccessError("certificates need the probe recurrences: "
                              "build this object with Spectral.of "
                              "(lanczos engine — KPM's recurrences describe "
                              "the smoothed measure, no theorems there)")
@@ -330,7 +384,7 @@ class HermitianSpectrum:
     def _probe_blocks(self):
         """(sizes, n_atoms) — the per-probe node-block structure, validated."""
         if not self.probe_sizes or len(self.probe_sizes) < 2:
-            raise ValueError("error bars need the probe structure from "
+            raise OperatorAccessError("error bars need the probe structure from "
                              "Spectral.of with probes >= 2")
         used = int(np.sum(self.probe_sizes))
         return list(self.probe_sizes), len(self.nodes) - used
@@ -435,12 +489,12 @@ class HermitianSpectrum:
         partial weight; raise `degree` to sharpen.
         """
         if self.matvec is None:
-            raise ValueError("zoom needs the carried matvec")
+            raise OperatorAccessError("zoom needs the carried matvec")
         _count("k", k)
         _count("probes", probes)
         _count("degree", degree)
         if not (a < b):
-            raise ValueError(f"zoom window needs a < b (got a={a}, b={b})")
+            raise DomainError(f"zoom window needs a < b (got a={a}, b={b})")
         lo, hi = self.extreme()
         pad = 0.05 * (hi - lo) + (1e-12 * max(abs(lo), abs(hi)) or 1e-12)
         lo, hi = lo - pad, hi + pad
@@ -462,7 +516,7 @@ class HermitianSpectrum:
         p_grid = np.polynomial.chebyshev.chebval(x, coef)         # the filter, exactly
         in_win = ind > 0
         if not in_win.any():
-            raise ValueError("zoom window contains no spectrum")
+            raise DomainError("zoom window contains no spectrum")
         gain = float(np.mean(p_grid[in_win] ** 2))                # in-window p² mass
 
         Amv = self.matvec
@@ -470,7 +524,7 @@ class HermitianSpectrum:
         _, xp, ref = _probe_operator(Amv, self.N, fp=fresh)       # device operator → device filter
         fp = getattr(self, "_fp", None)
         if fp is not None and _fingerprint_moved(Amv, fp, fresh[-1] if fresh else None):
-            raise ValueError(_MUTATED)                            # in-place change since of()
+            raise OperatorAccessError(_MUTATED)                            # in-place change since of()
         put = (lambda a: a) if xp is None else (lambda a: xp.asarray(a, like=ref))
         tilde = lambda v: (Amv(v) - c * v) / w_half               # map to [-1, 1]
         rng = np.random.default_rng(seed)
@@ -518,7 +572,7 @@ class HermitianSpectrum:
         lo, hi = self.extreme()
         if polish:
             if self.matvec is None:
-                raise ValueError("condition(polish=True) needs the carried matvec")
+                raise OperatorAccessError("condition(polish=True) needs the carried matvec")
             from .._core.errors import ModeNotSupported
             raise ModeNotSupported("condition(polish=True) is not part of the operator subsystem: "
                                    "polish the edges with resona.solve.rayleigh_polish")
@@ -537,7 +591,7 @@ class HermitianSpectrum:
         if not with_err:
             return val
         if not self.probe_sizes or len(self.probe_sizes) < 2:
-            raise ValueError("error bars need the probe structure from "
+            raise OperatorAccessError("error bars need the probe structure from "
                              "Spectral.of with probes >= 2")
         p = len(self.probe_sizes)
         used = int(np.sum(self.probe_sizes))             # deflate atoms (if any)
@@ -556,7 +610,7 @@ class HermitianSpectrum:
     # ── internals ─────────────────────────────────────────────────────────────
     def _require_matvec(self, other):
         if self.matvec is None or other.matvec is None or self.N != other.N:
-            raise ValueError("composition needs both operands' matvecs on the same R^N")
+            raise OperatorAccessError("composition needs both operands' matvecs on the same R^N")
 
     def __repr__(self) -> str:
         if self.nodes.size == 0:
@@ -642,7 +696,7 @@ def local_spectrum(matvec: Operator, v: ArrayLike, k: int = 48
     here you choose v.  Returns (nodes, weights), weights summing to ‖v‖²-norm 1.
     """
     if k < 1:
-        raise ValueError("k must be >= 1")
+        raise InvalidArgument("k must be >= 1")
     if hasattr(matvec, "shape"):        # LinearOperator / sparse / ndarray
         matvec, _ = _as_operator(matvec)
     al, be, _ = _lanczos_at(matvec, v, k)
@@ -676,15 +730,15 @@ def local_density(matvec: Operator, v: ArrayLike, xs: ArrayLike, k: int = 48,
     V = v if xv is not None else np.asarray(v)
     if len(V.shape) == 1:
         if typical:
-            raise ValueError("typical=True needs a block of probe vectors (N, S)")
+            raise OperatorAccessError("typical=True needs a block of probe vectors (N, S)")
         return lor(*local_spectrum(matvec, V, k))
     if len(V.shape) != 2 or V.shape[1] < 1:
-        raise ValueError("v must be a vector (N,) or a block (N, S)")
+        raise ShapeError("v must be a vector (N,) or a block (N, S)")
     if hasattr(matvec, "shape"):
         matvec, _ = _as_operator(matvec)
     N, S = V.shape
     if np.any((xv.colnorms(V) if xv is not None else np.linalg.norm(V, axis=0)) < 1e-15):
-        raise ValueError("probe/seed vector is (near) zero")
+        raise DomainError("probe/seed vector is (near) zero")
     is_c, xp, ref = _probe_operator(matvec, N)
     xp = xv or xp
     if xp is not None:                                       # device block → device recurrence
@@ -741,7 +795,7 @@ def from_measure(nodes: ArrayLike, weights: ArrayLike, k: Optional[int] = None,
         o0 = np.argsort(l0); l0, w0 = l0[o0], w0[o0]
         M = len(lam)
         if len(l0) <= M:
-            raise ValueError(f"ref_measure needs more atoms ({len(l0)}) than the "
+            raise ShapeError(f"ref_measure needs more atoms ({len(l0)}) than the "
                              f"observed prefix ({M}) to complete a tail")
         B = float(np.mean(lam[M // 2:] - l0[M // 2:M]))
         tail = w0[M:].sum()

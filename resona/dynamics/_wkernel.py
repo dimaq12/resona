@@ -19,6 +19,8 @@ from typing import Sequence
 
 import numpy as np
 
+from .._core.errors import DomainError, InvalidArgument, OperatorAccessError, ShapeError
+
 __all__ = ["wkernel", "hessian", "design", "track", "kappa_w"]
 
 
@@ -61,16 +63,16 @@ def wkernel(eigvecs, perturbations: Sequence, eigvals=None,
     if not np.issubdtype(V.dtype, np.inexact):
         V = V.astype(float)
     if V.ndim != 2:
-        raise ValueError(f"eigvecs must be an (N, m) array; got shape {V.shape}")
+        raise ShapeError(f"eigvecs must be an (N, m) array; got shape {V.shape}")
     m = V.shape[1]
     groups = []
     if eigvals is not None:
         lam = np.asarray(eigvals, float).ravel()
         if lam.shape != (m,):
-            raise ValueError(f"eigvals must have one entry per eigenvector column ({m}); "
+            raise InvalidArgument(f"eigvals must have one entry per eigenvector column ({m}); "
                              f"got {lam.size}")
         if not gap_tol >= 0.0:
-            raise ValueError(f"gap_tol must be non-negative; got {gap_tol}")
+            raise InvalidArgument(f"gap_tol must be non-negative; got {gap_tol}")
         if m > 1:
             groups = _clusters(lam, float(gap_tol))
     W = np.empty((m, len(perturbations)))
@@ -130,9 +132,9 @@ def hessian(eigvals, eigvecs, perturbations: Sequence, modes=None,
     """
     from .._core._backend import _asarray, _astype, _dtype_of, _host
     if not gap_tol >= 0.0:
-        raise ValueError(f"gap_tol must be non-negative; got {gap_tol}")
+        raise InvalidArgument(f"gap_tol must be non-negative; got {gap_tol}")
     if not tol >= 0.0:
-        raise ValueError(f"tol must be non-negative; got {tol}")
+        raise InvalidArgument(f"tol must be non-negative; got {tol}")
     lam = np.asarray(eigvals, float)
     V = _asarray(eigvecs)                                     # device eigenvectors stay on the device
     if not np.issubdtype(_dtype_of(V), np.inexact):
@@ -140,10 +142,10 @@ def hessian(eigvals, eigvecs, perturbations: Sequence, modes=None,
     N = len(lam)
     if V.ndim == 2 and V.shape[1] == N and V.shape[0] > N:
         if A0 is None:
-            raise ValueError("hessian with a partial eigenbasis (N×m) needs A0 for the Sternheimer solves")
+            raise OperatorAccessError("hessian with a partial eigenbasis (N×m) needs A0 for the Sternheimer solves")
         return _hessian_sternheimer(lam, V, list(perturbations), modes, gap_tol, A0, tol)
     if V.shape != (N, N):
-        raise ValueError("hessian needs the FULL eigenbasis (N×N), or N×m eigenvectors plus A0")
+        raise InvalidArgument("hessian needs the FULL eigenbasis (N×N), or N×m eigenvectors plus A0")
     idx = (np.arange(N) if modes is None else
            np.arange(min(int(modes), N)) if np.ndim(modes) == 0 else np.asarray(modes, int))
     Bs = list(perturbations)
@@ -203,7 +205,7 @@ def design(W, target_shift, reg: float = 0.0, rcond: float | None = None) -> np.
     SMOOTHED solution — the trade-off a regularized full-response inverse makes.
     """
     if not reg >= 0.0:
-        raise ValueError(f"reg (Tikhonov weight) must be non-negative; got {reg}")
+        raise InvalidArgument(f"reg (Tikhonov weight) must be non-negative; got {reg}")
     W = np.asarray(W, float); y = np.asarray(target_shift, float)
     if reg <= 0:
         return np.linalg.lstsq(W, y, rcond=rcond)[0]
@@ -244,18 +246,18 @@ def track(A0, perturbations: Sequence, path, steps: int = 1,
     error grows as C_H·‖dk‖² between refreshes (Theorem E) — `kappa_w` is that dial.
     """
     if int(steps) < 1:
-        raise ValueError(f"steps (sub-steps per segment) must be >= 1; got {steps}")
+        raise InvalidArgument(f"steps (sub-steps per segment) must be >= 1; got {steps}")
     path = np.asarray(path, float)
     Bs = list(perturbations)
 
     if modes == "all":
         A0 = np.asarray(A0, float)
         if not np.allclose(A0, A0.T, atol=1e-10):
-            raise ValueError("track's verified domain is SYMMETRIC linear families "
+            raise DomainError("track's verified domain is SYMMETRIC linear families "
                              "(eigh-based continuation); A0 is not symmetric — for "
                              "non-Hermitian spectra see resona.cloud")
         if any(callable(B) for B in Bs):
-            raise ValueError("track needs explicit matrices for the linear family "
+            raise OperatorAccessError("track needs explicit matrices for the linear family "
                              "A(k) = A0 + Σ k_j B_j (callables hide the domain)")
         Bstack = np.stack([np.asarray(B, float) for B in Bs])
         build = lambda k: A0 + np.tensordot(k, Bstack, axes=1)
@@ -401,9 +403,9 @@ def kappa_w(A0, perturbations: Sequence, k0, eps: float = 1e-5, probes: int = 8,
     Family: wkernel owns W; this is W's local Lipschitz read.
     """
     if not eps > 0.0:
-        raise ValueError(f"eps (difference step) must be positive; got {eps}")
+        raise InvalidArgument(f"eps (difference step) must be positive; got {eps}")
     if int(probes) <= 0:
-        raise ValueError(f"probes must be positive; got {probes}")
+        raise InvalidArgument(f"probes must be positive; got {probes}")
     k0 = np.asarray(k0, float)
     rng = np.random.default_rng(seed)
     W0 = _selected_W(A0, perturbations, k0, modes)

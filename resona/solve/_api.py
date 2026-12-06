@@ -1,7 +1,10 @@
 """Public 6.0 entry points of the solve subsystem that are new in 6.0."""
 from __future__ import annotations
 
+from .._core.errors import InvalidArgument
 from ._records import RavineResult, RootsResult
+
+_EPS = 2.220446049250313e-16
 
 __all__ = ["polynomial_roots_exact", "nonsmooth_ravine", "spectral_complexity", "rayleigh_polish"]
 
@@ -11,11 +14,98 @@ def polynomial_roots_exact(coeffs, target_digits=15, cluster_tol="auto") -> Root
 
     polynomial_roots_exact(coeffs, target_digits=15, cluster_tol='auto') -> RootsResult
 
-    Big-integer arithmetic from the first step: Yun square-free reduction,
-    Sturm isolation, Krawczyk interval certification; ``cluster_tol='auto'``
-    splits clusters without a tuning parameter (Pellet certificate).
+    ``coeffs``: highest-first coefficients, taken at their exact value (ints,
+    ``fractions.Fraction``, floats at their binary value, complex numbers as
+    Gaussian rationals).  Arbitrary-size integer arithmetic from the first
+    step: Yun square-free factorisation (exact multiplicities), Sturm
+    isolation of the real roots, Krawczyk interval certification with a
+    centred Taylor enclosure of q'; non-real roots by exact
+    Gerschgorin–Weierstrass discs (mpmath supplies the approximations).
+
+    The cluster order q is read from the float64 roots without a tuning
+    parameter (``cluster_tol='auto'``: Mirkin additive clustering with
+    threshold 0 on overlapping a-posteriori inclusion discs, the largest
+    cluster checked by Pellet's test); a float ``cluster_tol`` uses the
+    absolute-distance rule instead.  The working precision is
+    ``dps = q·target_digits + 15`` decimal digits: every certified interval
+    has relative width ≤ 10^-dps.
+
+    Returns ``RootsResult``: ``roots`` the distinct roots (float64 if all
+    real, else complex128; real ascending, then complex by real and imaginary
+    part), ``multiplicity`` (exact), ``isolating_intervals`` (``(lo, hi)``
+    floats rounded outward for a real root, ``(centre, radius)`` for a
+    non-real one, each holding exactly one root), ``q``, ``dps``,
+    ``cluster_tol`` (the threshold used: for 'auto' the largest distance
+    merged into the largest cluster) and ``engine``.
+    ``RootsResult.certifies(claimed, multiplicity)`` checks claimed roots.
+
+    Errors: DomainError (zero or constant polynomial), NonFiniteInput,
+    UnsupportedType (non-numeric coefficient), InvalidArgument
+    (target_digits, cluster_tol), PrecisionLoss (non-real roots without
+    mpmath, or a certificate that cannot be closed).
+    Laws: roots(p(x/α)) = α·roots(p);  roots(p(x − c)) = roots(p) + c.
     """
-    raise NotImplementedError("solve.polynomial_roots_exact is not implemented yet")
+    import math
+
+    import numpy as np
+
+    from .._core.errors import DomainError, ResonaError, ShapeError
+    from ._exact_roots import certify_polynomial
+    from ._solve_v5 import _exact_coeff, _p_strip, _yun_square_free
+
+    if isinstance(target_digits, bool) or not isinstance(target_digits, (int, np.integer)) or target_digits < 1:
+        raise InvalidArgument(f"polynomial_roots_exact: target_digits must be an int >= 1, got {target_digits!r}")
+    if not (isinstance(cluster_tol, str) and cluster_tol == "auto"):
+        if isinstance(cluster_tol, str) or isinstance(cluster_tol, bool) or not isinstance(
+                cluster_tol, (int, float, np.floating, np.integer)) or not (
+                math.isfinite(cluster_tol) and cluster_tol > 0):
+            raise InvalidArgument(f"polynomial_roots_exact: cluster_tol must be 'auto' or a float > 0, "
+                                  f"got {cluster_tol!r}")
+    arr = np.asarray(coeffs, dtype=object) if not isinstance(coeffs, np.ndarray) else coeffs
+    if arr.ndim != 1:
+        raise ShapeError(f"polynomial_roots_exact needs a 1-D coefficient sequence, got shape {arr.shape}")
+    try:
+        exact = _p_strip([_exact_coeff(c) for c in list(coeffs)])
+    except ResonaError as exc:
+        raise type(exc)(str(exc).replace("catastrophe_solve", "polynomial_roots_exact")) from None
+    if len(exact) < 2:
+        raise DomainError("polynomial_roots_exact needs a polynomial of degree >= 1"
+                          + (" (got the zero polynomial)" if not exact else ""))
+    factors = _yun_square_free(exact)
+    res = certify_polynomial(exact, factors, int(target_digits), cluster_tol)
+
+    def f_down(x):
+        v = float(x)
+        return float(np.nextafter(v, -np.inf)) if v > x else v
+
+    def f_up(x):
+        v = float(x)
+        return float(np.nextafter(v, np.inf)) if v < x else v
+
+    reals, cplx = [], []
+    for kind, val, m, iv in res["roots"]:
+        if kind == "real":
+            reals.append((float(val), m, (f_down(iv[0]), f_up(iv[1]))))
+        else:
+            c, r2n = iv
+            cen = complex(float(c[0]), float(c[1]))
+            from fractions import Fraction as _Fr
+            off = math.hypot(float(abs(_Fr(cen.real) - c[0])), float(abs(_Fr(cen.imag) - c[1])))
+            rad = math.sqrt(float(r2n)) * (1 + 4 * _EPS) + off
+            rad = float(np.nextafter(rad, np.inf))
+            cplx.append((cen, m, (cen, rad)))
+    reals.sort(key=lambda t: t[0])
+    cplx.sort(key=lambda t: (t[0].real, t[0].imag))
+    allr = reals + cplx
+    if cplx:
+        roots = np.array([complex(t[0]) for t in allr], dtype=complex)
+    else:
+        roots = np.array([t[0] for t in allr], dtype=float)
+    engine = ("bigint-yun+sturm+krawczyk" + ("+weierstrass-discs" if cplx else "")
+              + f" (largest Sturm coefficient {res['sturm_bits']} bits)")
+    return RootsResult(roots=roots, q=int(res["q"]), dps=int(res["dps"]), cluster_tol=float(res["threshold"]),
+                       multiplicity=np.array([t[1] for t in allr], dtype=int),
+                       isolating_intervals=[t[2] for t in allr], engine=engine)
 
 
 def nonsmooth_ravine(func, x0, *, memory_rank=32, alpha=2.0, step_rule="ralgb5", stagnation_tol=1e-10,
@@ -26,19 +116,211 @@ def nonsmooth_ravine(func, x0, *, memory_rank=32, alpha=2.0, step_rule="ralgb5",
                      stagnation_tol=1e-10, max_iter=1500, max_calls=None,
                      verify_quasidiff=False, kink_tol=1e-10) -> RavineResult
 
-    ``func(x) -> (f, g)`` or ``(f, g_lower, g_upper)``; ``memory_rank`` columns
-    of metric memory (two-pass Gram–Schmidt); ``alpha > 1`` the space dilation;
-    ``step_rule`` ∈ {'ralgb5', 'cos'} with one automatic restart on 'cos' after a
-    stagnation alarm; ``stagnation_tol`` relative to max(|f(x0)|, |f_best|);
-    ``verify_quasidiff`` certifies with a DC / triple oracle, refutes only with a
-    pair oracle (``kink_tol``).
+    ``func(x)`` returns ``(f, g)`` with g any subgradient, or
+    ``(f, g_lower, g_upper)`` whose columns span the quasidifferential
+    ∂̲f(x) and ∂̄f(x) as convex hulls (the subgradient used is the sum of the
+    first columns).  A function object with a method
+    ``quasidiff(x, kink_tol) -> (c_lower, G_lower, c_upper, G_upper)``
+    supplies the zonotopes c + G[−1, 1]^p of an exact DC structure.
+
+    The metric is Shor's space dilation with coefficient ``alpha > 1`` kept in
+    ``memory_rank`` orthonormal columns (two-pass Gram–Schmidt, symmetric
+    gauge, exact (p+1)×(p+1) SVD update): memory O(memory_rank·d).
+    ``step_rule='ralgb5'`` is the adaptive step along the direction (several
+    oracle calls per iteration); ``'cos'`` adapts the step from the cosine of
+    consecutive transformed subgradients (one call per iteration).  With
+    ``'ralgb5'`` a stall (Shiryaev–Roberts alarm on the best values, or the
+    stagnation test) triggers one automatic restart of the step control
+    with ``'cos'`` from the best point, keeping the learned metric.
+
+    Stops: 'zero_subgradient' (the transformed subgradient vanished),
+    'ftol' (the step fell below the resolution of x), 'stagnation' (the best
+    value improved by less than ``stagnation_tol·max(|f(x0)|, |f_best|)`` over
+    a window of max(20, 2·memory_rank) iterations; 0 disables it),
+    'max_iter' (r-algorithm iterations) or 'max_calls' (oracle calls).
+    ``converged`` is True only for 'zero_subgradient' / 'ftol' not refuted by
+    the quasidifferential check; stagnation and the Shiryaev–Roberts flag
+    ``stalled`` are diagnostics and never mark convergence.
+
+    ``verify_quasidiff=True`` tests the Demyanov–Rubinov condition
+    −∂̄f ⊆ ∂̲f at the result: certified with a DC structure (zonotopes,
+    active kinks |lᵢᵀx − bᵢ| ≤ ``kink_tol``-relative, chosen by the object)
+    or a triple oracle; with a pair oracle only refuted (``cert_level =
+    'refute_only'``) by one-sided difference quotients.  A refuted point
+    (e.g. a Clarke saddle, where 0 is a Clarke subgradient) is left once
+    along the witness direction and the minimisation continues.
+    ``quasidiff`` = {refuted, witness, cert_level, rate}.
+
+    Errors: InvalidArgument (parameters), UnsupportedType (complex or device
+    x0), ShapeError, NonFiniteInput.
+    Laws: x*(f(· − c), x0 + c) = x*(f, x0) + c;  x*(f(Qᵀ·), Qx0) = Q x*(f, x0).
     """
-    raise NotImplementedError("solve.nonsmooth_ravine is not implemented yet")
+    import math
+
+    import numpy as np
+
+    from ._quasidiff import dr_inclusion, refute_by_quotients
+    from ._ravine import _Budget, _call, check_inputs, run_ravine
+
+    x0, memory_rank, alpha, stagnation_tol, max_iter, max_calls, kink_tol = check_inputs(
+        func, x0, memory_rank, alpha, step_rule, stagnation_tol, max_iter, max_calls, kink_tol)
+    if verify_quasidiff not in (False, True):
+        raise InvalidArgument(f"nonsmooth_ravine: verify_quasidiff must be a bool, got {verify_quasidiff!r}")
+    d = x0.shape[0]
+    budget = _Budget(max_iter, max_calls)
+    kw = dict(memory_rank=memory_rank, alpha=alpha, step_rule=step_rule, stagnation_tol=stagnation_tol,
+              max_iter=max_iter, max_calls=max_calls, budget=budget)
+    run = run_ravine(func, x0, **kw)
+    stalled = run["stalled"]
+    qd = None
+
+    def check(x):
+        """Quasidifferential check at x (oracle calls counted)."""
+        if not budget.calls_left():
+            return dict(refuted=False, witness=None, cert_level="refute_only", rate=0.0)
+        f, g, extra = _call(func, x, d)
+        budget.calls += 1
+        dc = getattr(func, "quasidiff", None)
+        if callable(dc):
+            cl, Gl, cu, Gu = dc(x, kink_tol)
+            lower = ("zono", np.asarray(cl, float).reshape(d), np.asarray(Gl, float).reshape(d, -1))
+            upper = ("zono", np.asarray(cu, float).reshape(d), np.asarray(Gu, float).reshape(d, -1))
+            res = dr_inclusion(lower, upper)
+            level = "dc" if res["complete"] else "refute_only"
+            return dict(refuted=not res["stationary"], witness=res["witness"], cert_level=level, rate=res["rate"])
+        if extra is not None:
+            res = dr_inclusion(("hull", extra[0]), ("hull", extra[1]))
+            return dict(refuted=not res["stationary"], witness=res["witness"], cert_level="quasidiff_oracle",
+                        rate=res["rate"])
+        t = math.sqrt(_EPS) * max(float(np.linalg.norm(x)), run["h_scale"])
+
+        def fun(y):
+            if not budget.calls_left():
+                return None
+            budget.calls += 1
+            return _call(func, y, d)[0]
+        res = refute_by_quotients(fun, x, f, g, t, kink_tol)
+        return dict(refuted=res["refuted"], witness=res["witness"], cert_level="refute_only", rate=res["rate"])
+
+    if verify_quasidiff:
+        qd = check(run["x_best"])
+        if qd["refuted"] and budget.iters_left() and budget.calls_left():
+            # leave the false stationary point once along the witness (doubling search for the
+            # step scale, which a point with f'(x; d*) < 0 does not reveal) and minimise again
+            x = run["x_best"]
+            f_prev, x_prev = run["f_best"], x
+            t = math.sqrt(_EPS) * max(float(np.linalg.norm(x)), run["h_scale"])
+            w = qd["witness"]
+            ft = None
+            for _ in range(200):
+                if not budget.calls_left():
+                    break
+                f2 = _call(func, x + 2.0 * t * w, d)[0]
+                budget.calls += 1
+                if ft is not None and not f2 < ft:
+                    break
+                if ft is None and not f2 < f_prev:
+                    break
+                t, ft = 2.0 * t, f2
+            run = run_ravine(func, x + t * w, h0=t, **kw)
+            stalled = stalled or run["stalled"]
+            if f_prev < run["f_best"]:
+                run["x_best"], run["f_best"] = x_prev, f_prev
+            qd = check(run["x_best"])
+    reason = run["stop_reason"]
+    converged = reason in ("zero_subgradient", "ftol") and not (qd is not None and qd["refuted"])
+    return RavineResult(x=run["x_best"], f=float(run["f_best"]), iterations=budget.iters, calls=budget.calls,
+                        stop_reason=reason, converged=bool(converged), stalled=bool(stalled), quasidiff=qd,
+                        memory_floats=int(run["metric"].memory_floats))
 
 
-def spectral_complexity(*args, **kwargs):
-    """Spectral complexity of an operator (cost of a spectral read)."""
-    raise NotImplementedError("solve.spectral_complexity is not implemented yet")
+def spectral_complexity(spectrum, *, eps=1e-8, rtol=None):
+    """Cost of a spectral read: how many Krylov steps resolve an operator with this spectrum.
+
+    spectral_complexity(spectrum, *, eps=1e-8, rtol=None) -> dict
+
+    ``spectrum``: a 1-D array of real eigenvalues, or an object with
+    ``nodes`` and ``weights`` (a quadrature spectrum; weights are taken as
+    multiplicities up to a common factor).  Returns a dict
+
+        n                 number of eigenvalues (sum of weights for a measure)
+        effective_rank    (Σ|λ|)² / Σλ²  ∈ [1, n]   (participation number)
+        distinct_levels   eigenvalues distinct to ``rtol`` (default n·eps₆₄)
+                          relative to max|λ|: Krylov terminates within that many steps
+        condition         max|λ| / min|λ|  (inf with a zero eigenvalue)
+        definite          all eigenvalues of one sign
+        krylov_steps      steps to reduce the residual by ``eps``: the conjugate-
+                          gradient bound 2((√κ−1)/(√κ+1))^k ≤ eps when definite, the
+                          MINRES bound 2((κ−1)/(κ+1))^⌊k/2⌋ ≤ eps when indefinite,
+                          capped by ``distinct_levels``
+
+    Scale invariant (λ → cλ leaves every entry unchanged).
+    Errors: ShapeError (empty / not 1-D), NonFiniteInput, UnsupportedType
+    (complex eigenvalues), InvalidArgument (eps ∉ (0, 1), rtol < 0).
+    """
+    import math
+
+    import numpy as np
+
+    from .._core.errors import NonFiniteInput, ShapeError, UnsupportedType
+
+    if hasattr(spectrum, "nodes") and hasattr(spectrum, "weights"):
+        lam = np.asarray(spectrum.nodes)
+        w = np.asarray(spectrum.weights, dtype=float)
+    else:
+        lam = np.asarray(spectrum)
+        w = None
+    if np.iscomplexobj(lam):
+        raise UnsupportedType("spectral_complexity needs real eigenvalues")
+    if lam.dtype.kind not in "biuf":
+        raise UnsupportedType(f"spectral_complexity: eigenvalues of dtype {lam.dtype}")
+    lam = lam.astype(float)
+    if lam.ndim != 1 or lam.size == 0:
+        raise ShapeError(f"spectral_complexity needs a non-empty 1-D spectrum, got shape {lam.shape}")
+    if w is None:
+        w = np.ones_like(lam)
+    elif w.shape != lam.shape:
+        raise ShapeError("spectral_complexity: weights and nodes differ in shape")
+    if not (np.all(np.isfinite(lam)) and np.all(np.isfinite(w))):
+        raise NonFiniteInput("spectral_complexity: non-finite eigenvalue or weight")
+    if not (isinstance(eps, (int, float, np.floating)) and 0 < eps < 1):
+        raise InvalidArgument(f"spectral_complexity: eps must lie in (0, 1), got {eps!r}")
+    keep = w > 0
+    lam, w = lam[keep], w[keep]
+    n_eff = float(w.sum() / w.min()) if w.size else 0.0
+    n = int(round(n_eff)) if w.size and np.allclose(w, w[0]) else n_eff
+    if rtol is None:
+        rtol = max(lam.size, 1) * _EPS
+    if not rtol >= 0:
+        raise InvalidArgument(f"spectral_complexity: rtol must be >= 0, got {rtol!r}")
+    a = np.abs(lam)
+    amax = float(a.max())
+    s2 = float(w @ (lam * lam))
+    eff = float((w @ a) ** 2 / s2 / w.min()) if s2 > 0 else 0.0
+    srt = np.sort(lam)
+    distinct = 1 + int(np.sum(np.diff(srt) > rtol * amax)) if amax > 0 else 1
+    amin = float(a.min())
+    cond = amax / amin if amin > 0 else math.inf
+    definite = bool(np.all(lam > 0) or np.all(lam < 0))
+    if amax == 0:
+        steps = 0
+    elif not math.isfinite(cond):
+        steps = distinct
+    else:
+        if definite:
+            sk = math.sqrt(cond)
+            rate = (sk - 1) / (sk + 1)
+            per = 1
+        else:
+            rate = (cond - 1) / (cond + 1)
+            per = 2
+        if rate <= 0:
+            k = 1
+        else:
+            k = per * math.ceil(math.log(eps / 2) / math.log(rate)) if rate < 1 else distinct
+        steps = int(min(max(k, 1), distinct))
+    return dict(n=n, effective_rank=eff, distinct_levels=distinct, condition=cond, definite=definite,
+                krylov_steps=steps)
 
 
 _ITERS_WARNED = []
@@ -49,15 +331,30 @@ def rayleigh_polish(A, sigma, *, N=None, max_iter=6, tol=0.0, v0=None, seed=0, s
 
     rayleigh_polish(A, sigma, *, max_iter=6, tol=0.0, ...) -> RayleighResult
 
-    ``A``: dense / sparse / LinearOperator, or a callable matvec with ``N``.
-    ``max_iter`` caps the shifted solves, ``tol`` the residual at which to stop,
-    ``v0`` / ``seed`` the start vector, ``symmetric=False`` for a general
-    operator.  Returns a ``RayleighResult`` — a float (the eigenvalue) carrying
-    ``iterations``, ``converged``, ``stop_reason`` and ``residual``.
+    ``A``: a dense matrix, a scipy sparse matrix, an object with ``matvec``
+    (and ``rmatvec``) and ``shape``, or a callable matvec with ``N``.
+    ``max_iter`` caps the shifted solves; ``tol`` stops early once the
+    Rayleigh quotient changes by at most ``tol·max(1, |λ|)``; ``v0`` /
+    ``seed`` the start vector; ``symmetric=False`` for a general operator
+    (two-sided quotient when the adjoint is available).
+
+    Returns a ``RayleighResult``: a float (the eigenvalue) carrying
+    ``iterations`` (shifted solves spent), ``residual`` = ‖Av − λv‖/s with
+    unit v and s the largest ‖Aw‖ seen over the iterates (a scale-free
+    residual), ``converged`` = residual ≤ max(tol, 256·eps) and
+    ``stop_reason`` 'converged' | 'budget'.
     The 5.2.1 spelling ``iters=`` is accepted for ``max_iter``.
+    Errors: InvalidArgument, ShapeError (not square / batched), DomainError
+    (declared symmetric but not), OperatorAccessError (callable without N),
+    UnsupportedType (device arrays).
+    Laws: λ(A + cI, σ + c) = λ + c;  λ(αA, ασ) = αλ;  λ(−A, −σ) = −λ;  λ(QAQᵀ, σ) = λ.
     """
+    import numpy as np
+
+    from .._core._backend import _xp
+    from .._core.errors import ShapeError, UnsupportedType
     from ._records import RayleighResult
-    from ._solve_v5 import rayleigh_polish as _polish
+    from ._solve_v5 import _rayleigh_run
     if legacy:
         if set(legacy) != {"iters"}:
             raise TypeError(f"rayleigh_polish() got unexpected keyword arguments {sorted(legacy)}")
@@ -67,5 +364,30 @@ def rayleigh_polish(A, sigma, *, N=None, max_iter=6, tol=0.0, v0=None, seed=0, s
             warnings.warn("rayleigh_polish(iters=...) is deprecated since resona 6.0.0; use max_iter=",
                           DeprecationWarning, stacklevel=2)
         max_iter = legacy["iters"]
-    lam = _polish(A, sigma, N=N, iters=max_iter, v0=v0, seed=seed, tol=tol, symmetric=symmetric)
-    return RayleighResult(lam)
+    if _xp(A) is not None:
+        raise UnsupportedType("rayleigh_polish works on host operators; pass a numpy array or a matvec")
+    if (hasattr(A, "matvec") and hasattr(A, "shape")) or hasattr(A, "tocsr"):
+        M = A
+        if len(M.shape) != 2 or M.shape[0] != M.shape[1]:
+            raise ShapeError(f"rayleigh_polish needs a square operator, got shape {M.shape}")
+        N = int(M.shape[0])
+        fwd = M.matvec if hasattr(M, "matvec") else (lambda x, M=M: M @ x)
+        adj = getattr(M, "rmatvec", None)
+        if adj is None and hasattr(M, "tocsr"):
+            MH = M.conj().T.tocsr()
+            adj = lambda x, MH=MH: MH @ x    # noqa: E731
+
+        def A(x, fwd=fwd):                    # noqa: E306
+            return np.asarray(fwd(x)).reshape(-1)
+        if adj is not None:
+            A.rmatvec = lambda x, adj=adj: np.asarray(adj(x)).reshape(-1)
+    elif not callable(A):
+        arr = np.asarray(A)
+        if arr.ndim != 2:
+            raise ShapeError(f"rayleigh_polish needs one square matrix (no batch axes), got shape {arr.shape}")
+    lam, info = _rayleigh_run(A, sigma, N, max_iter, v0, seed, tol, symmetric, stacklevel=3)
+    scale = info["scale"]
+    resid = info["residual"] / scale if scale > 0 else (0.0 if info["residual"] == 0 else float("inf"))
+    converged = bool(resid <= max(float(tol), 256 * _EPS))
+    return RayleighResult(lam, iterations=int(info["solves"]), converged=converged,
+                          stop_reason="converged" if converged else "budget", residual=float(resid))

@@ -16,6 +16,8 @@ chaos of free probability's own computation.
 """
 from __future__ import annotations
 
+from .._core.errors import InvalidArgument
+
 import warnings
 
 import numpy as np
@@ -26,13 +28,13 @@ __all__ = ["pastur", "pastur_grid", "averaged_dos", "contraction"]
 
 def _check_fixed_point_args(sigma2, iters, tol, damp):
     if not np.isfinite(sigma2) or sigma2 < 0:
-        raise ValueError(f"sigma2 must be a finite number >= 0, got {sigma2!r}")
+        raise InvalidArgument(f"sigma2 must be a finite number >= 0, got {sigma2!r}")
     if int(iters) != iters or iters < 0:
-        raise ValueError(f"iters must be a non-negative integer, got {iters!r}")
+        raise InvalidArgument(f"iters must be a non-negative integer, got {iters!r}")
     if not tol >= 0:
-        raise ValueError(f"tol must be >= 0, got {tol!r}")
+        raise InvalidArgument(f"tol must be >= 0, got {tol!r}")
     if not 0 < damp <= 1:
-        raise ValueError(f"damp must lie in (0, 1], got {damp!r}")
+        raise InvalidArgument(f"damp must lie in (0, 1], got {damp!r}")
 
 
 # a fixed point whose relative residual (sampled every _CHECK iterations) has

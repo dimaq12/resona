@@ -25,6 +25,8 @@ from typing import NamedTuple, Sequence
 
 import numpy as np
 
+from .._core.errors import ShapeError
+
 __all__ = ["lift_rank", "is_extractable", "extraction_cost", "fit_law"]
 _OLD_ALL = ["lift_rank", "is_extractable", "level_spacing_ratio", "rmt_class", "weyl_exponent",
            "mp_rank", "mp_spikes", "MPSpikes", "mp_shrink", "extraction_cost", "fit_law"]
@@ -39,7 +41,7 @@ def lift_rank(signal: Sequence, k: int = 60) -> float:
     constant or all-zero signal has no trajectory structure → NaN."""
     s = np.asarray(signal, float)
     if len(s) < 2 * k - 1:
-        raise ValueError(f"lift_rank needs len(signal) >= 2*k-1 = {2 * k - 1} "
+        raise ShapeError(f"lift_rank needs len(signal) >= 2*k-1 = {2 * k - 1} "
                          f"for window k={k}, got {len(s)}")
     s = (s - s.mean()) / (s.std() + 1e-12)
     H = np.lib.stride_tricks.sliding_window_view(s[:2 * k - 1], k)   # Hankel view, no copy
@@ -70,7 +72,7 @@ def is_extractable(signal: Sequence, windows: Sequence[int] = (20, 40, 80, 120),
     # cannot fill rather than building a degenerate Hankel.
     usable = [k for k in windows if n >= 2 * k - 1]
     if len(usable) < 2:
-        raise ValueError(f"is_extractable needs >=2 windows the signal can fill "
+        raise ShapeError(f"is_extractable needs >=2 windows the signal can fill "
                          f"(each needs 2*k-1 samples); signal length {n} fills "
                          f"only {usable} of windows {tuple(windows)}")
     ranks = [lift_rank(signal, k) for k in usable]

@@ -21,6 +21,8 @@ orientation information the spectrum alone discards (Horn's obstruction).
 """
 from __future__ import annotations
 
+from .._core.errors import DomainError, InvalidArgument, NonFiniteInput, ShapeError
+
 import warnings
 from typing import Callable, Mapping, Sequence
 
@@ -164,14 +166,14 @@ def rie_clean(eigenvalues: Sequence[float], q: float, eta: float | None = None,
     """
     lam = np.asarray(eigenvalues, float)
     if lam.ndim != 1:
-        raise ValueError(f"eigenvalues must be a 1-D sequence; got shape {lam.shape}")
+        raise ShapeError(f"eigenvalues must be a 1-D sequence; got shape {lam.shape}")
     if not np.isfinite(lam).all():
-        raise ValueError("eigenvalues must be finite")
+        raise NonFiniteInput("eigenvalues must be finite")
     q = float(q)
     if not (np.isfinite(q) and q > 0.0):
-        raise ValueError(f"q = N/T (dimension/observations) must be positive; got {q}")
+        raise InvalidArgument(f"q = N/T (dimension/observations) must be positive; got {q}")
     if eta is not None and not (np.isfinite(eta) and eta > 0.0):
-        raise ValueError(f"eta must be positive; got {eta}")
+        raise InvalidArgument(f"eta must be positive; got {eta}")
     n = len(lam)
     if n == 0:
         return lam.copy()
@@ -185,7 +187,7 @@ def rie_clean(eigenvalues: Sequence[float], q: float, eta: float | None = None,
     r = int(pos.sum())
     if q > 1.0 and psd and r < n:                       # N > T: structural zeros
         if r > np.ceil(n / q * (1.0 + 1e-9)):
-            raise ValueError(f"q = {q} implies at most N/q = {n / q:.4g} positive "
+            raise DomainError(f"q = {q} implies at most N/q = {n / q:.4g} positive "
                              f"eigenvalues; got {r} — check which way your data "
                              "matrix is oriented")
         lp = lam[pos]
@@ -197,7 +199,7 @@ def rie_clean(eigenvalues: Sequence[float], q: float, eta: float | None = None,
             xi[pos] = np.clip(_rie_shrink(lp, c, eta, loo)[0], 0.0, float(lp.max()))
         return xi
     if q > 1.1:
-        raise ValueError(f"q = {q} > 1 requires N − T structural zeros in the "
+        raise DomainError(f"q = {q} > 1 requires N − T structural zeros in the "
                          f"spectrum; got {r} positive of {n} — check which way "
                          "your data matrix is oriented")
     xi, w = _rie_shrink(lam, q, eta, loo)

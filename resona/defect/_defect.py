@@ -27,6 +27,8 @@ spectrum.  Two consequences are exposed here:
 """
 from __future__ import annotations
 
+from .._core.errors import DomainError, InvalidArgument, OperatorAccessError, ShapeError
+
 from typing import Callable, Sequence
 
 import numpy as np
@@ -48,14 +50,14 @@ def defect(P_n, P_2n) -> np.ndarray:
     a = np.asarray(P_n)
     b = np.asarray(P_2n)
     if a.shape != b.shape:
-        raise ValueError("P_n and P_2n must have the same shape")
+        raise InvalidArgument("P_n and P_2n must have the same shape")
     return a - b
 
 
 def richardson(P_n, P_2n, p: float = 1) -> np.ndarray:
     """One Richardson step for error ~ n^{-p}: (2^p P_{2n} − P_n)/(2^p − 1)."""
     if p <= 0:
-        raise ValueError("richardson needs p>0")
+        raise InvalidArgument("richardson needs p>0")
     f = 2.0 ** p
     return (f * np.asarray(P_2n) - np.asarray(P_n)) / (f - 1.0)
 
@@ -120,7 +122,7 @@ def _adjoint(A, N, rmatvec, seed=0):
     nu, nv = float(np.linalg.norm(uh)), float(np.linalg.norm(vh))
     bound = tol * (float(np.linalg.norm(Au)) * nv + nu * float(np.linalg.norm(Av)))
     if abs(lhs - rhs) > bound:
-        raise ValueError("non-Hermitian matvec requires rmatvec=A*·x")
+        raise DomainError("non-Hermitian matvec requires rmatvec=A*·x")
     return A
 
 
@@ -145,12 +147,12 @@ def sigma_min(A, z, N: int | None = None, rmatvec: Callable | None = None,
         M = M - z * _eye(M.shape[0], M)
         return float(_svdvals(M)[-1])
     if N is None:
-        raise ValueError("sigma_min(matvec, ...) needs N")
+        raise OperatorAccessError("sigma_min(matvec, ...) needs N")
     N = int(N)
     if N <= 0:
-        raise ValueError(f"N must be a positive integer; got {N}")
+        raise InvalidArgument(f"N must be a positive integer; got {N}")
     if int(k) <= 0:
-        raise ValueError(f"k (Lanczos basis size) must be positive; got {k}")
+        raise InvalidArgument(f"k (Lanczos basis size) must be positive; got {k}")
     from .._core._backend import _realified_AHA
     from .._core._krylov import _eigsh_random_start
     rmatvec = _adjoint(A, N, rmatvec, seed)
@@ -193,18 +195,18 @@ def normality(A, N: int | None = None, rmatvec: Callable | None = None,
     """
     from .._core._backend import _asarray, _astype, _norm, _supports_block, _supports_block_xp, _probe_operator
     if int(probes) <= 0:
-        raise ValueError(f"probes must be positive; got {probes}")
+        raise InvalidArgument(f"probes must be positive; got {probes}")
     if int(groups) <= 0:
-        raise ValueError(f"groups must be positive; got {groups}")
+        raise InvalidArgument(f"groups must be positive; got {groups}")
     if not callable(A):
         M = _astype(_asarray(A), _cdt(A))                     # device matrix: two matmuls there
         C = M @ M.conj().T - M.conj().T @ M
         return _norm(C) ** 2, 0.0
     if N is None:
-        raise ValueError("normality(matvec, ...) needs N (and rmatvec=A*·x)")
+        raise OperatorAccessError("normality(matvec, ...) needs N (and rmatvec=A*·x)")
     N = int(N)
     if N <= 0:
-        raise ValueError(f"N must be a positive integer; got {N}")
+        raise InvalidArgument(f"N must be a positive integer; got {N}")
     rmv = _adjoint(A, N, rmatvec, seed)                   # self-adjoint default → 0
     g = max(1, int(groups)); probes = max(probes, g) - (max(probes, g) % g)
     rng = np.random.default_rng(seed)
@@ -236,7 +238,7 @@ def _omega2_curvature(family, ks, N, probes, seed):
     from .._core._krylov import eigsh
     from .._core._backend import _asarray, _colstack, _device_ref, _put
     if len(ks) < 11:
-        raise ValueError("hard_points(E=None) needs ≥ 11 scan points (curvature + smoothing)")
+        raise ShapeError("hard_points(E=None) needs ≥ 11 scan points (curvature + smoothing)")
     Z = None
     om = np.empty(len(ks))
     v0 = None
@@ -244,7 +246,7 @@ def _omega2_curvature(family, ks, N, probes, seed):
         Hk = family(float(k))
         n = N if callable(Hk) else Hk.shape[0]
         if n is None:
-            raise ValueError("hard_points(family→matvec, ...) needs N")
+            raise OperatorAccessError("hard_points(family→matvec, ...) needs N")
         if Z is None:
             Z = np.random.default_rng(seed).choice([-1.0, 1.0], size=(n, probes))
             Z = _put(Z, _device_ref(Hk if callable(Hk) else (lambda x, M=Hk: M @ x), n,
@@ -318,23 +320,23 @@ def hard_points(family: Callable, ks, B, N: int | None = None, E: float | str | 
     which shifts k* (measured on SSH, 8 probes: k* = −0.04 vs 0.00).
     """
     if not (np.isfinite(eta) and eta > 0.0):
-        raise ValueError(f"eta (resolvent width) must be positive; got {eta}")
+        raise InvalidArgument(f"eta (resolvent width) must be positive; got {eta}")
     if int(probes) <= 0:
-        raise ValueError(f"probes must be positive; got {probes}")
+        raise InvalidArgument(f"probes must be positive; got {probes}")
     if not cg_tol >= 0.0:
-        raise ValueError(f"cg_tol must be non-negative; got {cg_tol}")
+        raise InvalidArgument(f"cg_tol must be non-negative; got {cg_tol}")
     if E is None:
         return _omega2_curvature(family, np.atleast_1d(np.asarray(ks, float)), N,
                                  max(int(probes), 1), seed)
     from .._core._backend import _asarray, _colstack, _device_ref, _host, _put
     if isinstance(E, str):
         if E != "auto":
-            raise ValueError(f"E must be a float, None or 'auto'; got {E!r}")
+            raise InvalidArgument(f"E must be a float, None or 'auto'; got {E!r}")
         ks_ = np.atleast_1d(np.asarray(ks, float))
         Hm = family(float(ks_[len(ks_) // 2]))
         n = N if callable(Hm) else Hm.shape[0]
         if n is None:
-            raise ValueError("hard_points(family→matvec, ...) needs N")
+            raise OperatorAccessError("hard_points(family→matvec, ...) needs N")
         if hasattr(Hm, "diagonal"):                 # explicit matrix: exact trace
             E = float(np.mean(_host(_asarray(Hm.diagonal()))))
         else:                                       # matvec: Hutchinson estimate
@@ -359,7 +361,7 @@ def hard_points(family: Callable, ks, B, N: int | None = None, E: float | str | 
         Hmv = Hk if callable(Hk) else (lambda v: Hk @ v)
         n = N if callable(Hk) else Hk.shape[0]
         if n is None:
-            raise ValueError("hard_points(family→matvec, ...) needs N")
+            raise OperatorAccessError("hard_points(family→matvec, ...) needs N")
 
         def AzA(v):                                     # ((H−E)² + η²) v
             w = _asarray(Hmv(v)) - E * v
@@ -407,10 +409,10 @@ def _box_unit(A, N, z0, eps) -> float:
         size = float(_norm(M)) / np.sqrt(max(n, 1))
     else:
         if N is None:
-            raise ValueError("pseudospectrum_radius(matvec, ...) needs N")
+            raise OperatorAccessError("pseudospectrum_radius(matvec, ...) needs N")
         n = int(N)
         if n <= 0:
-            raise ValueError(f"N must be a positive integer; got {N}")
+            raise InvalidArgument(f"N must be a positive integer; got {N}")
         _, xp, ref = _probe_operator(A, n)
         v = np.random.default_rng(1).standard_normal(n)
         v /= np.linalg.norm(v)
@@ -447,14 +449,14 @@ def pseudospectrum_radius(A, eps: float, z0: complex = 0.0, N: int | None = None
     (s = 1 for an O(1) operator — the box is then the classical [0, 4]).
     """
     if not eps > 0.0:
-        raise ValueError(f"eps must be positive; got {eps}")
+        raise InvalidArgument(f"eps must be positive; got {eps}")
     if int(iters) < 0:
-        raise ValueError(f"iters must be non-negative; got {iters}")
+        raise InvalidArgument(f"iters must be non-negative; got {iters}")
     if r_max is not None and not r_max > 0.0:
-        raise ValueError(f"r_max must be positive; got {r_max}")
+        raise InvalidArgument(f"r_max must be positive; got {r_max}")
     direction = complex(direction)
     if direction == 0:
-        raise ValueError("direction must be a non-zero complex number")
+        raise DomainError("direction must be a non-zero complex number")
     direction /= abs(direction)
     sm = lambda r: sigma_min(A, z0 + r * direction, N=N, rmatvec=rmatvec, k=k)
     if r_max is None:
@@ -480,7 +482,7 @@ def pseudospectrum(A, zs, eps: float, N: int | None = None,
     over an array of complex grid points zs."""
     from .._core._backend import _astype, _eye, _svdvals, _to, _xp
     if not eps > 0.0:
-        raise ValueError(f"eps must be positive; got {eps}")
+        raise InvalidArgument(f"eps must be positive; got {eps}")
     zs = np.asarray(zs)
     if not callable(A) and _xp(A) is not None:   # device matrix: batched SVD on its device
         M = _astype(A, _cdt(A)); n = M.shape[0]; I = _eye(n, M)
@@ -536,12 +538,12 @@ def generator_read(P_n, P_2n, t: float, n: int, solver: str = "be") -> np.ndarra
     stand examples/defect_spectroscopy.py.
     """
     if solver != "be":
-        raise ValueError(
+        raise InvalidArgument(
             f"solver={solver!r}: the defect constant is solver-specific; this "
             "read is verified for backward Euler only (Crank–Nicolson deviates "
             "O(1), measured rel. dev. ~1.0)")
     if t == 0:
-        raise ValueError("generator_read needs t>0")
+        raise InvalidArgument("generator_read needs t>0")
     D = np.asarray(P_n) - np.asarray(P_2n)
     return (4.0 * n / t ** 2) * D
 
@@ -564,7 +566,7 @@ def defect_phase(P_n, P_2n, t: float, n: int, P_4n=None, P_0=None) -> np.ndarray
     Modes with |P̂_2n| below 1e-300 return 0.
     """
     if not t > 0:
-        raise ValueError("defect_phase needs t > 0")
+        raise InvalidArgument("defect_phase needs t > 0")
     p1 = np.asarray(P_n, complex); p2 = np.asarray(P_2n, complex)
     ok = np.abs(p2) > 1e-300
     s2 = np.where(ok, p2, 1.0)

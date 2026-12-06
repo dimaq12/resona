@@ -23,6 +23,8 @@ ground truth in tests on small chains.
 """
 from __future__ import annotations
 
+from .._core.errors import InvalidArgument
+
 from typing import Callable
 
 import numpy as np
@@ -47,7 +49,7 @@ def expect(Hmv: Callable, Omv: Callable, beta: float, N: int, probes: int = 8,
 
     Returns (value, stderr) — the (value, error) pair, like `trace(with_err=True)`."""
     if probes < 1:
-        raise ValueError("probes must be >= 1")
+        raise InvalidArgument("probes must be >= 1")
     vals, wts = [], []
     for p in range(probes):
         psi, w = state(Hmv, beta, N, seed=seed + p, k=k)

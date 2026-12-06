@@ -33,6 +33,8 @@ information — no method recovers it; the result is then capped by the data
 """
 from __future__ import annotations
 
+from .._core.errors import BackendMismatch, DomainError, InvalidArgument, NonFiniteInput, ShapeError
+
 import warnings
 from fractions import Fraction
 from typing import Callable, Sequence
@@ -166,12 +168,12 @@ def _stack_ops(ops):
     """(K, n, n) array from a stacked array or a sequence of (n, n) matrices."""
     if isinstance(ops, (list, tuple)):
         if len(ops) == 0:
-            raise ValueError("joint_diag needs at least one matrix")
+            raise ShapeError("joint_diag needs at least one matrix")
         mats = [o if _xp(o) is not None else np.asarray(o) for o in ops]
         dev = [m for m in mats if _xp(m) is not None]
         if dev:
             if len(dev) != len(mats):
-                raise ValueError("joint_diag: mix of host and device matrices")
+                raise BackendMismatch("joint_diag: mix of host and device matrices")
             return _ns(dev[0]).stack(mats, 0)
         return np.stack(mats, 0)
     return ops if _xp(ops) is not None else np.asarray(ops)
@@ -226,20 +228,27 @@ def joint_diag(ops, unitary: bool = False, tol: float = 1e-9, max_iter: int = 10
     common eigenbasis up to a permutation and phases of its columns, and
     eigenvalue degeneracies of an individual A_k are lifted by the others.
     """
+    return _joint_diag_run(ops, unitary, tol, max_iter)
+
+
+def _joint_diag_run(ops, unitary, tol, max_iter, trace=None):
+    """The Jacobi sweeps of `joint_diag`.  ``trace`` (a dict) receives the per-sweep
+    largest rotation sine and criterion and the stop reason; when it is given the
+    max_iter warning is left to the caller."""
     A = _stack_ops(ops)
     if A.ndim != 3 or A.shape[1] != A.shape[2]:
-        raise ValueError(f"joint_diag needs (K, n, n) matrices, got shape {tuple(A.shape)}")
+        raise ShapeError(f"joint_diag needs (K, n, n) matrices, got shape {tuple(A.shape)}")
     if A.shape[0] == 0 or A.shape[1] == 0:
-        raise ValueError("joint_diag needs K >= 1 matrices of size n >= 1")
+        raise ShapeError("joint_diag needs K >= 1 matrices of size n >= 1")
     if not (isinstance(tol, (int, float, np.floating, np.integer)) and tol >= 0):
-        raise ValueError(f"joint_diag needs tol >= 0, got {tol!r}")
+        raise InvalidArgument(f"joint_diag needs tol >= 0, got {tol!r}")
     if int(max_iter) != max_iter or max_iter < 0:
-        raise ValueError(f"joint_diag needs an integer max_iter >= 0, got {max_iter!r}")
+        raise InvalidArgument(f"joint_diag needs an integer max_iter >= 0, got {max_iter!r}")
     A = _float_dtype(A)
     if not _all_finite(A):
-        raise ValueError("joint_diag: matrices contain non-finite entries")
+        raise NonFiniteInput("joint_diag: matrices contain non-finite entries")
     if _iscomplex(A) and not unitary:
-        raise ValueError("joint_diag(unitary=False) needs real matrices; "
+        raise DomainError("joint_diag(unitary=False) needs real matrices; "
                          "pass unitary=True for complex input")
     m = _ns(A)
     n = A.shape[1]
@@ -301,6 +310,9 @@ def joint_diag(ops, unitary: bool = False, tol: float = 1e-9, max_iter: int = 10
     J = Jof(H)
     still_moving = False
     flat = 0
+    if trace is not None:
+        trace.update(moved=[], crit=[J], stop="max_iter" if (n > 1 and int(max_iter) > 0) else
+                     ("trivial" if n <= 1 else "budget_zero"))
     for sweep in range(int(max_iter) if n > 1 else 0):
         smax = []
         for r in range(len(orders)):
@@ -356,26 +368,36 @@ def joint_diag(ops, unitary: bool = False, tol: float = 1e-9, max_iter: int = 10
             U = _merge(lf * r11 + rt * r21, lf * r12 + rt * r22, 1, h)
             order = orders[(r + 1) % len(orders)]
         moved = float(m.max(m.stack(smax)))
+        if trace is not None:
+            trace["moved"].append(moved)
         if moved <= tol:
             still_moving = False
+            if trace is not None:
+                trace["stop"] = "tol"
             break
         J_new = Jof(H)
         dJ, J = J_new - J, J_new
+        if trace is not None:
+            trace["crit"].append(J)
         floor = 64.0 * eps * max(J, noise)
         if dJ <= max((tol * scale) ** 2, floor) and dJ >= -floor:
             flat += 1
             if flat >= 2:
                 still_moving = False
+                if trace is not None:
+                    trace["stop"] = "stagnation"
                 break
         else:
             flat = 0
         still_moving = True
-    if still_moving:
+    if trace is not None:
+        trace["still_moving"] = still_moving
+    elif still_moving:
         warnings.warn(
             f"joint_diag stopped at max_iter={int(max_iter)} sweeps while still "
             f"moving (largest rotation |sin| = {moved:.1e} > tol = {tol:g}, last "
             f"criterion gain {dJ:.1e}); the basis is not converged — raise "
-            f"max_iter or tol", RuntimeWarning, stacklevel=2)
+            f"max_iter or tol", RuntimeWarning, stacklevel=3)
 
     inv = np.empty(mp, dtype=np.int64)
     inv[order] = np.arange(mp)
@@ -511,17 +533,17 @@ def polar(X, denoise: bool = False, rtol: float = 1e-12):
     rtol : relative singular-value cutoff (≥ 0) of the SVD path.
     """
     if not (isinstance(rtol, (int, float, np.floating, np.integer)) and rtol >= 0):
-        raise ValueError(f"polar needs rtol >= 0, got {rtol!r}")
+        raise InvalidArgument(f"polar needs rtol >= 0, got {rtol!r}")
     X = X if _xp(X) is not None else np.asarray(X)
     if X.ndim < 2:
-        raise ValueError(f"polar needs a matrix (..., m, n), got shape {tuple(X.shape)}")
+        raise ShapeError(f"polar needs a matrix (..., m, n), got shape {tuple(X.shape)}")
     X = _float_dtype(X)
     shape = tuple(X.shape)
     m_, n_ = shape[-2], shape[-1]
     if 0 in shape:
         return _zeros_like(shape, X)
     if not _all_finite(X):
-        raise ValueError("polar: X contains non-finite entries")
+        raise NonFiniteInput("polar: X contains non-finite entries")
     if m_ < n_:                                       # Q(X) = Q(Xᴴ)ᴴ
         return _mH(polar(_mH(X), denoise=denoise, rtol=rtol))
     mod = _ns(X)

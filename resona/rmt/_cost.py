@@ -19,6 +19,8 @@ dequantizable-vs-quantum, easy-vs-hard, from the signal itself.
 """
 from __future__ import annotations
 
+from .._core.errors import DomainError, InvalidArgument, NonFiniteInput, OperatorAccessError, ShapeError
+
 import functools
 import math
 from typing import NamedTuple, Sequence
@@ -130,23 +132,23 @@ def weyl_exponent(eigenvalues: Sequence, k: float = 2.0,
     lam = np.asarray(eigenvalues, float)
     N = len(lam)
     if N < 8:
-        raise ValueError(f"weyl_exponent needs at least 8 levels, got {N}")
+        raise InvalidArgument(f"weyl_exponent needs at least 8 levels, got {N}")
     if not k > 1.0:
-        raise ValueError(f"scale factor k must be > 1, got {k}")
+        raise InvalidArgument(f"scale factor k must be > 1, got {k}")
     if N / k ** (3 if projective else 1) < 1.0:
-        raise ValueError(f"k={k} too large for N={N} levels (need N/k^3 ≥ 1)")
+        raise DomainError(f"k={k} too large for N={N} levels (need N/k^3 ≥ 1)")
     idx = np.arange(1.0, N + 1.0)
     q = lambda pos: float(np.interp(pos, idx, lam))
     q0, q1 = q(float(N)), q(N / k)
     if not projective:
         ratio = q1 / q0
         if not ratio > 0:
-            raise ValueError("projective=False needs positive levels; use projective=True")
+            raise DomainError("projective=False needs positive levels; use projective=True")
         return float(-np.log(ratio) / np.log(k)), float(ratio)
     q2, q3 = q(N / k ** 2), q(N / k ** 3)
     denom = (q0 - q1) * (q2 - q3)
     if denom == 0.0:
-        raise ValueError("degenerate quantiles (repeated levels) — cross-ratio undefined")
+        raise DomainError("degenerate quantiles (repeated levels) — cross-ratio undefined")
     cr = (q0 - q2) * (q1 - q3) / denom
     return float(np.arccosh(max(1.0, 0.5 * (cr - 2.0))) / np.log(k)), float(cr)
 
@@ -191,15 +193,15 @@ def mp_rank(A, N: int | None = None, probes: int = 32, rtol: float = 1e-8,
     from .._core._backend import _as_operator, _supports_block, _supports_block_xp, _asarray, _host, _mean0, _put, _probe_operator, _svdvals, _xp
     p = int(probes)
     if p < 2:
-        raise ValueError("mp_rank needs probes ≥ 2 (the U-statistic uses distinct pairs)")
+        raise InvalidArgument("mp_rank needs probes ≥ 2 (the U-statistic uses distinct pairs)")
     if center and gram:
-        raise ValueError("center=True applies to a data matrix X (rows = samples), not to a Gram matrix")
+        raise DomainError("center=True applies to a data matrix X (rows = samples), not to a Gram matrix")
     rng = np.random.default_rng(seed)
     shape = getattr(A, "shape", None)
     rect = shape is not None and len(shape) == 2 and shape[0] != shape[1] and not callable(A)
     if rect:
         if gram:
-            raise ValueError("gram=True expects a square PSD Gram/covariance matrix")
+            raise DomainError("gram=True expects a square PSD Gram/covariance matrix")
         m, n = int(shape[0]), int(shape[1])
         X = A if hasattr(A, "tocsr") else _asarray(A)          # a device X stays on its device
         if n <= m:                                   # sketch the column side: B = XᴴX
@@ -326,13 +328,13 @@ def mp_spikes(X, center: bool = False) -> MPSpikes:
         X = X.toarray()
     X = _asarray(X)
     if len(X.shape) != 2:
-        raise ValueError("mp_spikes needs a 2-D data matrix")
+        raise ShapeError("mp_spikes needs a 2-D data matrix")
     m, n = int(X.shape[0]), int(X.shape[1])
     if m == 0 or n == 0:
-        raise ValueError(f"mp_spikes needs a non-empty data matrix, got shape {(m, n)}")
+        raise ShapeError(f"mp_spikes needs a non-empty data matrix, got shape {(m, n)}")
     xp = _xp(X)
     if not _all_finite(X, xp):
-        raise ValueError("mp_spikes: X contains non-finite entries")
+        raise NonFiniteInput("mp_spikes: X contains non-finite entries")
     if center:
         X = X - _mean0(X)
     d, D = min(m, n), max(m, n)
@@ -344,7 +346,7 @@ def mp_spikes(X, center: bool = False) -> MPSpikes:
         G = (X.conj().T @ X) if n <= m else (X @ X.conj().T)
         lam = np.linalg.eigvalsh(G) if xp is None else _host(xp.mod.linalg.eigvalsh(G))
     except _linalg_errors(xp) as exc:
-        raise ValueError("mp_spikes: eigendecomposition failed (non-finite entries?)") from exc
+        raise NonFiniteInput("mp_spikes: eigendecomposition failed (non-finite entries?)") from exc
     return _mp_fit(lam / D, d, D, 64.0 * eps)
 
 
@@ -390,31 +392,31 @@ def mp_shrink(X, mode: str = "optshrink", center: bool = False, sigma: float | N
     """
     from .._core._backend import _asarray, _host, _put, _xp
     if mode not in _SHRINK_MODES:
-        raise ValueError(f"mp_shrink mode must be one of {_SHRINK_MODES}, got {mode!r}")
+        raise InvalidArgument(f"mp_shrink mode must be one of {_SHRINK_MODES}, got {mode!r}")
     if sigma is not None:
         try:
             sigma = float(sigma)
         except (TypeError, ValueError) as exc:
-            raise ValueError(f"sigma must be a non-negative number or None, got {sigma!r}") from exc
+            raise InvalidArgument(f"sigma must be a non-negative number or None, got {sigma!r}") from exc
         if not (np.isfinite(sigma) and sigma >= 0.0):
-            raise ValueError(f"sigma must be a finite non-negative number or None, got {sigma}")
+            raise InvalidArgument(f"sigma must be a finite non-negative number or None, got {sigma}")
     if hasattr(X, "toarray"):
         X = X.toarray()
     X = _asarray(X)
     shape = tuple(int(k) for k in X.shape)
     if len(shape) < 2:
-        raise ValueError(f"mp_shrink needs a matrix (m, n) or a batch (..., m, n), got shape {shape}")
+        raise ShapeError(f"mp_shrink needs a matrix (m, n) or a batch (..., m, n), got shape {shape}")
     if 0 in shape:
-        raise ValueError(f"mp_shrink needs a non-empty input, got shape {shape}")
+        raise ShapeError(f"mp_shrink needs a non-empty input, got shape {shape}")
     xp = _xp(X)
     if xp is None and not np.issubdtype(X.dtype, np.inexact):
         X = X.astype(np.float64)
     m, n = shape[-2], shape[-1]
     if sigma is None and min(m, n) == 1:
-        raise ValueError("mp_shrink(..., sigma=None) needs min(m, n) >= 2 to estimate "
+        raise OperatorAccessError("mp_shrink(..., sigma=None) needs min(m, n) >= 2 to estimate "
                          "noise from the bulk; pass sigma explicitly")
     if not _all_finite(X, xp):
-        raise ValueError("mp_shrink: X contains non-finite entries")
+        raise NonFiniteInput("mp_shrink: X contains non-finite entries")
     mean = None
     if center:
         mean = (X.mean(-2, keepdim=True) if xp is not None and hasattr(X, "clone")
@@ -424,10 +426,10 @@ def mp_shrink(X, mode: str = "optshrink", center: bool = False, sigma: float | N
         U, s, Vh = (np.linalg.svd(X, full_matrices=False) if xp is None
                     else xp.mod.linalg.svd(X, full_matrices=False))
     except _linalg_errors(xp) as exc:
-        raise ValueError("mp_shrink: SVD failed (non-finite entries?)") from exc
+        raise NonFiniteInput("mp_shrink: SVD failed (non-finite entries?)") from exc
     sh = np.asarray(_host(s), dtype=np.float64)
     if not np.all(np.isfinite(sh)):
-        raise ValueError("mp_shrink: the input contains non-finite entries")
+        raise NonFiniteInput("mp_shrink: the input contains non-finite entries")
     eps = _real_eps(s.dtype)
     flat = sh.reshape(-1, sh.shape[-1])
     eta = np.stack([_shrink_values(v, m, n, mode, sigma, eps) for v in flat]).reshape(sh.shape)

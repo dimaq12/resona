@@ -1,0 +1,141 @@
+"""A-posteriori Krylov certificate of a Hermitian spectral read.
+
+Two independent statements are made about a stochastic Lanczos read:
+
+1. Frobenius–Paige: one Lanczos run with its basis kept (full two-pass
+   Gram–Schmidt reorthogonalisation) is checked against the Lanczos relation
+   A V_m = V_m T_m + β_m v_{m+1} e_mᵀ + F_m.  Paige's analysis bounds the
+   rounding term by ‖F_m‖_F ≤ c·m·u·‖A‖; ‖F_m‖_F/‖T_m‖₂ and ‖VᴴV − I‖_F are
+   measured, not assumed.  A matvec that is not a fixed linear map (state,
+   drift, a mutated closure) breaks the relation and is caught here.
+
+2. Hidden spike: every Ritz hull can miss an eigenvalue whose probe weight is
+   tiny.  By the Kaniel–Paige–Saad bound, an eigenvalue at distance δ beyond
+   the hull of spread S, seen by a probe with weight w after m Lanczos steps,
+   would have pulled the extreme Ritz value out unless
+   w ≤ (1 + γ)/(γ·T²_{m−1}(1 + 2γ)), γ = δ/S.  A Gaussian probe puts weight
+   χ²/N on a fixed direction, so the chance that every probe misses such an
+   eigenvalue is Π_i P(χ² ≤ N·w_i).  The alert is raised when that chance
+   exceeds 10⁻³ for δ = 0.01·S — the read cannot exclude an outlier 1 % of
+   the spread outside its hull.  Exact breakdown (an invariant subspace)
+   closes a probe.
+
+All thresholds are relative to the operator scale and the working
+precision; no absolute cut-off enters.
+"""
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+from .._core._backend import _dtype_of, _host, _probe_operator, _to, _xp
+from .._core._cgs2 import cgs2
+from .._core._lanczos import _BREAKDOWN
+from .._core.records import KrylovCert
+
+__all__ = ["krylov_certificate", "hidden_spike_probability"]
+
+#: δ/S of the outlier the hidden-spike alert must be able to exclude, and the miss probability allowed
+SPIKE_GAP = 0.01
+SPIKE_ALPHA = 1e-3
+
+
+def _log_cheb_sq(order, x):
+    """log T_order(x)² for x ≥ 1 (overflow-free)."""
+    if order <= 0:
+        return 0.0
+    L = order * math.acosh(x)
+    # cosh L = e^L (1 + e^{−2L}) / 2
+    return 2.0 * (L + math.log1p(math.exp(-2.0 * L)) - math.log(2.0))
+
+
+def hidden_spike_probability(lengths, closed, N, gamma=SPIKE_GAP, complex_probes=False):
+    """Probability that every probe misses an eigenvalue at γ·spread beyond the
+    Ritz hull (see the module docstring).  ``lengths``: Krylov depth of each
+    probe; ``closed``: per probe, True on exact breakdown."""
+    p_all = 1.0
+    for m, done in zip(lengths, closed):
+        if done:
+            return 0.0
+        lt = _log_cheb_sq(int(m) - 1, 1.0 + 2.0 * gamma)
+        logw = math.log1p(gamma) - math.log(gamma) - lt
+        w = 1.0 if logw >= 0.0 else math.exp(logw)
+        x = N * w
+        p = -math.expm1(-x) if complex_probes else math.erf(math.sqrt(0.5 * x))
+        p_all *= min(1.0, p)
+    return p_all
+
+
+def _paige_run(matvec, N, m, seed, is_c, xp, ref):
+    """One Lanczos run with the basis kept: (alpha, beta, R_F/‖T‖, orth loss, breakdown, matvecs)."""
+    rng = np.random.default_rng(seed)
+    v = rng.standard_normal(N)
+    if is_c:
+        v = v + 1j * rng.standard_normal(N)
+    dt = complex if is_c else float
+    V = np.zeros((N, m + 1), dt)
+    AV = np.zeros((N, m), dt)
+    al, be = [], []
+    q = v / np.linalg.norm(v)
+    V[:, 0] = q
+    smax, breakdown, used = 0.0, False, 0
+    for j in range(m):
+        y = matvec(q if xp is None else _to(q, ref))
+        w = np.asarray(_host(y)).reshape(-1)
+        if not is_c:
+            w = w.real if np.iscomplexobj(w) and not np.any(w.imag) else w
+        w = w.astype(dt, copy=False)
+        used += 1
+        AV[:, j] = w
+        a = float(np.real(np.vdot(q, w)))
+        al.append(a)
+        w = w - a * q - (be[-1] * V[:, j - 1] if j else 0.0)
+        w, _ = cgs2(V[:, :j + 1], w)
+        b = float(np.linalg.norm(w))
+        smax = max(smax, abs(a) + b)
+        be.append(b)
+        if b <= _BREAKDOWN * smax:
+            breakdown = True
+            break
+        V[:, j + 1] = w / b
+        q = V[:, j + 1]
+    k = len(al)
+    T = np.diag(al) + np.diag(be[:k - 1], 1) + np.diag(be[:k - 1], -1)
+    R = AV[:, :k] - V[:, :k] @ T
+    if not breakdown:
+        R[:, k - 1] -= be[k - 1] * V[:, k]
+    tnorm = float(np.max(np.abs(np.linalg.eigvalsh(T)))) if k else 0.0
+    kk = k if breakdown else k + 1
+    G = V[:, :kk].conj().T @ V[:, :kk] - np.eye(kk)
+    res = float(np.linalg.norm(R)) / tnorm if tnorm > 0 else 0.0
+    return np.array(al), np.array(be[:k - 1]), res, float(np.linalg.norm(G)), breakdown, used
+
+
+def krylov_certificate(spec, krylov_dim=None, seed=0, extra_matvecs=0):
+    """The ``KrylovCert`` of a ``HermitianSpectrum`` that carries its matvec."""
+    matvec, N = spec.matvec, int(spec.N)
+    tri = spec._tridiags
+    lengths = [len(t[0]) for t in tri] if tri else []
+    k = int(krylov_dim) if krylov_dim is not None else (max(lengths) if lengths else 48)
+    m = max(1, min(k, N))
+    is_c, xp, ref = _probe_operator(matvec, N)
+    al, be, res, orth, breakdown, used = _paige_run(matvec, N, m, seed + 7919, is_c, xp, ref)
+    dt = _dtype_of(ref) if xp is not None else (np.complex128 if is_c else np.float64)
+    eps = float(np.finfo(np.result_type(dt, np.float32)).eps)
+    kk = len(al)
+    tau_res = 4.0 * (kk + 2) * math.sqrt(N) * eps
+    tau_orth = 4.0 * (kk + 2) * eps * math.sqrt(kk + 1)
+    if lengths:
+        closed = [L < min(k, N) or L >= N for L in lengths]
+        harvest_mv = int(sum(lengths))
+    else:
+        lengths, closed, harvest_mv = [kk], [breakdown or kk >= N], 0
+    p_miss = hidden_spike_probability(lengths, closed, N, complex_probes=is_c)
+    nodes = np.asarray(spec.nodes)
+    spread = float(nodes.max() - nodes.min()) if nodes.size else 0.0
+    alert = bool(spread > 0.0 and p_miss > SPIKE_ALPHA)
+    certified = bool(res <= tau_res and orth <= tau_orth and not alert)
+    return KrylovCert(krylov_dim=int(k), n_matvecs=int(harvest_mv + used + 1 + int(extra_matvecs)),
+                      residual_bound=float(res), orthogonality_loss=float(orth), breakdown=bool(breakdown),
+                      hidden_spike_alert=alert, certified=certified)

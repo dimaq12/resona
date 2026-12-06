@@ -23,6 +23,8 @@ from typing import Callable, Sequence, Union
 
 import numpy as np
 
+from .._core.errors import ShapeError
+
 __all__ = ["carleman_scalar", "conserved_charge", "carleman_gf", "koopman", "shadow_rom"]
 _OLD_ALL = ["cauchy", "r_transform", "s_transform", "r_inverse", "s_inverse", "free_convolution",
            "carleman_scalar", "conserved_charge", "carleman_gf", "koopman", "shadow_rom"]
@@ -181,7 +183,7 @@ def koopman(snapshots: np.ndarray, rank: int | None = None,
     xlast = X[:, -1]
     if affine:
         if X.shape[1] < 3:
-            raise ValueError("koopman(affine=True) needs ≥ 3 snapshots")
+            raise ShapeError("koopman(affine=True) needs ≥ 3 snapshots")
         X = np.diff(X, axis=1)                 # increments: the offset cancels
     X0, X1 = X[:, :-1], X[:, 1:]
     U, sv, Vt = np.linalg.svd(X0, full_matrices=False)
@@ -236,7 +238,7 @@ def shadow_rom(snapshots: np.ndarray, rank: int = 2) -> tuple:
     """
     U0 = np.asarray(snapshots)
     if U0.ndim != 2:
-        raise ValueError("shadow_rom expects a (n_space, n_times) array")
+        raise ShapeError("shadow_rom expects a (n_space, n_times) array")
     real = not np.iscomplexobj(U0)
     n_x, n_t = U0.shape
     r = max(1, min(int(rank), n_t))

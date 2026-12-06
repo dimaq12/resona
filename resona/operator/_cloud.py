@@ -24,6 +24,8 @@ What the cloud is good for, with the right epistemics:
 """
 from __future__ import annotations
 
+from .._core.errors import InvalidArgument, NonFiniteInput, OperatorAccessError
+
 import numpy as np
 
 __all__ = ["Cloud", "cloud"]
@@ -70,7 +72,7 @@ def _arnoldi_ritz(matvec, v0, k, full=False):
             break
         Q[:, j + 1] = w / h
     if not np.isfinite(H[:m + 1, :m]).all():
-        raise ValueError("the operator returned non-finite values (inf/NaN) "
+        raise NonFiniteInput("the operator returned non-finite values (inf/NaN) "
                          "during the Arnoldi recurrence")
     Hm = H[:m, :m]
     # real operator + real probe → H is exactly real: the real solver returns
@@ -128,14 +130,54 @@ class Cloud:
         self._scales = None      # (‖H_m‖_F, ‖H_m‖₂ bound) of the node's probe
         self._err = None         # first-order error bound κ_j·(ρ_j + ε‖H_m‖_F)
         self._gap = None         # distance to the nearest other Ritz value of its probe
+        self._kappa = None       # eigenvalue condition κ_j of θ_j in the projection
+        self._backend = "numpy"  # array namespace of the operator
+        self._n_matvecs = 0      # operator applications of the Arnoldi runs
+        self._certificate = None  # set by certify()
 
     def _derive(self, keep, probe_sizes=None):
         c = Cloud(self.nodes[keep], self.matvec, self.N, probe_sizes=probe_sizes,
                   residuals=None if self.residuals is None else self.residuals[keep])
-        for name in ("_scales", "_err", "_gap"):
-            v = getattr(self, name)
+        for name in ("_scales", "_err", "_gap", "_kappa"):
+            v = getattr(self, name, None)
             setattr(c, name, None if v is None else v[keep])
+        c._backend = getattr(self, "_backend", "numpy")
+        c._n_matvecs = getattr(self, "_n_matvecs", 0)
         return c
+
+    # ── 6.0 extensions ───────────────────────────────────────────────────────
+    @property
+    def backend(self) -> str:
+        """Array namespace the operator ran on ('numpy', 'torch', 'cupy', …)."""
+        return getattr(self, "_backend", "numpy")
+
+    @property
+    def krawczyk_radius(self):
+        """Per-node inclusion radius κ_j·(ρ_j + m·ε‖H_m‖_F) of the first-order
+        error disk around each Ritz value (None for a hand-built cloud)."""
+        return getattr(self, "_err", None)
+
+    @property
+    def escalation_bits(self):
+        """Per-node extra binary digits the eigenvalue condition consumes,
+        ⌈log₂ max(κ_j, 1)⌉ (inf for a defective projection): the precision a
+        recomputation must add to keep the working accuracy."""
+        k = getattr(self, "_kappa", None)
+        if k is None:
+            return None
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return np.ceil(np.log2(np.maximum(k, 1.0)))
+
+    @property
+    def n_matvecs(self) -> int:
+        """Operator applications spent by the Arnoldi runs (0 for a hand-built cloud)."""
+        return int(getattr(self, "_n_matvecs", 0))
+
+    @property
+    def certificate(self):
+        """After ``certify``: dict(tol, kept, rejected, checks) of the filter that
+        produced this cloud; None otherwise."""
+        return getattr(self, "_certificate", None)
 
     def _probe_stable(self, keep):
         """Cross-probe invariance.  A true eigenvalue λ with condition κ is
@@ -202,14 +244,19 @@ class Cloud:
         ill-conditioned eigenvalues that floating point cannot resolve are
         rejected rather than reported.  A single-probe cloud lacks check 3."""
         if self.residuals is None:
-            raise ValueError("this Cloud carries no Arnoldi residuals (build it with cloud())")
+            raise OperatorAccessError("this Cloud carries no Arnoldi residuals (build it with cloud())")
         if not tol >= 0:
-            raise ValueError(f"tol must be >= 0, got {tol!r}")
+            raise InvalidArgument(f"tol must be >= 0, got {tol!r}")
         keep = self.residuals <= tol
         if self._err is not None and self._scales is not None:
             keep &= (self._err <= tol * self._scales[:, 0]) & (self._err <= 0.5 * self._gap)
         keep = self._probe_stable(keep)
-        return self._derive(keep)
+        out = self._derive(keep)
+        checks = ("residual",) + (("isolated_disk",) if self._err is not None else ()) + \
+            (("probe_invariance",) if self.probe_sizes is not None and len(self.probe_sizes) >= 2 else ())
+        out._certificate = {"tol": float(tol), "kept": int(np.sum(keep)), "rejected": int(np.size(keep) - np.sum(keep)),
+                            "checks": checks}
+        return out
 
     def radius(self) -> float:
         """max |cloud| — between the spectral radius ρ(A) and the numerical
@@ -243,13 +290,13 @@ def cloud(matvec, N: int | None = None, k: int = 48, probes: int = 4,
     _count("k", k)
     _count("probes", probes)
     if isinstance(matvec, np.ndarray) and not np.isfinite(matvec).all():
-        raise ValueError("the matrix has non-finite entries (inf/NaN)")
+        raise NonFiniteInput("the matrix has non-finite entries (inf/NaN)")
     ref = matvec if _xp(matvec) is not None else None           # a device matrix
     matvec, N = _as_operator(matvec, N)
     _count("N", N)
     ref = ref if ref is not None else _device_ref(matvec, N)     # …or a device matvec
     rng = np.random.default_rng(seed)
-    nodes, res, sizes, scales, err, gaps = [], [], [], [], [], []
+    nodes, res, sizes, scales, err, gaps, kappas = [], [], [], [], [], [], []
     eps = np.finfo(float).eps
     for _ in range(probes):
         th, r, fro, nrm2, kappa, gap = _arnoldi_ritz(
@@ -260,9 +307,13 @@ def cloud(matvec, N: int | None = None, k: int = 48, probes: int = 4,
         scales.append(np.tile((fro, nrm2), (len(th), 1)))
         err.append(kappa * (r + len(th) * eps) * fro)          # m-step Arnoldi+QR backward error ~ m·eps
         gaps.append(gap)
+        kappas.append(np.broadcast_to(kappa, np.shape(th)).astype(float))
     c = Cloud(np.concatenate(nodes), matvec, N, probe_sizes=sizes,
               residuals=np.concatenate(res))
     c._scales = np.concatenate(scales)
     c._err = np.concatenate(err)
     c._gap = np.concatenate(gaps)
+    c._kappa = np.concatenate(kappas)
+    c._backend = "numpy" if ref is None or _xp(ref) is None else type(ref).__module__.partition(".")[0]
+    c._n_matvecs = int(np.sum(sizes))
     return c

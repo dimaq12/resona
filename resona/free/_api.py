@@ -8,7 +8,7 @@ import numpy as np
 from .._core._lanczos import _gauss_from_moments
 from .._core.errors import InvalidArgument
 from .._core.records import Spectrum
-from . import _flow
+from . import _caustic, _flow
 from ._cumulants import free_cumulants
 from ._records import CausticResult
 from ._transforms import (cauchy as _cauchy, free_convolution as _free_convolution,
@@ -106,13 +106,32 @@ def caustic_time(spectrum, *, t_max=None) -> CausticResult:
 
     caustic_time(spectrum, *, t_max=None) -> CausticResult
 
-    t_c = min over genuine gaps of 1 / Σ w_i/(u* − λ_i)², u* the root of
-    Σ w_i/(u − λ_i)³ in the gap.  ``t_max`` is the search horizon (None:
-    unbounded).  A gapless measure returns ``t_c = inf``, ``gapless=True``.
-    Scale laws: t_c(αμ) = α² t_c(μ), t_c(μ + c) = t_c(μ)."""
-    horizon = math.inf if t_max is None else float(t_max)
-    tc = _flow._caustic_time(spectrum, horizon)
-    if tc is None:
-        gapless = t_max is None or _flow._caustic_time(spectrum, math.inf) is None
-        return CausticResult(math.inf, bool(gapless))
+    ``spectrum``: a ``Spectrum``, a probed spectrum or a ``(nodes, weights)``
+    pair; weights are normalised to unit mass.  t_c = min over genuine gaps of
+    1 / Σ w_i/(u* − λ_i)², u* the root of Σ w_i/(u − λ_i)³ in the gap (unit
+    Op², a semicircle variance).  The root is found by safeguarded Newton inside
+    the open gap and the final value is evaluated in extended precision, so t_c
+    is within one ulp of the exact value; close atoms (gaps of 1e-8 relative
+    and below) are handled.  Atoms within 1e-12 of the largest |λ| count as
+    one (rounding duplicates, e.g. a degenerate eigenvalue repeated per probe).
+
+    ``t_max`` is the search horizon (None: unbounded).  No genuine gap (a
+    single atom, or a probed continuous band) → ``t_c = inf``,
+    ``gapless=True``.  A gap closing after ``t_max`` → ``t_c = inf``,
+    ``gapless=False``.
+
+    Scale laws: t_c(αμ) = α² t_c(μ) (α ≠ 0), t_c(μ + c) = t_c(μ).
+    Errors: negative weights or zero mass → InvalidArgument; non-finite
+    input → NonFiniteInput; device tensors → BackendMismatch."""
+    if t_max is not None:
+        t_max = float(t_max)
+        if not t_max > 0:
+            raise InvalidArgument(f"t_max must be > 0 or None, got {t_max}")
+    lam, w = _caustic.caustic_nodes_weights(spectrum)
+    lam, w, cand = _caustic.genuine_gaps(spectrum, lam, w)
+    if cand.size == 0:
+        return CausticResult(math.inf, True)
+    tc = _caustic.caustic_time_exact(lam, w, cand)
+    if t_max is not None and tc > t_max:
+        return CausticResult(math.inf, False)
     return CausticResult(float(tc), False)
