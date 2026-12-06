@@ -1,33 +1,27 @@
 """
-edge_weight_recovery.py — recover hidden edge weights from the Laplacian spectrum.
-=============================================================================
-WHAT.  Given only the first K eigenvalues of a weighted graph Laplacian (and
-the graph topology), recover the M edge weights.  This is a nonlinear inverse
-problem: λ(w) is a smooth function of w, but not linear.
+Recover edge weights of a path graph from the low end of its Laplacian spectrum.
 
-The approach uses the same Hellmann-Feynman Jacobian as inverse_graph_design:
-at each step, compute K eigenpairs, form J[k,e]=dλ_k/dw_e analytically
-(one eigsolve, then O(K·E) cheap inner products), then take a Gauss-Newton or
-gradient step to minimise ‖λ(w) - λ*‖².
+Problem: given the graph topology and the first K nonzero eigenvalues of a weighted
+Laplacian, find M edge weights that reproduce them. lambda(w) is smooth in w but
+not linear, so we iterate.
 
-Baseline: scipy.optimize.least_squares with 2-point finite-difference Jacobian
-(cost: M+1 eigsolves per step; M eigsolves for the Jacobian columns).
+Method: at each step compute K eigenpairs once and form the exact Jacobian
+J[k, e] = d lambda_k / d w_e = v_k^T (dL/dw_e) v_k (Hellmann-Feynman) with
+dynamics.response_kernel_from_eigenbasis. The Gauss-Newton step comes from
+dynamics.design_perturbation, a regularized SVD inverse of J that never forms the
+normal equations J^T J (which would square the condition number).
 
-WHY (speedup).  For a graph with M edges and K<<M controlled modes, the FD
-Jacobian costs O(M) eigsolves per step vs O(1) for the analytical Jacobian.
-Expected speedup: ≈ M eigensolves per step.  Reported speedup is the measured
-wall-time ratio and eigsolve count ratio.
+Baseline: scipy.optimize.least_squares with a two-point finite-difference
+Jacobian, which costs about M + 1 eigensolves per step.
 
-HONESTY NOTE.  scipy.optimize.least_squares stops early once residuals
-stagnate, so the measured eigensolve-count ratio is lower than the theoretical
-M+1 per step.  The more striking result is *accuracy*: HF converges the
-spectral error ~100-300x lower than FD in the same wall-time, because the
-analytical gradient has no finite-difference noise.
-
-resona's ROLE.  resona.of is called on both the true and recovered Laplacians
-to compare their effective_rank and spectral densities — a stochastic spectral
-fingerprint of how well the recovered weights reproduce the operator's full
-spectral structure beyond just the K fitted eigenvalues.
+What the run shows: the analytical Jacobian drives the K fitted eigenvalues to
+rounding level, while the finite-difference baseline stalls at the starting error
+(least_squares stops early, so its eigensolve count is far below the theoretical
+M + 1 per step). Matching K = 10 of 79 eigenvalues does not determine the 79
+weights: both methods end about as far from the true weights as they started,
+and the operator.probe fingerprint of the full spectrum (largest eigenvalue,
+effective rank) shows that the unfitted part of the spectrum differs from the
+truth. The example is about fitting the controlled modes, not identifiability.
 
 Run:  python3 examples/graphs/edge_weight_recovery.py
 """
@@ -38,7 +32,7 @@ from scipy import sparse
 from scipy.sparse.linalg import eigsh
 from scipy.optimize import least_squares
 import resona
-from resona import wkernel as wk  # spectral Jacobian primitive: W[k,e] = v_k^T B_e v_k
+from resona import dynamics  # spectral Jacobian W[k,e] = v_k^T B_e v_k and its regularized inverse
 
 rng = np.random.default_rng(42)
 
@@ -60,7 +54,7 @@ def path_laplacian(N: int, w: np.ndarray) -> sparse.csr_matrix:
 
 
 def edge_laplacian_matvec(N: int, i: int, v: np.ndarray) -> np.ndarray:
-    """(dL/dw_i) @ v — the rank-2 update for edge (i, i+1). No matrix formed."""
+    """(dL/dw_i) @ v: the rank-2 update for edge (i, i+1). No matrix formed."""
     out = np.zeros(N)
     out[i]     += v[i] - v[i + 1]
     out[i + 1] += v[i + 1] - v[i]
@@ -91,14 +85,13 @@ def hf_recovery(N: int, K: int, lam_target: np.ndarray, w_init: np.ndarray,
         res = lam - lam_target
         errors.append(float(np.max(np.abs(res))))
 
-        # Analytical Jacobian via resona.wkernel: W[k,e] = v_k^T (dL/dw_e) v_k
-        J = wk.wkernel(phi, [lambda v, e=e: edge_laplacian_matvec(N, e, v) for e in range(M)])
+        # Analytical Jacobian: W[k,e] = v_k^T (dL/dw_e) v_k
+        J = dynamics.response_kernel_from_eigenbasis(phi, [lambda v, e=e: edge_laplacian_matvec(N, e, v) for e in range(M)])
 
-        # Gauss-Newton step via resona.wkernel.design — the regularized inverse of the
-        # spectral Jacobian.  Its SVD form  dw = Σ s/(s²+reg·s²ₘₐₓ)·(uᵀres)·v  solves the
-        # least-squares step WITHOUT forming the ill-conditioned normal equations JᵀJ
-        # (which square the condition number) — same primitive, ~1e10× tighter spectral fit.
-        dw = wk.design(J, res, reg=1e-6)
+        # Gauss-Newton step from the regularized inverse of the spectral Jacobian.
+        # Its SVD form dw = Σ s/(s²+reg·s²ₘₐₓ)·(uᵀres)·v solves the least-squares
+        # step without forming the ill-conditioned normal equations JᵀJ.
+        dw = dynamics.design_perturbation(J, res, reg=1e-6)
         w = np.clip(w - dw, 0.05, 5.0)
 
     return w, eig_count, errors
@@ -139,7 +132,7 @@ K = 10    # eigenvalues to match
 M = N - 1 # edges
 
 print("=" * 72)
-print(f"EDGE WEIGHT RECOVERY — HF Jacobian vs FD baseline  (N={N}, K={K}, M={M})")
+print(f"Edge weight recovery: HF Jacobian vs FD baseline  (N={N}, K={K}, M={M})")
 print("=" * 72)
 
 # Ground truth
@@ -149,6 +142,7 @@ lam_target, _ = get_spectrum(N, w_true, K)
 print(f"\n  Target spectrum (first {K} non-zero eigs): [{lam_target[0]:.4f}, ..., {lam_target[-1]:.4f}]")
 
 w_init = np.ones(M)
+init_param_err = float(np.linalg.norm(w_init - w_true))
 
 # --- HF recovery ---
 t0 = time.perf_counter()
@@ -185,14 +179,14 @@ print(f"    HF steps 1→{len(hf_errs)}: {hf_errs[0]:.3e} → {hf_errs[-1]:.3e}"
 print(f"    FD steps 1→{min(len(fd_errs),10)}: {fd_errs[0]:.3e} → {fd_errs[min(len(fd_errs)-1,9)]:.3e}")
 
 # ---------------------------------------------------------------------------
-# resona spectral fingerprint comparison
+# spectral fingerprint of the full operator (beyond the K fitted modes)
 # ---------------------------------------------------------------------------
 
-print(f"\n  resona spectral fingerprint (full DOS beyond the fitted K modes):")
+print(f"\n  operator.probe fingerprint of the full spectrum (beyond the fitted K modes):")
 for label, ww in [("True", w_true), ("HF recovered", w_hf), ("FD recovered", w_fd)]:
     Lw = path_laplacian(N, ww)
     mv = lambda v, L=Lw: L @ v
-    s = resona.of(mv, N, k=48, probes=12)
+    s = resona.probe(mv, N, krylov_dim=48, probes=12)
     lo, hi = s.extreme()
     eff_r = s.effective_rank()
     print(f"    {label:<16}: support=[{lo:.4f},{hi:.5f}], eff_rank={eff_r:.1f}")
@@ -200,8 +194,9 @@ for label, ww in [("True", w_true), ("HF recovered", w_hf), ("FD recovered", w_f
 print()
 acc_ratio = fd_spec_err / max(hf_spec_err, 1e-15)
 print("=" * 72)
-print(f"  HF achieves {speedup_eigs:.1f}x fewer eigensolves vs FD ({fd_eigs} vs {hf_eigs}).")
+print(f"  HF used {speedup_eigs:.1f}x fewer eigensolves than FD ({fd_eigs} vs {hf_eigs}).")
 print(f"  Spectral errors: HF={hf_spec_err:.2e} vs FD={fd_spec_err:.2e} (FD error / HF error = {acc_ratio:.0f}x).")
 print(f"  FD terminates early (scipy convergence); theoretical ratio per step = {M}+1 = {M+1}x.")
-print(f"  resona confirms recovered operators match the true spectral fingerprint.")
+print(f"  Weight error stays near its start {init_param_err:.2f} (HF {hf_param_err:.2f}, FD {fd_param_err:.2f}): K={K} eigenvalues")
+print(f"  do not determine M={M} weights, and the fingerprint shows the unfitted spectrum differs.")
 print("=" * 72)

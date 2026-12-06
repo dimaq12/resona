@@ -1,41 +1,39 @@
 """
 quantum/phase_transition.py
 ==============================================================================
-LOCATE A QUANTUM PHASE TRANSITION WITHOUT EVER DIAGONALIZING — matrix-free.
+Locating a quantum phase transition without diagonalization.
 
-THE PROBLEM.  Turn a knob h on a quantum Hamiltonian H(h) and at some critical
-h_c the ground state reorganizes qualitatively — a QUANTUM PHASE TRANSITION (a
-zero-temperature change of phase, driven by quantum not thermal fluctuations).
-Finding h_c the naive way means diagonalizing H(h) on a grid of h — O(D³) per
-point, D=2ⁿ.  Infeasible past a dozen qubits.
+The problem.  As a parameter h of a Hamiltonian H(h) is varied, the ground
+state changes qualitatively at a critical value h_c: a quantum phase
+transition.  Scanning h with full diagonalization costs O(D^3) per grid point,
+D = 2^n, which is infeasible beyond about a dozen qubits.
 
-THE IDEA — the transition is a DEFECT in the response.  Define the spectral
-RESPONSE SUSCEPTIBILITY of the ground state to the knob B = ∂H/∂h:
+The idea.  Measure the response of the low-energy states to the knob
+B = dH/dh through the resolvent susceptibility
 
-      Φ_η(E₀) = (η/π)² · Tr[ B R B R ],     R = ((H − E₀)² + η²)⁻¹
+      Phi_eta(E_0) = (eta/pi)^2 * Tr[ B R B R ],     R = ((H - E_0)^2 + eta^2)^(-1).
 
-R is a smoothed projector onto states near the ground energy E₀; Φ_η measures how
-strongly B couples the ground state to its neighbours.  At a phase transition the
-gap collapses and the ground state becomes maximally susceptible — Φ_η SPIKES.
-So the peak of Φ_η(h) marks h_c.  This is the same "defect = edge = where the
-spectrum reorganizes" object used everywhere in this program, read at the bottom
-of the spectrum.
+R is a smoothed projector onto states within about eta of the ground energy
+E_0, and Phi_eta measures how strongly B couples them to their neighbours.  As
+the gap closes near h_c, the ground state becomes more susceptible and Phi_eta
+rises.
 
-WHY IT'S MATRIX-FREE.  Everything is matvecs:
-  • E₀ from resona (extreme eigenvalue, stochastic Lanczos) — no eig.
-  • R·z = ((H−E₀)²+η²)⁻¹ z by two COMPLEX-SHIFTED solves — only H·v products.
-  • Tr[B R B R] by HUTCHINSON — random probes x, average xᵀ B R B R x.
-η is the resolution at which we look for the defect.  The squared form (H−E₀)²+η²
-has condition number κ²; factoring R = ((H−E₀)−iη)⁻¹((H−E₀)+iη)⁻¹ into two shifted
-solves (condition κ) is what actually CONVERGES — plain CG on the squared operator
-stalls at maxiter and returns garbage.  Total cost O(probes · n_iter · D), i.e.
-linear in D — no O(D³), no matrix ever formed.
+Everything is matrix-free:
+  * E_0 from resona.probe(...).extreme() (stochastic Lanczos);
+  * Phi_eta from defect.hard_points, which solves with the shifted operator by
+    conjugate gradients and estimates the trace with Hutchinson probes.
+At eta = 0.5 the shifted operator (H - E_0)^2 + eta^2 is well conditioned and CG
+converges; for small eta it is not, and hard_points warns when CG does not
+converge.  The cost is O(probes * iterations * D) per value of h.
 
-MODEL.  TFIM  H(h) = −Σ ZᵢZᵢ₊₁ − h Σ Xᵢ,  knob B = ∂H/∂h = −Σ Xᵢ.  Exactly
-solvable: the quantum phase transition sits at h_c = 1 (ordered/ferromagnetic for
-h<1, disordered/paramagnetic for h>1).  We recover it from response alone.
-(Note: h_c is NOT the gap minimum — the ordered phase has a near-degenerate
-doublet, so a gap scan is fooled; the susceptibility is not.)
+Model.  TFIM  H(h) = -sum Z_i Z_{i+1} - h sum X_i,  knob B = dH/dh = -sum X_i.
+In the thermodynamic limit the transition is at h_c = 1 (ordered for h < 1,
+disordered for h > 1).  The gap minimum is not a good locator here: the ordered
+phase has a nearly degenerate doublet, so a gap scan is misleading.
+
+Finite-size caveat.  At n = 12 and eta = 0.5 the rise of Phi_eta is broad: its
+steepest rise and its maximum fall on either side of h_c = 1, and the estimate
+is good to about one or two grid steps, not better.
 
 Run:  python3 examples/quantum/phase_transition.py
 """
@@ -49,7 +47,7 @@ rng = np.random.default_rng(7)
 
 
 def build_tfim_parts(n):
-    """Return D, diagonal of −Σ ZZ, and the −Σ X flip operator (the knob B)."""
+    """Return D, the diagonal of -sum ZZ, and the -sum X flip operator (the knob B)."""
     D = 1 << n
     states = np.arange(D, dtype=np.int64)
     diag = np.zeros(D)
@@ -63,16 +61,10 @@ def build_tfim_parts(n):
 
 
 def susceptibility(matH, matB, N, E0, eta, n_probe=16):
-    """Φ_η(E₀) = (η/π)² Tr[B R B R], R=((H−E₀)²+η²)⁻¹ — via `resona.defect.hard_points`,
-    the library primitive for exactly this resolvent susceptibility (Hutchinson + CG,
-    matvecs only).  We call it on a single point with E=E₀(h).
+    """Phi_eta(E_0) = (eta/pi)^2 Tr[B R B R], R = ((H - E_0)^2 + eta^2)^(-1).
 
-    Conditioning note (the v2.0.1 lesson, now handled inside the primitive): at this
-    η=0.5 the squared resolvent (H−E₀)²+η² is well-conditioned (η² is a large floor),
-    so the primitive's CG converges cleanly — verified bit-identical to the
-    complex-shifted ((H−E₀)±iη)⁻¹ factoring.  At SMALL η the squared form is too
-    ill-conditioned (κ²) and CG stalls; `hard_points` captures the CG flag and WARNS,
-    so a silent-garbage regression like the original can no longer pass unnoticed.
+    Computed by resona.defect.hard_points (Hutchinson trace, CG solves, matvecs
+    only) at the single point E = E_0(h).
     """
     _, profile = resona.defect.hard_points(lambda k: matH, [0.0], matB, N=N, E=E0,
                                            eta=eta, probes=n_probe)
@@ -82,10 +74,10 @@ def susceptibility(matH, matB, N, E0, eta, n_probe=16):
 if __name__ == "__main__":
     n = 12
     print("=" * 74)
-    print(f"QUANTUM PHASE TRANSITION located matrix-free — TFIM n={n} (D={1<<n})")
+    print(f"Quantum phase transition located matrix-free: TFIM n={n} (D={1<<n})")
     print("=" * 74)
-    print("  full eigh on a grid would be O(D³)·grid — infeasible.  We use only")
-    print("  E₀ (resona, matrix-free) + Φ_η (shifted-resolvent + Hutchinson trace).\n")
+    print("  A grid of dense eigh calls would cost O(D^3) per point.  We use only the")
+    print("  ground energy E_0 (resona.probe) and Phi_eta (CG solves + Hutchinson trace).\n")
     D, diag, Hx = build_tfim_parts(n)
     matB = lambda v: Hx @ v
     hs = np.linspace(0.5, 1.5, 11)
@@ -93,30 +85,29 @@ if __name__ == "__main__":
     for h in hs:
         H = (sp.diags(diag) + h * Hx).tocsr()
         matH = lambda v, H=H: H @ v
-        E0 = resona.of(matH, D, k=120, probes=4).extreme()[0]  # ground energy, no eig
+        E0 = resona.probe(matH, D, krylov_dim=120, probes=4).extreme()[0]  # ground energy, no eig
         chis.append(susceptibility(matH, matB, D, E0, eta=0.5, n_probe=16))
     chis = np.array(chis)
-    # Φ_η rises sharply ACROSS the transition and stays large in the disordered
-    # (paramagnetic) phase — so the TRANSITION is its ONSET, the steepest rise,
-    # not a symmetric peak.  Locate h_c by the largest jump between grid points.
+    # Phi_eta rises across the transition and stays large in the disordered phase,
+    # so we take the steepest rise between grid points as the estimate of h_c.
     rise = np.diff(chis)
     j = int(np.argmax(rise))
     h_star = 0.5 * (hs[j] + hs[j + 1])
 
-    print(f"  {'h':>6} {'Φ_η (response)':>16}")
-    print("  " + "─" * 30)
+    print(f"  {'h':>6} {'Phi_eta':>16}")
+    print("  " + "-" * 30)
     for h, c in zip(hs, chis):
-        bar = "█" * int(38 * c / max(chis.max(), 1e-30))
+        bar = "#" * int(38 * c / max(chis.max(), 1e-30))
         print(f"  {h:>6.2f} {c:>16.3e} {bar}")
     ok = abs(h_star - 1.0) <= 1.5 * (hs[1] - hs[0]) + 1e-9
-    print(f"\n  steepest rise of Φ_η at h ≈ {h_star:.2f}   (exact h_c = 1.0)   "
-          f"{'LOCATED ✓' if ok else '✗'}")
-    print("  (Φ_η stays large for h>h_c: the paramagnet remains susceptible — the")
-    print("   transition is the ONSET of the defect, not a symmetric peak.)")
+    print(f"\n  steepest rise of Phi_eta at h = {h_star:.2f}, maximum at h = {hs[int(np.argmax(chis))]:.2f}"
+          f"   (h_c = 1.0 in the thermodynamic limit)")
+    print(f"  within 1.5 grid steps of h_c: {'yes' if ok else 'no'}")
+    print("  Phi_eta stays large for h > h_c: the paramagnet remains susceptible, so the")
+    print("  transition shows up as the onset of the rise rather than a symmetric peak.")
     print("\n" + "=" * 74)
-    print("  The transition is a DEFECT in the response: as the gap closes at h_c the")
-    print("  ground state becomes susceptible to the knob and Φ_η turns on sharply.")
-    print("  Read from H·v products (shifted-resolvent solves + Hutchinson trace) and a")
-    print("  matrix-free ground energy — no diagonalization, O(D) per point.  The same")
-    print("  defect object that locates avoided crossings, at the quantum critical point.")
+    print("  As the gap closes near h_c, the ground state becomes susceptible to the knob")
+    print("  and Phi_eta rises.  Only H.v products are used (CG solves, Hutchinson trace,")
+    print("  Lanczos ground energy), so each point costs O(D).  At n=12 and eta=0.5 the")
+    print("  finite-size broadening limits the estimate to about one or two grid steps.")
     print("=" * 74)

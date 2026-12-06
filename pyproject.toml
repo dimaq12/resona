@@ -36,3 +36,8 @@ Source = "https://github.com/dimaq12/resona"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["resona*"]
+
+[tool.pytest.ini_options]
+markers = [
+    "slow_docs: runs documentation snippets or example scripts in subprocesses (minutes); deselect with -m \"not slow_docs\"",
+]

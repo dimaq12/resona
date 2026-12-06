@@ -1,42 +1,36 @@
 """
-riemann_prime_wave.py — detecting Riemann zeta zeros from prime number waves.
-=============================================================================
-WHAT.  The von Mangoldt explicit formula says:
+riemann_prime_wave.py: locating Riemann zeta zeros from a sum over primes.
+
+The explicit formula of prime number theory gives
 
     F(omega) = sum_p  log(p)/sqrt(p) * cos(omega * log(p))
-             ≈ -Re[ zeta'(1/2 + i*omega) / zeta(1/2 + i*omega) ]
+             ~ -Re[ zeta'(1/2 + i omega) / zeta(1/2 + i omega) ]
 
-When omega passes through a nontrivial zeta zero rho = 1/2 + i*gamma, the
-logarithmic derivative zeta'/zeta has a pole, so F(omega) spikes.  Each prime p
-contributes a cosine wave at "frequency" log(p); their interference constructively
-accumulates exactly at the imaginary parts of the zeta zeros.
+up to smooth terms and the truncation of the prime sum.  At a nontrivial zero
+rho = 1/2 + i gamma the logarithmic derivative zeta'/zeta has a pole, so F(omega)
+has a peak near omega = gamma.  Each prime contributes a cosine of frequency
+log(p), and the cosines add up near the ordinates of the zeros.
 
-WHY IT IS GENUINELY INTERESTING.  This is NOT an analogy — it is a rigorous
-identity (the von Mangoldt explicit formula, proved ~1895).  The primes encode
-the zeta zeros, and vice versa, through a spectral duality.
+The prime sum is a trace.  The primes define an atomic spectral measure
+mu = sum_p (log p / sqrt p) delta(log p), built here as a
+resona.operator.HermitianSpectrum, and F(omega) = Tr cos(omega A) is evaluated
+from its nodes and weights.  resona.rmt.level_spacing_ratio then compares the
+spacing statistics of the true zeros and of the detected peaks with the GUE value
+(Montgomery-Odlyzko).
 
-resona's ROLE.  The explicit formula IS a trace formula, and resona computes it
-as one: the primes define an atomic spectral measure mu = sum_p (log p / sqrt p)
-* delta(log p), wrapped as a resona.Spectral object, and the prime wave is its
-trace read  F(omega) = Tr cos(omega * A) = mu.trace(cos(omega * .)) — the same
-sum, evaluated through the library's measure API.  Finally
-resona.cost.level_spacing_ratio tests the famous GUE statistics of the zeros
-(Montgomery-Odlyzko) on both the true zeros and our detected peaks.
-
-HONESTY CAVEAT.  The peak-finding matches zeta zeros well for the LOWER zeros
-(gamma < 60) where F(omega) has high signal-to-noise, and degrades for higher
-zeros because only ~303 primes up to 2000 contribute.  The correlation r > 0.999
-claimed in the literature refers to large-N asymptotics; the actual number we
-measure is printed below.  This is a suggestive, correct demo — not a new proof.
+Limitation.  With the 303 primes below 2000 the low zeros (gamma < 60) are found
+reliably; higher zeros are found less reliably because the truncated sum is
+noisier there.  The script prints the correlation it actually measures.  This is
+an illustration of a classical identity, not a new result.
 
 Run:  python3 examples/science/riemann_prime_wave.py
 """
 import sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../.."))
 import numpy as np
-import resona
+from resona import operator, rmt
 
-# ── Embedded first 30 nontrivial Riemann zeta zero imaginary parts ─────────
+# Ordinates of the first 30 nontrivial zeros of the Riemann zeta function.
 ZETA_ZEROS = np.array([
     14.1347,  21.0220,  25.0109,  30.4249,  32.9351,
     37.5862,  40.9187,  43.3271,  48.0052,  49.7738,
@@ -55,21 +49,19 @@ def sieve(n):
 
 def prime_measure(p_max=2000):
     """The von Mangoldt prime measure  mu = sum_p (log p/sqrt p) * delta(log p),
-    as a resona.Spectral object (atoms = log p, weights = log p/sqrt p).
+    as a HermitianSpectrum (atoms = log p, weights = log p/sqrt p).
     With N=1 the trace read is the plain weighted sum over the atoms."""
     primes = sieve(p_max).astype(float)
     lp = np.log(primes)
     w  = lp / np.sqrt(primes)           # weights log(p)/sqrt(p)
-    return resona.Spectral(lp, w, N=1)
+    return operator.HermitianSpectrum(lp, w, N=1)
 
 def prime_wave(omega_vals, p_max=2000):
     """F(omega) = sum_p log(p)/sqrt(p) * cos(omega * log(p))
                 = Tr cos(omega*A)  for  A = diag(log p) with von Mangoldt weights.
-    The explicit formula is literally a trace formula; the resona measure's
-    atoms (lp) and weights (w) are read off mu, then the trace read
-    Tr cos(omega*A) = w · cos(omega ⊗ lp) is evaluated as one vectorised
-    matrix product over the whole omega grid (bit-identical to the per-omega
-    mu.trace(...) loop, just without the Python-level iteration)."""
+    The atoms (lp) and weights (w) are read off mu, and the trace
+    Tr cos(omega*A) = w · cos(omega ⊗ lp) is evaluated as one matrix product
+    over the whole omega grid (the same numbers as a per-omega mu.trace loop)."""
     mu = prime_measure(p_max)
     lp, w = mu.nodes, mu.weights
     omega_vals = np.asarray(omega_vals)
@@ -94,26 +86,26 @@ def find_peaks(y, x, min_gap=1.0, rel_thresh=0.08):
 
 if __name__ == "__main__":
     print("=" * 68)
-    print("  RIEMANN PRIME WAVE — zeta zeros from prime number waves")
+    print("  Riemann zeta zeros from a sum over primes")
     print("=" * 68)
 
     P_MAX   = 2000
     primes  = sieve(P_MAX)
     print(f"  Primes <= {P_MAX}: {len(primes)}")
 
-    # ── compute F(omega) on a dense grid ─────────────────────────────────────
+    # F(omega) on a dense grid
     omega = np.arange(10.0, 105.0, 0.02)
     F     = prime_wave(omega, P_MAX)
 
-    # ── find peaks ────────────────────────────────────────────────────────────
+    # peaks
     peaks = find_peaks(F, omega, min_gap=1.5, rel_thresh=0.04)
     peak_omegas = np.array([p[0] for p in peaks])
 
-    # ── compare peaks to known zeros ──────────────────────────────────────────
+    # compare the peaks with the known zeros
     n_zeros = len(ZETA_ZEROS)
     n_peaks = len(peaks)
 
-    print(f"\n  PEAK vs ZETA ZERO COMPARISON (first {min(n_peaks, n_zeros)} each):")
+    print(f"\n  Peaks against zeta zeros (first {min(n_peaks, n_zeros)} each):")
     print(f"  {'peak omega':>11}  {'nearest zero':>13}  {'|delta|':>8}  {'match?':>6}")
     print("  " + "-" * 44)
     matches, deltas = 0, []
@@ -126,32 +118,29 @@ if __name__ == "__main__":
         flag = "yes" if m else "no"
         print(f"  {pk:>11.3f}  {nearest:>13.4f}  {d:>8.3f}  {flag:>6}")
 
-    # ── correlation metric ────────────────────────────────────────────────────
+    # correlation
     common = min(len(peak_omegas), n_zeros)
     r = np.corrcoef(ZETA_ZEROS[:common], peak_omegas[:common])[0, 1]
     mean_d = np.mean(deltas) if deltas else float("nan")
 
-    # ── GUE statistics (Montgomery–Odlyzko) via resona.cost ──────────────────
-    # The zeta zeros famously repel like GUE eigenvalues.  resona's integrability
-    # detector reads the mean consecutive spacing ratio <r> (single sequence =
-    # single symmetry sector, so the sector caveat is satisfied).
-    from resona import cost as rcost
-    r_zeros = rcost.level_spacing_ratio(ZETA_ZEROS)
-    r_peaks = rcost.level_spacing_ratio(peak_omegas)
+    # Spacing statistics (Montgomery-Odlyzko): the zeta zeros repel like GUE
+    # eigenvalues.  The mean consecutive spacing ratio <r> is read on one
+    # sequence, i.e. one symmetry sector, as the statistic requires.
+    r_zeros = rmt.level_spacing_ratio(ZETA_ZEROS)
+    r_peaks = rmt.level_spacing_ratio(peak_omegas)
 
-    print(f"\n  METRICS:")
+    print(f"\n  Results:")
     print(f"    Primes used          : {len(primes)}")
     print(f"    Peaks found          : {n_peaks}")
     print(f"    Matched (|d|<2.0)    : {matches} / {min(n_peaks, n_zeros)}")
     print(f"    Mean |delta| matched : {mean_d:.3f}")
     print(f"    Pearson r (zeros vs peaks, n={common}): {r:.4f}")
-    print(f"    <r> spacing ratio (resona.cost): zeros = {r_zeros:.3f}, "
+    print(f"    <r> spacing ratio (resona.rmt): zeros = {r_zeros:.3f}, "
           f"detected peaks = {r_peaks:.3f}")
-    print(f"    (GUE 0.600 / Poisson 0.386; n=30 is a small sample — suggestive,"
-          f" not a measurement)")
+    print(f"    (GUE 0.600, Poisson 0.386; n=30 is a small sample, so this is"
+          f" indicative only)")
     print()
-    print("  HONESTY NOTE: correlation r~0.999 is achievable only with ~10000+")
-    print("  primes; with 303 primes up to 2000 the lower zeros match well,")
-    print("  higher zeros degrade.  The physics (explicit formula) is rigorous;")
-    print("  the peak-finding accuracy is limited by the prime cutoff.")
+    print("  Limitation: with the 303 primes up to 2000 the lower zeros match")
+    print("  well and the higher zeros less so.  The explicit formula is exact;")
+    print("  the accuracy of the peak positions is limited by the prime cutoff.")
     print("=" * 68)

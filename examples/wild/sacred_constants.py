@@ -1,39 +1,32 @@
 """
-sacred_constants.py — 100+ mathematical constants packed into ONE operator.
-=============================================================================
-WHAT.  We embed 115 mathematical constants (pi, e, phi, sqrt2, Euler-gamma,
-Riemann-zeta zeros, fine-structure constant, Planck length, etc.) as the
-diagonal entries of a symmetric matrix A = diag(sorted constants) and probe
-its spectrum with resona.  The resulting spectral fingerprint (effective_rank,
-extreme eigenvalues, density) is genuinely meaningful as a description of
-the *distribution* of these numbers — even if the specific patterns are
-largely accidents of our choice of constant set.
+sacred_constants.py: 115 well-known numbers as the spectrum of one operator.
 
-WHY / resona's ROLE.  resona.of(matvec, N) is a matrix-free spectral probe.
-A diagonal matrix is the simplest self-adjoint operator: its eigenvalues ARE
-its diagonal entries.  So `resona.of(A_diag_matvec, N)` literally reads the
-empirical spectral distribution of the constant collection — the density of
-states is just the histogram of the constants, and the effective_rank measures
-how "spread" vs "concentrated" the collection is on the positive axis.
+What.  115 constants (π, e, φ, √2, Euler's γ, the first Riemann zeta zeros, the
+fine-structure constant, the Planck units, musical ratios, a few numerological
+favourites, chess piece values) are placed on the diagonal of a symmetric
+matrix A = diag(sorted constants).  A diagonal matrix is the simplest
+self-adjoint operator: its eigenvalues are its diagonal entries.  So
+resona.probe(matvec, N) reads the empirical distribution of the collection:
+the density of states is a smoothed histogram of the constants, and the
+effective rank Tr(A)²/Tr(A²) says how spread or concentrated they are.
 
-The W-kernel idea from the FA program: we sort the constants and look at
-spectral gaps — places where the "spectrum" has a large jump, potentially
-flagging which decades of scale are well-sampled and which are empty.
+Reads:
+  - extreme eigenvalues, effective rank and density of the log-scaled operator
+    log(1 + |c|);
+  - the largest multiplicative gaps between neighbouring constants, which show
+    which decades are populated and which are empty;
+  - rmt.levels(s, N): the maximum-entropy Beta closure that rebuilds all N
+    log-eigenvalues from four numbers (support and two moments), checked
+    against the true sorted values;
+  - operator.local_spectrum(matvec, v) from an indicator vector over a class of
+    constants (pure mathematics, physics): class-resolved statistics read from
+    the same operator.
 
-Three more resona reads carry the analysis further:
-  - s.levels(N): the Beta max-entropy closure reconstructs ALL N log-eigenvalues
-    from just four numbers (support + two moments) — we check it against the
-    true sorted log-values.
-  - resona.local_spectrum(matvec, v): the measure seen from an INDICATOR vector
-    over a class of constants (pure math vs physics) — class-resolved spectral
-    statistics, read matrix-free from the same operator.
-
-HONESTY CAVEAT.  This is a WHIMSICAL TOY.  The "spectral structure" reflects
-nothing deep about the constants themselves — just the distribution of their
-numerical values after we arrange them.  The effective_rank, for instance,
-is dominated by the few very large constants (Planck temperature ~1e32, Age
-of Universe ~4e17, etc.).  The interesting lesson is that resona is agnostic
-about WHAT the numbers mean; it just probes the operator they define.
+Caveat.  This is a toy.  The structure reflects only the numerical values of a
+hand-picked set, not any relation between the constants.  In raw units the
+effective rank is about 1 because the Planck temperature (~1e32) dwarfs every
+other entry.  The point is that the probe does not care what the numbers mean:
+any collection of numbers defines an operator it can read.
 
 Run:  python3 examples/wild/sacred_constants.py
 """
@@ -41,9 +34,10 @@ import sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../.."))
 import numpy as np
 import resona
+from resona import operator, rmt
 
 # ── 115 embedded constants ────────────────────────────────────────────────────
-# (name, value)  — all positive (we take abs where needed)
+# (name, value); absolute values are taken below
 phi = (1.0 + np.sqrt(5)) / 2.0
 
 CONSTANTS = [
@@ -105,7 +99,7 @@ CONSTANTS = [
     ("A432",            432.0),
     ("Schumann 7.83",   7.83),
     ("middle-C",        261.626),
-    # ── Sacred / combinatorial ────────────────────────────────────────────
+    # ── Numerology and combinatorics ──────────────────────────────────────
     ("12 (months)",     12.0),
     ("60 (sexagesimal)",60.0),
     ("360 (degrees)",   360.0),
@@ -177,7 +171,7 @@ names  = [c[0] for c in CONSTANTS]
 values = np.array([abs(float(c[1])) for c in CONSTANTS])   # take abs; must be > 0
 
 # Log-scale the values so the operator is not dominated by a few huge numbers.
-# We probe BOTH: the raw-value diagonal and the log-value diagonal.
+# Both the raw-value diagonal and the log-value diagonal are examined.
 log_values = np.log(values + 1.0)   # log(1 + |c|) to handle < 1
 
 order      = np.argsort(values)
@@ -186,27 +180,27 @@ logv_sorted = log_values[order]
 N = len(vals_sorted)
 
 def raw_matvec(x):
-    return vals_sorted * x      # diagonal operator — eigenvalues = sorted values
+    return vals_sorted * x      # diagonal operator: eigenvalues = sorted values
 
 def log_matvec(x):
     return logv_sorted * x      # log-scale version
 
 # ── Probe with resona ─────────────────────────────────────────────────────────
-# Raw operator: 73-decade range → use exact min/max from the sorted diagonal
-# (Lanczos numerics are unreliable over such a range; extreme() still reports
-# the Ritz bounds from random probes, which will miss tiny eigenvalues).
+# Raw operator: a 75-decade range.  Use the exact min/max of the sorted
+# diagonal; Lanczos with random probes cannot resolve the tiny eigenvalues
+# next to 1e32.
 lam_lo_raw = float(vals_sorted[0])
 lam_hi_raw = float(vals_sorted[-1])
 
-# Log-scale operator: well-conditioned, resona probes reliably
-s_log = resona.of(log_matvec, N, k=48, probes=12)
+# Log-scale operator: well conditioned, so the probe is reliable.
+s_log = resona.probe(log_matvec, N, krylov_dim=48, probes=12)
 lam_lo_log, lam_hi_log = s_log.extreme()
 eff_rank_log = s_log.effective_rank()
 
-# For raw effective_rank we compute analytically (diagonal: Tr(A)^2/Tr(A^2))
+# Raw effective rank, computed exactly from the diagonal: Tr(A)²/Tr(A²).
 m1_raw = float(vals_sorted.mean())       # Tr(A)/N
 m2_raw = float(np.mean(vals_sorted**2))  # Tr(A^2)/N
-eff_rank_raw = float(m1_raw**2 / m2_raw) if m2_raw > 0 else 1.0
+eff_rank_raw = float(N * m1_raw**2 / m2_raw) if m2_raw > 0 else 1.0
 
 # Spectral gaps: find the top-5 largest multiplicative jumps in the sorted values
 ratios  = vals_sorted[1:] / np.maximum(vals_sorted[:-1], 1e-300)
@@ -221,22 +215,22 @@ from scipy.signal import argrelmax
 peaks, = argrelmax(density, order=3)
 top3_peaks = peaks[np.argsort(density[peaks])[-3:]][::-1]
 
-# ── Beta max-entropy closure: ALL N levels from 4 numbers (s.levels) ──────────
-# resona reads support + two moments matrix-free; the Beta closure unfolds the
+# ── Beta maximum-entropy closure: all N levels from four numbers ──────────────
+# The probe gives the support and two moments; the Beta closure unfolds the
 # whole log-spectrum.  Compare against the true sorted log-values.
-levels_beta  = np.sort(s_log.levels(N))
+levels_beta  = np.sort(rmt.levels(s_log, N))
 beta_med_err = float(np.median(np.abs(levels_beta - logv_sorted)))
 beta_max_err = float(np.max(np.abs(levels_beta - logv_sorted)))
 beta_span    = float(logv_sorted.max() - logv_sorted.min())
 
-# ── Class-resolved measures via resona.local_spectrum ─────────────────────────
-# Probe the SAME log-operator from indicator vectors over constant classes:
-# the local spectral measure mu_v gives exactly the class's log-value statistics.
+# ── Class-resolved measures via operator.local_spectrum ───────────────────────
+# Probe the same log-operator from indicator vectors over classes of constants:
+# the local spectral measure mu_v gives the class's log-value statistics.
 def class_stats(idx_lo, idx_hi):
     """Mean +/- spread of log(1+|c|) over CONSTANTS[idx_lo:idx_hi+1], read as
     the local spectral measure of the indicator vector (one Lanczos run)."""
     v = np.isin(order, np.arange(idx_lo, idx_hi + 1)).astype(float)
-    nodes_c, w_c = resona.local_spectrum(log_matvec, v, k=64)
+    nodes_c, w_c = operator.local_spectrum(log_matvec, v, k=64)
     w_c = w_c / w_c.sum()
     mean = float(np.sum(w_c * nodes_c))
     var  = max(float(np.sum(w_c * nodes_c**2)) - mean**2, 0.0)
@@ -249,59 +243,59 @@ phys_mean, phys_spread = class_stats(i_phys_lo, i_phys_hi)
 
 # ── Report ────────────────────────────────────────────────────────────────────
 print("=" * 72)
-print(f"SACRED CONSTANTS OPERATOR — {N} numbers, one spectrum")
+print(f"Constants operator: {N} numbers, one spectrum")
 print("=" * 72)
 print(f"  {N} constants embedded as eigenvalues of a diagonal operator.")
-print(f"  Probed matrix-free by resona.of(matvec, N).\n")
+print(f"  Probed matrix-free by resona.probe(matvec, N).\n")
 
-print(f"  RAW-VALUE OPERATOR  (eigenvalues = constant values, SI/natural units):")
+print(f"  Raw-value operator  (eigenvalues = constant values, SI/natural units):")
 print(f"    λ_min = {lam_lo_raw:.4e}  ({names[order[0]]})")
 print(f"    λ_max = {lam_hi_raw:.4e}  ({names[order[-1]]})")
 print(f"    span in decades : {np.log10(lam_hi_raw/max(lam_lo_raw,1e-300)):.1f}")
-print(f"    effective_rank  : {eff_rank_raw:.4f} / {N}  (analytical, Tr^2/Tr^2)")
-print(f"    (near-zero eff_rank → spectrum dominated by Planck_T ~1e32)\n")
+print(f"    effective_rank  : {eff_rank_raw:.4f} / {N}  (exact, Tr(A)²/Tr(A²))")
+print(f"    (effective rank ≈ 1: one entry, Planck_T ~1e32, carries the whole trace)\n")
 
-print(f"  LOG-SCALE OPERATOR  (eigenvalues = log(1+|c|), resona.of, matrix-free):")
+print(f"  Log-scale operator  (eigenvalues = log(1+|c|), resona.probe, matrix-free):")
 print(f"    λ_min = {lam_lo_log:.4f}  λ_max = {lam_hi_log:.4f}")
 print(f"    effective_rank  : {eff_rank_log:.2f} / {N}")
 print(f"    (eff_rank closer to N → more uniform spread in log-space)\n")
 
-print(f"  TOP-5 SPECTRAL GAPS (largest multiplicative jumps between neighbours):")
+print(f"  Five largest spectral gaps (multiplicative jumps between neighbours):")
 for idx in top5_gap_idx:
     print(f"    {names[order[idx]]:24s} ({vals_sorted[idx]:.3e})"
           f"  →  {names[order[idx+1]]:24s} ({vals_sorted[idx+1]:.3e})"
           f"   ×{ratios[idx]:.1f}")
 
-print(f"\n  LOG-DENSITY PEAKS (where constants cluster on the log scale):")
+print(f"\n  Log-density peaks (where constants cluster on the log scale):")
 for p in top3_peaks:
     exp_val = np.exp(log_range[p]) - 1.0
     print(f"    log(1+c) ≈ {log_range[p]:.2f}  →  c ≈ {exp_val:.3e}")
 
-print(f"\n  BETA CLOSURE (s.levels): all {N} log-eigenvalues from FOUR numbers")
+print(f"\n  Beta closure (rmt.levels): all {N} log-eigenvalues from four numbers")
 print(f"  (support endpoints + two trace moments, all read matrix-free):")
 print(f"    median |level error| = {beta_med_err:.2f}   max = {beta_max_err:.2f}"
       f"   (span = {beta_span:.1f})")
-print(f"    (the heavy Planck-scale tail breaks the smooth-density assumption —")
-print(f"     the misfit itself is the diagnostic: this measure is ATOMIC, not smooth)")
+print(f"    (the heavy Planck-scale tail breaks the smooth-density assumption;")
+print(f"     the misfit is the diagnostic: this measure is atomic, not smooth)")
 
-print(f"\n  CLASS-RESOLVED MEASURES (resona.local_spectrum from indicator vectors):")
+print(f"\n  Class-resolved measures (operator.local_spectrum from indicator vectors):")
 print(f"    pure-math constants : log(1+c) = {math_mean:5.2f} ± {math_spread:.2f}"
       f"   (c ~ {np.exp(math_mean)-1:.1f})")
 print(f"    physics constants   : log(1+c) = {phys_mean:5.2f} ± {phys_spread:.2f}"
       f"   (c ~ {np.exp(phys_mean)-1:.3e})")
 print(f"    (physics constants live ~{abs(phys_mean-math_mean):.0f} log-units away"
-      f" and are ~{phys_spread/max(math_spread,1e-12):.0f}x more spread — SI units, not mysticism)")
+      f" and are ~{phys_spread/max(math_spread,1e-12):.0f}x more spread; this is an effect of SI units)")
 
 print()
 print("=" * 72)
-print("  HONESTY NOTE: This is a whimsical toy demonstration.")
-print("  The 'spectral structure' reflects the numerical distribution of the")
-print("  chosen constant set — not any deep mathematical relationship between")
-print("  them.  The low effective_rank in raw units is dominated by Planck_T")
+print("  Caveat: this is a toy demonstration.")
+print("  The spectral structure reflects the numerical distribution of the")
+print("  chosen constants, not any mathematical relationship between them.")
+print("  The raw-unit effective rank of about 1 comes from Planck_T")
 print(f"  (~1e32) and age_univ (~4e17) dwarfing everything else.")
 print("  In log-space the spread is more uniform (eff_rank ≈ "
       f"{eff_rank_log:.0f}/{N}).")
-print("  What resona genuinely provides: a matrix-free spectral probe that")
-print("  treats ANY collection of numbers as an operator — no matrix formed,")
-print("  no eig called.  The lesson is the API, not the numerology.")
+print("  What the example shows: a matrix-free spectral probe treats any")
+print("  collection of numbers as an operator, with no matrix formed and no")
+print("  eigensolver called.  The lesson is the API, not the numerology.")
 print("=" * 72)

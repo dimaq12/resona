@@ -1,30 +1,30 @@
 """
-35 operators → spectra to machine precision, seeded by resona.
+Eigenvalues of 35 operators to machine precision: Ritz seeds plus Rayleigh polish.
 
-This mirrors the sft35 pipeline (SFT seed → Rayleigh polish → 10⁻¹⁶), on the
-resona primitive: each "equation" is a conductivity operator A(k) (built from an
-initial condition).  `resona.of(A)` gives the Ritz seed (approximate eigenvalues,
-matrix-free); shifted inverse iteration + Rayleigh-quotient updates (cubic) polish
-the targeted eigenvalues to machine precision — all the operator ever needs is a
-matvec.
+Each operator is a 1D conductivity operator A(k), with k built from one of 35
+initial conditions of common PDEs.  `resona.probe(A)` gives Ritz values
+(approximate eigenvalues, matrix-free), and `solve.rayleigh_polish` refines a
+chosen eigenvalue by shifted inverse iteration with Rayleigh-quotient updates
+(cubic convergence) to machine precision.
+
+Part 2 treats a clustered spectrum, where float64 polynomial roots lose digits,
+with the exact solver `solve.polynomial_roots_exact`.  Part 3 reads interior
+eigenvalues with `HermitianSpectrum.zoom` and polishes them, using dense eig
+only to verify.
+
+Richardson extrapolation (`defect.richardson_extrapolate`) is not used here: it
+needs the same quantity at two resolutions n and 2n with error ~ n^{-p}, whereas
+each eigenvalue here is refined from a single Ritz seed.
 
 Run:  python3 examples/spectra_to_machine_precision.py
-
-Note on resona.defect (Richardson/defect calculus):
-  This file achieves machine precision via shifted inverse iteration +
-  Rayleigh-quotient updates (cubic convergence), NOT a Richardson step.
-  Richardson extrapolation (resona.defect.richardson) applies when you have
-  the same quantity evaluated at two resolutions n and 2n and the error scales
-  as n^{-p}; here each eigenvalue is polished from a single Ritz seed by
-  Krylov refinement, so there is no n/2n pair to hand to richardson().
-  No refactoring needed.
 """
-import sys, os
+import sys, os, warnings
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import numpy as np
 from numpy.linalg import eigvalsh, solve, norm
 from collections import OrderedDict
 import resona
+from resona import solve as rsolve
 
 N = 128
 dx = 1.0 / (N + 1)
@@ -71,74 +71,83 @@ def tridiag(k):
     return A
 
 
-# the polish step is a library primitive now: resona.solve.rayleigh_polish
-# (shifted inverse iteration + Rayleigh quotient — cubic → machine precision)
+# the polish step is the library routine solve.rayleigh_polish
+# (shifted inverse iteration with Rayleigh-quotient shifts, cubic convergence)
 
 
 if __name__ == "__main__":
     ics = make_ics()
-    # Target a SPREAD across the spectrum — extremes (easy for Lanczos) AND interior
-    # (where the Ritz seed is coarse and the polish genuinely earns its keep).
+    # Targets spread across the spectrum: extremes (easy for Lanczos) and interior
+    # eigenvalues (where the Ritz seed is coarse and the polish matters).
     targets = [0, N // 16, N // 8, N // 4, N // 2, 3 * N // 4]
     print("=" * 70)
-    print(f"{len(ics)} operators → spectra to machine precision (resona seed → Rayleigh)")
+    print(f"{len(ics)} operators: eigenvalues to machine precision (Ritz seed, Rayleigh polish)")
     print("=" * 70)
-    print(f"  N={N}, {len(targets)} eigenvalues each across the spectrum (extreme+interior).")
-    print(f"  resona.of = matrix-free seed;  shifted inverse iteration = polish.\n")
-    seed_errs, final_errs = [], []
+    print(f"  N={N}, {len(targets)} eigenvalues each across the spectrum (extreme and interior).")
+    print(f"  resona.probe gives the matrix-free seed; shifted inverse iteration polishes it.\n")
+    seed_errs, final_errs, neighbours = [], [], 0
     for name, ic in ics.items():
         A = tridiag(s2k(ic))
         ev = np.sort(eigvalsh(A))
-        ritz = np.sort(resona.of(lambda v: A @ v, N, k=70, probes=4).nodes)
+        ritz = np.sort(resona.probe(lambda v: A @ v, N, krylov_dim=70, probes=4).nodes)
         for idx in targets:
             t = ev[idx]
-            seed = ritz[np.argmin(np.abs(ritz - t))]        # resona Ritz seed (shift)
+            seed = ritz[np.argmin(np.abs(ritz - t))]        # Ritz seed (shift)
             seed_errs.append(abs(seed - t) / abs(t))
-            lam = resona.solve.rayleigh_polish(A, seed, iters=6)   # → a true eigenvalue
+            # rayleigh_polish warns (RuntimeWarning) when it lands on a neighbour of
+            # the seed's nearest eigenvalue; we count those cases instead of printing them
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", RuntimeWarning)
+                lam = rsolve.rayleigh_polish(A, seed, max_iter=6)    # a true eigenvalue
+            neighbours += any(issubclass(c.category, RuntimeWarning) for c in caught)
             final_errs.append(np.min(np.abs(ev - lam)) / abs(lam))   # dist to nearest true λ
     seed_errs, final_errs = np.array(seed_errs), np.array(final_errs)
     mz = int(np.sum(final_errs < 1e-13))
-    print(f"  resona seed (Ritz):     median rel.err = {np.median(seed_errs):.2e}")
+    print(f"  Ritz seed:              median rel.err = {np.median(seed_errs):.2e}")
     print(f"  + Rayleigh polish:      median rel.err = {np.median(final_errs):.2e}")
     print(f"  machine zero (<1e-13):  {mz}/{len(final_errs)} eigenvalues "
           f"({mz/len(final_errs)*100:.0f}%)")
+    print(f"  ({neighbours} of them converged to an eigenvalue next to the seed's target;")
+    print(f"   the error above is the distance to the nearest true eigenvalue)")
 
-    # ── ACT 2: a CLUSTERED spectrum — where double precision silently lies ────
-    # Near an order-q cluster float64 keeps only ~16/q digits (the catastrophe
-    # law).  resona.solve.catastrophe_solve detects q from the cheap solve and
-    # spends EXACTLY the budget the catastrophe predicts (dps = q × target).
+    # Part 2: a clustered spectrum, where float64 roots lose digits.
+    # Near an order-q cluster float64 keeps only about 16/q digits.  The exact
+    # solver works in integer arithmetic (square-free factorisation, Sturm
+    # isolation, Krawczyk certification) and returns isolating intervals.
     from fractions import Fraction as Fr
     a = Fr(1, 10 ** 5)
-    truth = [1 - a, 1, 1 + a, 5, -3]                    # q=3 cluster at sep 1e-5, EXACT
-    roots, q, dps, naive = resona.solve.catastrophe_solve(resona.solve.exact_poly(truth))
+    truth = [1 - a, 1, 1 + a, 5, -3]                    # 3 roots within 1e-5, exact
+    coeffs = rsolve.exact_polynomial(truth)
+    res = rsolve.polynomial_roots_exact(coeffs)
+    naive = np.roots([float(c) for c in coeffs])
     dig = lambda rs: -np.log10(max(min(abs(complex(t) - r) for r in rs) for t in truth) + 1e-17)
-    print(f"\n  clustered case (q=3 eigenvalues within 1e-5, exact coefficients):")
-    print(f"    naive float64 roots:     {dig(naive):>5.1f} correct digits  (≈16/q, silent loss)")
-    print(f"    catastrophe_solve:       {dig(roots):>5.1f} correct digits  "
-          f"(q={q} detected → {dps} dps spent)")
+    width = max(hi - lo for lo, hi in res.isolating_intervals)
+    print(f"\n  clustered case (3 roots within 1e-5, exact coefficients):")
+    print(f"    float64 np.roots:          {dig(naive):>5.1f} correct digits")
+    print(f"    polynomial_roots_exact:    {dig(res.roots):>5.1f} correct digits  "
+          f"(q={res.q}, {res.dps} dps, widest isolating interval {width:.1e})")
+    print(f"    res.certifies(truth) = {res.certifies(truth)}")
 
-    # ── ACT 3: INTERIOR eigenvalues with NO dense reference — s.zoom ─────────
-    # plain Lanczos resolves extremes; zoom spends the k-budget INSIDE a window.
-    # The window comes from s.extreme() (matrix-free); dense eig is VERIFY-only.
+    # Part 3: interior eigenvalues without a dense seed, via s.zoom.
+    # Plain Lanczos resolves the extremes; zoom spends the Krylov budget inside a
+    # window.  The window comes from s.extreme(); dense eig is used only to verify.
     name, ic = next(iter(ics.items()))
     A = tridiag(s2k(ic))
-    ev = np.sort(eigvalsh(A))                            # ground truth ONLY
-    s = resona.of(lambda v: A @ v, N, k=40, probes=4)
+    ev = np.sort(eigvalsh(A))                            # reference only
+    s = resona.probe(lambda v: A @ v, N, krylov_dim=40, probes=4)
     lo_s, hi_s = s.extreme()
     a, b = lo_s + 0.475 * (hi_s - lo_s), lo_s + 0.525 * (hi_s - lo_s)
     z = s.zoom(a, b, k=32, probes=6, degree=600)
     picked = np.unique(np.round(
         z.nodes[(z.nodes >= a) & (z.nodes <= b) & (z.weights > 1e-6)], 8))
-    errs3 = [np.min(np.abs(ev - resona.solve.rayleigh_polish(A, nd, iters=5)))
+    errs3 = [np.min(np.abs(ev - rsolve.rayleigh_polish(A, nd, max_iter=5)))
              for nd in picked]
     span = hi_s - lo_s
-    print(f"\n  ACT 3 — interior window ({name}, central 5% of the span, no dense seed):")
-    print(f"    zoom → {len(picked)} nodes → rayleigh_polish: max err = "
-          f"{max(errs3):.1e}  ({max(errs3)/span:.0e} of the span — machine grade)")
+    print(f"\n  Part 3: interior window ({name}, central 5% of the span, no dense seed):")
+    print(f"    zoom gives {len(picked)} nodes, then rayleigh_polish: max err = "
+          f"{max(errs3):.1e}  ({max(errs3)/span:.0e} of the span)")
 
     print("\n" + "=" * 70)
-    print("  resona's matrix-free Ritz values seed the spectrum; a few Rayleigh-quotient")
-    print("  iterations (cubic) polish to machine precision — the sft35 pipeline, on the")
-    print("  resona primitive.  (Machine precision is the eigenvalue computation, via")
-    print("  Rayleigh refinement; resona supplies the matrix-free seed.)")
+    print("  Matrix-free Ritz values seed the spectrum, and a few Rayleigh-quotient")
+    print("  iterations (cubic convergence) polish each eigenvalue to machine precision.")
     print("=" * 70)

@@ -1,39 +1,39 @@
 """
-A COMPUTATIONAL HILBERT–PÓLYA PROBE — the operator whose spectrum is the
-Riemann zeros, built, verified, and interrogated.
+hilbert_polya.py: a Jacobi operator whose spectrum is the first 200 Riemann zeros.
 
-THE CONJECTURE (Hilbert–Pólya).  The nontrivial zeros of ζ(s) are the spectrum
-of some self-adjoint operator — that would prove the Riemann Hypothesis.
+The Hilbert-Polya conjecture asks for a self-adjoint operator whose spectrum is
+the set of nontrivial zeros of zeta(s); such an operator would imply the Riemann
+Hypothesis.
 
-THE HONEST FRAMING.  *Existence* is trivial: any finite real sequence is the
-spectrum of a diagonal matrix.  The conjecture's content is STRUCTURE — is
-there a *natural / local / lawful* operator?  resona's synthesizer lets us ask
-that question quantitatively: `from_measure(zeros, equal weights)` builds the
-unique JACOBI (tridiagonal, 1-D local, self-adjoint) representative, and then
-the library interrogates its hopping coefficients (α, β).
+Existence alone is trivial: any finite real sequence is the spectrum of a
+diagonal matrix.  The interesting question is structure, whether there is a
+natural, local operator.  resona.operator.from_measure(zeros, equal weights)
+builds the unique Jacobi (tridiagonal, self-adjoint) matrix with these
+eigenvalues, and the script studies its coefficients (alpha, beta).
 
-WHAT THIS SCRIPT FINDS (all measured live):
-  1. The Jacobi operator REALIZES the first 200 zeros to machine precision —
-     a 1-D local self-adjoint operator with the zeta spectrum, in your hands.
-  2. Its smooth hopping profile β(k) is the WEYL LAW of the zeros (the
-     Riemann–von Mangoldt density), verified by correlation.
-  3. Montgomery–Odlyzko live: ⟨r⟩ of the zeros matches a GUE control and
-     rejects a Poisson control (both built with the SAME smooth density).
-  4. The surprise: the β-residual fluctuations of the zeta operator are
-     SMOOTHER than its GUE twins' — consistent with the zeros' long-range
-     rigidity beyond RMT (Berry's semiclassical saturation).  Reported as an
-     observation with control statistics, not a theorem.
+What the script measures:
 
-Zeros are cached in zeta_zeros_200.txt; `--regen` recomputes them with mpmath
-(slow); every run re-verifies the first 10 against mpmath if it is installed.
+  1. The Jacobi matrix reproduces the first 200 zeros to rounding error.
+  2. The smooth trend of its off-diagonal profile beta(k) follows the
+     Riemann-von Mangoldt density of the zeros (a correlation is printed).
+  3. The mean spacing ratio <r> of the zeros matches GUE controls and differs
+     from a Poisson control; all controls share the same smooth density
+     (Montgomery-Odlyzko).
+  4. The fluctuations of beta around the smooth trend are smaller for the zeros
+     than for the GUE controls.  This is consistent with the long-range rigidity
+     of the zeros beyond random-matrix statistics (Berry), and is reported as an
+     observation with five controls, not as a theorem.
+
+The zeros are cached in zeta_zeros_200.txt; `--regen` recomputes them with
+mpmath (slow).  If mpmath is installed, every run re-checks the first 10.
 
 Run:  python3 examples/science/hilbert_polya.py
 """
 import sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 import numpy as np
-import resona
-from resona.cost import level_spacing_ratio
+from resona import operator
+from resona.rmt import level_spacing_ratio
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CACHE = os.path.join(HERE, "zeta_zeros_200.txt")
@@ -47,7 +47,7 @@ def load_zeros():
         np.savetxt(CACHE, zs, fmt="%.15f")
         return zs, "regenerated with mpmath"
     zs = np.loadtxt(CACHE)
-    try:                                    # honest cache: spot-verify vs mpmath
+    try:                                    # spot-check the cache against mpmath
         import mpmath as mp
         chk = max(abs(float(mp.zetazero(n).imag) - zs[n - 1]) for n in range(1, 11))
         return zs, f"cache verified vs mpmath (first 10: max dev {chk:.1e})"
@@ -61,7 +61,7 @@ def nbar(t):
 
 
 def controls(zeros, n_gue=5):
-    """Poisson and GUE level sets carrying the SAME smooth (Weyl) density."""
+    """Poisson and GUE level sets with the same smooth (Weyl) density."""
     M = len(zeros)
     u = nbar(zeros)
     tg = np.linspace(zeros[0] * 0.8, zeros[-1] * 1.05, 40000)
@@ -87,29 +87,29 @@ def controls(zeros, n_gue=5):
 
 
 def jacobi_beta(levels):
-    """Realize levels as the Jacobi operator → (α, β)."""
+    """The Jacobi matrix with the given eigenvalues, as (α, β)."""
     M = len(levels)
-    return resona.from_measure(np.sort(levels), np.full(M, 1.0 / M), k=M)
+    return operator.from_measure(np.sort(levels), np.full(M, 1.0 / M), k=M)
 
 
 if __name__ == "__main__":
     zeros, note = load_zeros()
     M = len(zeros)
     print("=" * 76)
-    print("HILBERT–PÓLYA, COMPUTATIONALLY — the operator with the zeta-zero spectrum")
+    print("Hilbert-Polya: a Jacobi operator with the zeta-zero spectrum")
     print("=" * 76)
     print(f"\n  first {M} nontrivial zeros ({note})")
 
-    # ── 1. realize and verify ─────────────────────────────────────────────────
+    # 1. build and check
     al, be = jacobi_beta(zeros)
     T = np.diag(al) + np.diag(be, 1) + np.diag(be, -1)
     err = float(np.max(np.abs(np.sort(np.linalg.eigvalsh(T)) - np.sort(zeros))))
-    print(f"\n  1. REALIZED: tridiagonal (1-D local, self-adjoint) {M}x{M} operator")
-    print(f"     max|eig − zeros| = {err:.1e}   — the zeta spectrum, machine-exact")
+    print(f"\n  1. Tridiagonal self-adjoint {M}x{M} operator")
+    print(f"     max|eig − zeros| = {err:.1e}   (rounding level)")
 
-    # ── 2. the smooth hopping law IS the Weyl density ────────────────────────
-    # reference: the PERFECTLY RIGID realization — levels placed exactly by the
-    # Riemann–von Mangoldt counting N̄(t); its β is the pure Weyl trend
+    # 2. the smooth trend of beta follows the Weyl density
+    # reference: a perfectly rigid level set, placed exactly by the
+    # Riemann-von Mangoldt counting function N̄(t); its beta is the pure Weyl trend
     u = nbar(zeros)
     tg = np.linspace(zeros[0] * 0.8, zeros[-1] * 1.05, 40000)
     inv = lambda uu: np.interp(uu, nbar(tg), tg)
@@ -118,35 +118,35 @@ if __name__ == "__main__":
     k = np.arange(len(be))
     trend = np.polyval(np.polyfit(k, be, 6), k)
     c_weyl = float(np.corrcoef(trend, be_weyl)[0, 1])
-    print(f"\n  2. THE SMOOTH LAW: the operator's hopping profile IS the Weyl density")
+    print(f"\n  2. Smooth trend: the off-diagonal profile follows the Weyl density")
     print(f"     corr(zeta β trend, β of the pure-N̄ realization) = {c_weyl:.4f}")
 
-    # ── 3. Montgomery–Odlyzko via ⟨r⟩, against honest controls ──────────────
+    # 3. Montgomery-Odlyzko via ⟨r⟩, against controls
     poisson, gues = controls(zeros)
     r_z = level_spacing_ratio(zeros)
     r_g = np.mean([level_spacing_ratio(g) for g in gues])
     r_p = level_spacing_ratio(poisson)
-    print(f"\n  3. SPACING STATISTICS (controls share the same Weyl density):")
+    print(f"\n  3. Spacing statistics (controls share the same Weyl density):")
     print(f"     ⟨r⟩  zeta = {r_z:.3f}   GUE controls = {r_g:.3f}   "
           f"Poisson control = {r_p:.3f}   (refs .600 / .386)")
-    print(f"     → Montgomery–Odlyzko, live: the zeros repel like GUE eigenvalues.")
+    print(f"     The zeros repel like GUE eigenvalues (Montgomery-Odlyzko).")
 
-    # ── 4. the observation: smoother than GUE ───────────────────────────────
+    # 4. the observation: smaller fluctuations than GUE
     resid = lambda lv: jacobi_beta(lv)[1] - be_weyl       # fluctuation vs Weyl
     s_z = float(resid(zeros).std())
     s_gs = [float(resid(g).std()) for g in gues]
     s_p = float(resid(poisson).std())
-    print(f"\n  4. HOPPING FLUCTUATIONS std(β − smooth fit):")
+    print(f"\n  4. Off-diagonal fluctuations std(β − smooth fit):")
     print(f"     zeta = {s_z:.2f}   GUE controls = {np.mean(s_gs):.2f} ± {np.std(s_gs):.2f} "
           f"(n={len(s_gs)})   Poisson = {s_p:.2f}")
-    print(f"     → the zeta operator's hopping profile is SMOOTHER than its GUE")
-    print(f"       twins ({np.mean(s_gs)/s_z:.2f}x) — consistent with the zeros' long-range")
-    print(f"       rigidity beyond RMT (Berry saturation).  An observation with")
-    print(f"       n={len(s_gs)} controls — suggestive, not a theorem.")
+    print(f"     The zeta profile fluctuates less than the GUE controls")
+    print(f"     ({np.mean(s_gs)/s_z:.2f}x), consistent with the long-range rigidity of")
+    print(f"     the zeros beyond RMT (Berry).  An observation with n={len(s_gs)}")
+    print(f"     controls, not a theorem.")
 
     print("\n" + "=" * 76)
-    print("  Existence was never the question — STRUCTURE is.  The synthesizer puts")
-    print("  the zeta operator on the bench: its smooth part is the Weyl law, its")
-    print("  fluctuations are GUE-rigid (and then some).  The bridge from 'a list of")
-    print("  zeros' to 'an operator you can probe with the rest of the library'.")
+    print("  Existence is trivial; structure is the question.  The Jacobi")
+    print("  operator built from the zeros has a smooth part given by the Weyl law")
+    print("  and fluctuations at least as rigid as GUE.  It can be probed with the")
+    print("  rest of the library like any other operator.")
     print("=" * 76)

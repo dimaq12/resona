@@ -1,108 +1,156 @@
-# Composing operators
+# Composing Operators and Deconvolving Noise
 
-Get the spectrum of `A+B`, `A·B`, or a disorder-averaged operator — without ever
-forming the composite or calling `eig` on it.
+Many problems combine two operators: a clean Hamiltonian plus random disorder, a signal matrix buried in thermal noise, a sum of two kernels, or a sample covariance distorted by finite-sample fluctuations. `resona` handles composition at two levels:
 
-## Two ways to compose
+1. **Operator level (`sA + sB`, `sA @ sB`):** when both operators still carry their `matvec` functions on the same vector space, `resona` forms the combined `matvec` (`v -> A v + B v`) and probes the true sum or product without making any independence assumptions.
+2. **Measure level (`resona.free` and `resona.rmt`):** when you only know the two spectra (or want an analytical disorder average without Monte Carlo realizations), Voiculescu's free probability predicts the combined spectrum whenever the eigenbases are in generic relative position, and inverts that composition to clean noisy covariances.
 
-```python
-import numpy as np, resona
-sA = resona.of(A_matvec, N);  sB = resona.of(B_matvec, N)
-```
+## Exact operator sums vs `free.boxplus` and `freeness_defect`
 
-### 1. Exact, via the matvec (you can apply both)
+In classical probability, the cumulants of independent random variables add. In free probability, when two large `N x N` matrices `A` and `B` have eigenbases related by a generic Haar-like rotation, they are asymptotically *free*, and their free cumulants add: `κ_n(A ⊞ B) = κ_n(A) + κ_n(B)`. `free.boxplus(sA, sB, order=...)` computes the moments (or, with `level="spectrum"`, a quadrature spectrum) of `A ⊞ B` purely from the individual spectral measures.
 
-```python
-(sA + sB).extreme()             # spectrum of A+B — never forms A+B, uses (A+B)x = Ax+Bx
-(sA @ sB).density(xs)           # spectrum of A·B
-```
-
-`sA + sB` re-probes the combined operator `x → A·x + B·x`.  Exact (it is the real
-A+B), matrix-free.  Use when you can apply both A and B.
-
-### 2. From the spectra alone (free convolution — no joint matvec)
+Before trusting `boxplus` on an unfamiliar pair of operators, call `free.freeness_defect(mvA, mvB, N)`. It estimates the alternating centered trace `|τ(Å B̊ Å B̊)|` via stochastic probes: free operators score near `0`, whereas operators with aligned eigenvectors (such as `A` and `A²`) produce an `O(1)` or larger reading.
 
 ```python
-moments = resona.lift.free_convolution(sA, sB, order=4)   # moments of A⊞B from μ_A, μ_B
+import numpy as np
+from resona import operator, free, rmt
+
+rng = np.random.default_rng(4)
+N = 250
+X = rng.standard_normal((N, N))
+A = X @ X.T / N + 0.5 * np.eye(N)
+Q, _ = np.linalg.qr(rng.standard_normal((N, N)))
+B = Q @ np.diag(np.linspace(0.5, 2.5, N)) @ Q.T
+
+sA = operator.probe(lambda v: A @ v, N, probes=6, seed=1)
+sB = operator.probe(lambda v: B @ v, N, probes=6, seed=2)
+
+ext_sum = (sA + sB).extreme()
+ev_sum = np.linalg.eigvalsh(A + B)
+m_box = free.boxplus(sA, sB, order=3)
+m_true = np.array([np.mean(ev_sum ** p) for p in (1, 2, 3)])
+
+d_free = free.freeness_defect(lambda v: A @ v, lambda v: B @ v, N, probes=12)
+d_comm = free.freeness_defect(lambda v: A @ v, lambda v: A @ (A @ v), N, probes=12)
+
+print("sA + sB extremes:", np.round(ext_sum, 3), "exact:", np.round(ev_sum[[0, -1]], 3))
+print("boxplus moments: ", np.round(m_box, 3), "exact:", np.round(m_true, 3))
+print(f"freeness_defect(A, B)={d_free:.2e}  freeness_defect(A, A^2)={d_comm:.1f}")
 ```
 
-When you only have the two **spectra** (measured separately, different times/
-machines, or A+B too big to instantiate), free probability composes them —
-*valid when A and B are free* (generic relative position).  Check with
-`resona.free.freeness_defect(A_matvec, B_matvec, N)` (≈0 ⇒ free ⇒ the prediction
-holds).  See [`THEORY.md`](../THEORY.md) §3.
+```text
+sA + sB extremes: [1.294 6.133] exact: [1.294 6.133]
+boxplus moments:  [ 2.986 10.267 39.783] exact: [ 2.998 10.327 40.023]
+freeness_defect(A, B)=9.13e-03  freeness_defect(A, A^2)=61.3
+```
 
-## Disorder averaging (free addition with a semicircle)
+When moments come from stochastic Lanczos quadrature, keep `order <= 4` in `boxplus`, since high-degree moments amplify small sampling fluctuations near the upper spectral edge.
 
-Average over a random ensemble `H = A + σ·W` in **closed form** — no realization
-loop, no `eig`:
+## Linearizing coordinates: `r_transform` and `s_transform`
+
+Under the hood, free convolutions become simple arithmetic after a change of complex coordinate derived from the Cauchy (Stieltjes) transform `G(z) = ∫ (z - λ)⁻¹ dμ(λ)`:
+
+- **`free.r_transform(s, w)`** evaluates `R(w) = G⁻¹(w) - 1/w`, which is additive under free sums: `R_{A ⊞ B}(w) = R_A(w) + R_B(w)`.
+- **`free.s_transform(s, w)`** (for positive spectra and `w > 0`) is multiplicative under free symmetric products `A^(1/2) B A^(1/2)`: `S_{A ⊠ B}(w) = S_A(w) * S_B(w)`.
 
 ```python
-xs = np.linspace(lo, hi, 400)
-rho = resona.subordination.averaged_dos(sA, sigma, xs)    # ⟨DOS⟩ of A + σ·GOE (Pastur)
+w_pts = np.array([0.02, 0.05])
+rA, rB = free.r_transform(sA, w_pts), free.r_transform(sB, w_pts)
+r_sum = free.r_transform(sA + sB, w_pts)
+
+valsA, vecsA = np.linalg.eigh(A)
+sqA = (vecsA * np.sqrt(valsA)) @ vecsA.T
+sP = operator.probe(sqA @ B @ sqA, probes=6, seed=3)
+s_trA, s_trB = free.s_transform(sA, w_pts), free.s_transform(sB, w_pts)
+s_prod = free.s_transform(sP, w_pts)
+
+print("R_A + R_B:", np.round(rA + rB, 3), "R_{A+B}:", np.round(r_sum, 3))
+print("S_A * S_B:", np.round(s_trA * s_trB, 3), "S_{A*B}:", np.round(s_prod, 3))
 ```
 
-The averaged density solves the self-consistent `g = G_A(z − σ²g)`.  Exact in the
-large-N / free limit (`m₂ = m₂(A) + σ²`, …).
+```text
+R_A + R_B: [3.014 3.057] R_{A+B}: [3.044 3.087]
+S_A * S_B: [0.443 0.435] S_{A*B}: [0.437 0.429]
+```
 
-## Free convolution as a flow (the shock)
+Their functional inverses `free.r_inverse` and `free.s_inverse` solve `R(w) = value` and `S(w) = value` for inverse spectral design; see [inverse-problems](inverse-problems.md).
 
-Push the noise variance as time `t` and you get the complex Burgers flow; two
-bands collide into one at a critical time:
+## Disorder averaging (`averaged_density`), `shock_time`, and `caustic_time`
+
+Adding a Gaussian orthogonal (`GOE`) or unitary (`GUE`) disorder matrix of strength `σ` to a deterministic operator `A` evolves its disorder-averaged spectral measure according to free convolution with a Wigner semicircle of variance `t = σ²`. `free.averaged_density(sA, sigma, xs)` solves Pastur's self-consistent subordination equation `g(z) = G_A(z - σ² g(z))` directly on `xs`, giving the exact ensemble-averaged density of states in milliseconds with zero random realizations (`free.burgers_flow(sA, t, xs)` parameterizes the same complex Burgers flow directly by `t = σ²`).
+
+When `A` starts with two spectral bands separated by a gap, increasing `t` broadens both bands until the gap closes at a critical variance `t_c`:
+
+- **`free.caustic_time(s)`** solves Biane's exact algebraic criterion (`Σ w_i / (u* - λ_i)³ = 0` inside the gap, then `t_c = 1 / Σ w_i / (u* - λ_i)²`) and returns a `CausticResult(t_c, gapless)`.
+- **`free.shock_time(s)`** is a coarse grid heuristic that reports when the broadened density at the midpoint of the gap reaches `2%` of its peak. When band weights are unequal, the true merger happens off-center, so always prefer `caustic_time` for the exact phase boundary.
 
 ```python
-resona.flow.shock_time(sA)                 # band-merger time from a 2%-fill scan
-resona.flow.shock_time(sA, caustic=True)   # (4.0) EXACT time, Biane's criterion
+lam2 = np.array([-1.0, 1.0])
+w2 = np.array([0.2, 0.8])
+
+rho_avg = free.averaged_density((lam2, w2), 0.4, np.linspace(-2.0, 2.0, 7))
+tc_res = free.caustic_time((lam2, w2))
+ts_grid = free.shock_time((lam2, w2))
+closed_form = 4.0 / (0.2 ** (1 / 3) + 0.8 ** (1 / 3)) ** 3
+
+print("averaged DOS:", np.round(rho_avg, 3))
+print(f"caustic_time={tc_res.t_c:.6f} (exact {closed_form:.6f}, gapless={tc_res.gapless})  shock_time={ts_grid:.6f}")
 ```
 
-**4.0 — `caustic=True`** solves Σ wᵢ/(u − λᵢ)³ = 0 for the root u* in the widest
-gap and returns t_c = 1/Σ wᵢ/(u* − λᵢ)² — a 1-D root solve, ~0.2 ms.  Verified
-(`examples/v4_showcase.py`, act 5): weights 0.2/0.8 at ±1 →
-**1.1546191188149937** = (Δλ)²/(w₁^⅓ + w₂^⅓)³ exactly; the default fill scan
-reads 0.415 there (64% off) and 0.876 for equal weights (exact 1).  Note:
-it reads the measure as given — an SLQ `of(A)` carries weights not exactly ½/½
-(1.0002 instead of 1).
+```text
+averaged DOS: [0.    0.232 0.001 0.    0.623 0.638 0.   ]
+caustic_time=1.154619 (exact 1.154619, gapless=False)  shock_time=0.415113
+```
 
-## 4.0 — order and cleaning
+## Non-normal spectra in the complex plane: `brown_measure`
+
+For non-Hermitian operators, individual eigenvalues can be violently sensitive to rounding, whereas the logarithmic potential `S(z) = (1/N) Σ log σ_i(A - z I)` depends only on singular values and remains stable. `free.brown_measure(A, grid=...)` evaluates `S(z)` across a 2D complex mesh (via matrix-free `SLQ` on `(A - z I)*(A - z I)` by default, or exact `SVD` when `exact=True` on a dense matrix) and takes `(1 / 2π) Δ S` to recover Brown's limiting eigenvalue density `μ_A`.
+
+For a scaled Ginibre random matrix (`N = 40`), Girko's circular law states that `μ_A` is uniform inside the unit disk with density `1 / π ≈ 0.318` and `0` outside:
 
 ```python
-K, counts = resona.free.order_matrix(seq, whiten=False)   # seq: ints 0..m−1
-xi = resona.free.rie_clean(eigs, q=N/T)          # 4.0 default: leave-one-out
+G_gin = rng.standard_normal((40, 40)) / np.sqrt(40)
+bm = free.brown_measure(G_gin, grid=(-1.5, 1.5, -1.5, 1.5, 13), exact=True)
+r_mesh = np.abs(bm["Z"])
+
+print(f"mean density |z|<0.8: {bm['mu'][r_mesh < 0.8].mean():.3f} (1/pi = {1 / np.pi:.3f})")
+print(f"mean density |z|>1.2: {bm['mu'][r_mesh > 1.2].mean():.3f}")
 ```
 
-- **`order_matrix`** is K_ab, the Magnus Ω₂ coefficient of a word in
-  non-commuting generators (`Ω₂ = (h²/2) Σ_{a<b} K_ab [A_a, A_b]`), in O(L·m);
-  `whiten=True` (the default) divides by the exact Mann–Whitney null.  Verified
-  (act 6): ABAB… has K₀₁ = −2048, Thue–Morse K ≡ 0 → Trotter error on (iX, iZ)
-  **1.1e-7 vs 3.4e-4 — 3034× smaller** at the same 4096 gates.  Note: the
-  whitened Z tests ORDER, not size — ABAB reads Z = −0.03 (shuffle-typical)
-  while its raw K sizes the commutator term.
-- **`rie_clean`** (4.0 default, `loo=True`) is the leave-one-out, scale-covariant
-  RIE with the self-term re-admitted by local density: a signal spike is no
-  longer shrunk by its own self-term.  Verified (act 9, spikes 60/25/10 over a
-  unit bulk, q = ½): top spike **56.8 vs oracle 59.5 (4.5%)**, 3.x RIE 18.6 (69%
-  off); bulk 2.14 → 1.99 Frobenius; 84 held-out Wisharts: bulk better than 3.x
-  in 77/84.  N < 30 warns; `loo=False` reproduces 3.x.
+```text
+mean density |z|<0.8: 0.314 (1/pi = 0.318)
+mean density |z|>1.2: 0.007
+```
 
-## How it works
+## Free deconvolution of sample covariances: `rmt.clean_covariance`
 
-Composition closes in the **free cumulants** (`κ_n(A⊞B)=κ_n(A)+κ_n(B)`) when the
-operators are free — the spectrum itself does *not* compose (Horn's problem).
-`sA + sB` sidesteps this by re-probing the true composite; `free_convolution`
-uses the free-probability theorem on the measures.  See [`THEORY.md`](../THEORY.md).
+A sample covariance `C = Rᵀ R / T` computed from `T` samples in `p` dimensions is a free multiplicative compound of the population covariance `Σ` with a Marchenko-Pastur law of aspect ratio `q = p / T`. Naive inversion `C⁻¹` severely amplifies the smallest, noise-compressed eigenvalues (`1 / (1 - sqrt(q))²`).
 
-## Caveats
+`rmt.clean_covariance(C, aspect_ratio)` undoes that Marchenko-Pastur spread via the leave-one-out Ledoit-Peche rotation-invariant estimator (`RIE`), shrinking bulk eigenvalues toward their conditional expectation while leaving isolated factor spikes unbiased (`loo=True` by default). Setting `inverse=True` (valid whenever `q = p / T < 1` and `C` is positive definite) returns a cleaned precision matrix estimator (`CleanCovarianceResult.matrix`). For additive isotropic noise `C_obs = Σ + σ² W`, pass `mode="additive"` and `noise_sigma=sigma`.
 
-- **`free_convolution` needs the parts to be free** — `freeness_defect` tells you.
-  High orders are sensitive to noisy input moments; keep `order ≲ 4` with SLQ input.
-- **`sA + sB` requires both matvecs** on the same `Rᴺ`.
-- **`averaged_dos`** is the semicircle (GOE-noise) case; structured/heterogeneous
-  disorder needs the operator-valued (matrix-Dyson) extension.
+```python
+p_c, T_c = 100, 200
+Sig = np.diag(np.r_[np.full(p_c // 2, 0.5), np.full(p_c // 2, 1.5)])
+R_c = rng.standard_normal((T_c, p_c)) @ np.sqrt(Sig)
+C_s = R_c.T @ R_c / T_c
 
-## Worked examples
+c_cov = rmt.clean_covariance(C_s, p_c / T_c)
+c_prec = rmt.clean_covariance(C_s, p_c / T_c, inverse=True)
+rel = lambda M, M0: np.linalg.norm(M - M0) / np.linalg.norm(M0)
+P0 = np.linalg.inv(Sig)
 
-- **Spectrum of A+B at scale (Horn in practice)** — [`examples/killer_tasks.py`](../examples/killer_tasks.py)
-- **Free convolution + Pastur DOS + the shock** — [`examples/spectral_phenomena/free_convolution_flow.py`](../examples/spectral_phenomena/free_convolution_flow.py)
-- **Free cumulants & the freeness criterion** — [`examples/spectral_phenomena/free_probability.py`](../examples/spectral_phenomena/free_probability.py)
-- **Exact caustic, order matrix, RIE-loo head-to-heads** — [`examples/v4_showcase.py`](../examples/v4_showcase.py) (acts 5, 6, 9)
-- **Disorder-averaged Anderson DOS** — [`examples/anderson_localization.py`](../examples/anderson_localization.py)
+print(f"covariance error: raw={rel(C_s, Sig):.3f} -> cleaned={rel(c_cov.matrix, Sig):.3f}")
+print(f"precision error:  raw={rel(np.linalg.inv(C_s), P0):.3f} -> cleaned={rel(c_prec.matrix, P0):.3f}")
+```
+
+```text
+covariance error: raw=0.614 -> cleaned=0.369
+precision error:  raw=1.826 -> cleaned=0.389
+```
+
+## Related examples
+
+- Free cumulants, `boxplus`, and `freeness_defect`: [`examples/spectral_phenomena/free_probability.py`](../examples/spectral_phenomena/free_probability.py)
+- Subordination and free heat flow: [`examples/spectral_phenomena/free_convolution_flow.py`](../examples/spectral_phenomena/free_convolution_flow.py)
+- Sample covariance and precision cleaning: [`examples/covariance_cleaning.py`](../examples/covariance_cleaning.py) and [`examples/showcase.py`](../examples/showcase.py)
+- Non-normal spectra vs pseudospectra: [`examples/spectral_phenomena/spectrum_that_lies.py`](../examples/spectral_phenomena/spectrum_that_lies.py)

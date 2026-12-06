@@ -1,40 +1,29 @@
 """
-impossible_structures.py — three "impossible" data structures in <1 s.
-=======================================================================
-WHAT.  Three data structures that sound absurd but work:
+impossible_structures.py: three unusual data structures built from spectra, in under a second.
 
-(a) 1-LOOK SORTER.  Sort an arbitrary array using a pre-built reference
-    distribution and NO pairwise comparisons between the query elements.
-    Rank each query element with binary search into the reference (O(log N)
-    per element), then do a counting sort + local insertion pass.  Exact.
+(a) Sorting without comparing query elements to each other.  Each query element
+    is ranked by binary search into a pre-sorted reference sample (O(log N) per
+    element), then placed by counting sort and a short local insertion pass.
+    The result is an exact sort.  resona certifies it: the input and output
+    multisets are wrapped as atomic spectral measures (operator.HermitianSpectrum)
+    and their moments p = 1..4 are compared.  Equal moments mean the permutation
+    preserved the multiset.
 
-(b) SPECTRAL HASH TABLE.  A 50×50 symmetric matrix IS the hash table.
-    Lookup key = Rayleigh quotient  x^T A x / x^T x ∈ [λ_min, λ_max].
-    The "bucket" is the nearest eigenvalue index.  Hash with O(N²) floats.
-    This is a genuine O(N²) per-lookup, so it's a toy — but it's a real
-    hash function derived from a spectral operator.
+(b) A spectral hash table.  A 40 x 40 symmetric matrix with eigenvalues 1..40
+    is the table; the hash of a key x is the Rayleigh quotient xᵀAx / xᵀx rounded
+    to the nearest eigenvalue index.  The Rayleigh quotient is the single Ritz
+    node of a one-step Lanczos run, operator.local_spectrum(matvec, x, k=1).  With
+    k = 12 the same call shows why random keys collide: their local spectral
+    measure is spread over many eigenvalues, so the quotient concentrates near
+    the spectral mean.  Each lookup costs O(N²), so this is a toy.
 
-(c) INVISIBLE STORE.  A secret bit-vector is hidden as the leading
-    eigenvector of a random-looking symmetric matrix.  The matrix leaks
-    nothing obvious; eigenvector decomposition is the "decryption key".
-    Recovery via resona.extreme() to confirm the spectral gap, then a
-    matrix-free power-iteration + deflation for precision extraction —
-    the whole example is matvec-only (no dense eig solve anywhere).
-
-resona's ROLE.
-(a) The sort is certified spectrally: input and output multisets are wrapped
-    as atomic spectral measures (resona.Spectral) and their moments compared —
-    equal moments ⇔ the permutation preserved the spectrum.
-(b) The hash IS a resona read: the Rayleigh quotient is exactly the k=1
-    Lanczos node, so lookup = resona.local_spectrum(matvec, key, k=1); the
-    full local measure (k>1) explains WHY random keys collide.
-(c) resona.of(...).extreme() is called on the matrix matvec to (1) confirm
-    the planted spectral gap (λ₁ - λ₂ >> 0) and (2) read the leading
-    eigenvalue — exactly the signal that Lanczos resolves first, matrix-free.
-    A resona-only recovery path (solve.rayleigh_polish + a spectral projector
-    via resona.apply) extracts the secret with zero bit errors, no eigsh.
-    This mirrors the BBP spike-detection story: here we plant the spike
-    ourselves and use resona to certify it's visible.
+(c) A secret stored as an eigenvector.  A bit vector is planted as the leading
+    eigenvector of a symmetric matrix with a large spectral gap; the entries of
+    the matrix look random.  operator.probe(...).extreme() confirms the gap
+    matrix-free.  Two recovery paths, both matvec-only: power iteration with
+    deflation, and solve.rayleigh_polish followed by the spectral projector
+    1[λ > 500] applied to a fixed vector with operator.apply.  This is the BBP
+    spike story with a spike we planted ourselves.
 
 Run:  python3 examples/wild/impossible_structures.py
 """
@@ -42,13 +31,14 @@ import sys, os, time
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../.."))
 import numpy as np
 import resona
+from resona import operator, solve
 
 rng = np.random.default_rng(42)
 t0 = time.perf_counter()
 
-# ═══════════════════════════════════════════════════════════════════════
-# (a) 1-LOOK SORTER
-# ═══════════════════════════════════════════════════════════════════════
+# ----------------------------------------------------------------------
+# (a) Sorting by reference ranks
+# ----------------------------------------------------------------------
 N_ref = 2000
 N_q   = 800
 
@@ -83,19 +73,19 @@ for i in range(1, N_q):
 sort_error   = float(np.max(np.abs(out1 - np.sort(query))))
 sort_correct = sort_error < 1e-12
 
-# resona certificate: sorting is a SPECTRUM-PRESERVING permutation.  Wrap the
-# query multiset and the sorted output as atomic spectral measures and compare
-# trace moments — equal moments (p=1..4) ⇔ equal multisets (up to fp roundoff).
-s_query = resona.Spectral(query, np.full(N_q, 1.0 / N_q), N=N_q)
-s_out1  = resona.Spectral(out1,  np.full(N_q, 1.0 / N_q), N=N_q)
+# Certificate: sorting is a permutation, so it preserves the multiset.  Wrap the
+# query and the sorted output as atomic spectral measures and compare moments
+# p = 1..4 (equal up to rounding when the multisets are equal).
+s_query = operator.HermitianSpectrum(query, np.full(N_q, 1.0 / N_q), N=N_q)
+s_out1  = operator.HermitianSpectrum(out1,  np.full(N_q, 1.0 / N_q), N=N_q)
 moment_mismatch = max(
     abs(s_query.moment(p) - s_out1.moment(p)) / max(abs(s_query.moment(p)), 1e-300)
     for p in (1, 2, 3, 4))
 multiset_ok = moment_mismatch < 1e-12
 
-# ═══════════════════════════════════════════════════════════════════════
-# (b) SPECTRAL HASH TABLE
-# ═══════════════════════════════════════════════════════════════════════
+# ----------------------------------------------------------------------
+# (b) Spectral hash table
+# ----------------------------------------------------------------------
 N2 = 40
 # Matrix with well-separated integer eigenvalues 1, 2, ..., N2
 Q2, _ = np.linalg.qr(rng.standard_normal((N2, N2)))
@@ -104,10 +94,9 @@ A2    = Q2 @ np.diag(np.arange(1, N2 + 1, dtype=float)) @ Q2.T
 def spectral_hash(x, A, n_buckets):
     """Rayleigh quotient → bucket index in [0, n_buckets).
 
-    The Rayleigh quotient IS resona's k=1 Lanczos read: local_spectrum(mv, x, k=1)
-    returns the single Ritz node θ₀ = x·Ax / x·x (exactly equivalent to the
-    hand-rolled quotient — one matvec, no matrix function beyond that)."""
-    nodes, _ = resona.local_spectrum(lambda y: A @ y, x, k=1)
+    The Rayleigh quotient is the k=1 Lanczos read: local_spectrum(mv, x, k=1)
+    returns the single Ritz node θ₀ = x·Ax / x·x, at the cost of one matvec."""
+    nodes, _ = operator.local_spectrum(lambda y: A @ y, x, k=1)
     return int(np.clip(round(float(nodes[0])) - 1, 0, n_buckets - 1))
 
 n_keys = 60
@@ -122,17 +111,17 @@ test_bucket_stored   = buckets2[0]
 test_bucket_lookup   = spectral_hash(test_key, A2, N2)
 lookup_correct       = (test_bucket_stored == test_bucket_lookup)
 
-# WHY so many collisions?  The full local spectral measure of a random key
-# (resona.local_spectrum at k>1) spreads its weight over many eigenvalues, so
-# the Rayleigh quotient concentrates near the spectral mean — the diffuseness
-# of mu_key is the collision mechanism, read off the same primitive.
-loc_nodes, loc_w = resona.local_spectrum(lambda y: A2 @ y, test_key, k=12)
+# Why so many collisions?  The local spectral measure of a random key
+# (local_spectrum with k > 1) spreads its weight over many eigenvalues, so the
+# Rayleigh quotient concentrates near the spectral mean.  The spread of mu_key
+# is the collision mechanism, read off the same primitive.
+loc_nodes, loc_w = operator.local_spectrum(lambda y: A2 @ y, test_key, k=12)
 loc_top_w   = float(loc_w.max() / loc_w.sum())
 loc_n_nodes = int(np.sum(loc_w > 0.01 * loc_w.sum()))
 
-# ═══════════════════════════════════════════════════════════════════════
-# (c) INVISIBLE STORE — secret as leading eigenvector
-# ═══════════════════════════════════════════════════════════════════════
+# ----------------------------------------------------------------------
+# (c) A secret stored as the leading eigenvector
+# ----------------------------------------------------------------------
 N3 = 64
 # Secret: a random binary vector (the "message")
 secret_bits = rng.integers(0, 2, N3).astype(float)
@@ -155,10 +144,10 @@ def H3_matvec(x):
     return H3 @ x
 
 # resona: confirm gap and read λ_max matrix-free
-s3 = resona.of(H3_matvec, N3, k=40, probes=8)
+s3 = resona.probe(H3_matvec, N3, krylov_dim=40, probes=8)
 lam_lo3, lam_hi3 = s3.extreme()
 
-# Matrix-free power iteration + deflation — no dense eig solve.
+# Matrix-free power iteration with deflation; no dense eigensolver.
 def power_iter(mv, v0, iters=200):
     """Largest-|λ| eigenpair of a symmetric operator via plain power iteration."""
     v = v0 / np.linalg.norm(v0)
@@ -188,12 +177,12 @@ bits_rec   = (aligned > thr).astype(int)
 bit_errors = int(np.sum(bits_rec != secret_bits.astype(int)))
 secret_recovered = (corr > 0.999)
 
-# resona-ONLY recovery path (no eigsh): polish λ_max from the Ritz seed to
-# machine precision (solve.rayleigh_polish), then extract the leading
-# eigenvector with a spectral projector f(A) = 1[λ > 500] applied to a
-# deterministic probe vector via resona.apply — the gap does all the work.
-lam_polished = resona.solve.rayleigh_polish(H3, lam_hi3)
-proj_v       = resona.apply(H3_matvec, lambda lam: (lam > 500.0).astype(float),
+# Second recovery path, resona only (no eigsh): polish λ_max from the Ritz seed
+# to machine precision with solve.rayleigh_polish, then extract the leading
+# eigenvector with the spectral projector f(A) = 1[λ > 500] applied to a fixed
+# vector through operator.apply.  The gap does the work.
+lam_polished = float(solve.rayleigh_polish(H3, lam_hi3))
+proj_v       = operator.apply(H3_matvec, lambda lam: (lam > 500.0).astype(float),
                             np.ones(N3), k=40)
 rec_res      = proj_v / np.linalg.norm(proj_v)
 corr_res     = float(abs(np.dot(secret_norm, rec_res)))
@@ -203,47 +192,47 @@ bit_errors_res = int(np.sum(bits_res != secret_bits.astype(int)))
 
 elapsed = time.perf_counter() - t0
 
-# ═══════════════════════════════════════════════════════════════════════
-# REPORT
-# ═══════════════════════════════════════════════════════════════════════
+# ----------------------------------------------------------------------
+# Report
+# ----------------------------------------------------------------------
 print("=" * 70)
-print("THREE 'IMPOSSIBLE' DATA STRUCTURES — all spectral, all in <1 second")
+print("Three unusual data structures, all spectral, all in under a second")
 print("=" * 70)
 
-print("\n(a) 1-LOOK SORTER")
+print("\n(a) Sorting by reference ranks")
 print(f"    Reference: N={N_ref} Gaussian.  Query: N={N_q} Exponential(2).")
 print(f"    Sort error (max |out - np.sort(query)|) = {sort_error:.2e}")
-print(f"    Verdict: {'EXACT sort (0 error)' if sort_correct else f'error={sort_error:.2e}'}  {'[PASS]' if sort_correct else '[FAIL]'}")
+print(f"    Verdict: {'exact sort (0 error)' if sort_correct else f'error={sort_error:.2e}'}  {'[PASS]' if sort_correct else '[FAIL]'}")
 print(f"    Cost: {N_q} binary searches (no query-query comparisons during ranking)")
-print(f"    resona certificate (Spectral moments p<=4): max rel mismatch = "
+print(f"    certificate (moments p<=4 of the two measures): max rel mismatch = "
       f"{moment_mismatch:.2e}  -> multiset preserved {'[PASS]' if multiset_ok else '[FAIL]'}")
 
-print("\n(b) SPECTRAL HASH TABLE")
+print("\n(b) Spectral hash table")
 print(f"    A = {N2}x{N2} matrix, eigenvalues 1..{N2}.  {n_keys} keys hashed.")
 print(f"    Distinct buckets: {n_distinct} / {N2}.  Collisions: {n_collisions}")
 print(f"    Lookup check: stored bucket={test_bucket_stored}, re-lookup={test_bucket_lookup}  {'[PASS]' if lookup_correct else '[FAIL]'}")
 print(f"    Mechanism: x^T A x / x^T x → nearest integer eigenvalue index")
-print(f"               (= the k=1 Lanczos node from resona.local_spectrum).")
+print(f"               (the k=1 Lanczos node from operator.local_spectrum).")
 print(f"    Collision diagnosis (local_spectrum, k=12): test key spreads over "
       f"{loc_n_nodes} Ritz nodes,")
-print(f"    max weight {loc_top_w:.2f} — diffuse measures pile up near the "
+print(f"    max weight {loc_top_w:.2f}; diffuse measures pile up near the "
       f"spectral mean, hence {n_collisions} collisions.")
 
-print("\n(c) INVISIBLE STORE")
+print("\n(c) Secret stored as an eigenvector")
 print(f"    Secret: {int(secret_bits.sum())} ones in {N3} bits, hidden as leading eigenvector.")
 print(f"    H looks random: off-diagonal variance = {float(np.var(H3[~np.eye(N3,dtype=bool)])):.2f}")
-print(f"    resona.extreme(): λ_max = {lam_hi3:.1f}, λ_min = {lam_lo3:.1f}")
+print(f"    probe(...).extreme(): λ_max = {lam_hi3:.1f}, λ_min = {lam_lo3:.1f}")
 print(f"    Planted spectral gap (λ₁ - λ₂) = {spectral_gap:.1f}")
 print(f"    Recovery |cos θ| = {corr:.6f}  (1.0 = perfect)")
 print(f"    Bit errors after recovery: {bit_errors} / {N3}  {'[PASS]' if secret_recovered else '[FAIL]'}")
 print(f"    resona-only path: rayleigh_polish λ = {lam_polished:.10f} "
       f"(err {abs(lam_polished - 1000.0):.1e}),")
-print(f"      spectral projector via resona.apply: |cos θ| = {corr_res:.6f}, "
+print(f"      spectral projector via operator.apply: |cos θ| = {corr_res:.6f}, "
       f"bit errors {bit_errors_res} / {N3}  "
       f"{'[PASS]' if (corr_res > 0.999 and bit_errors_res == 0) else '[FAIL]'}")
 
-print(f"\n  Total elapsed: {elapsed:.2f}s  (<1s target: {'YES' if elapsed < 1.0 else 'NO'})")
+print(f"\n  Total elapsed: {elapsed:.2f}s  (<1s target: {'yes' if elapsed < 1.0 else 'no'})")
 print("=" * 70)
 all_pass = sort_correct and lookup_correct and secret_recovered
-print(f"  ALL CHECKS: {'PASS' if all_pass else 'SOME FAILED'}")
+print(f"  All checks: {'PASS' if all_pass else 'some failed'}")
 print("=" * 70)

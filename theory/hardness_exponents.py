@@ -1,32 +1,30 @@
-"""
-hardness_exponents.py — is the cost of an answer quantized by singularity TYPE?
+"""hardness_exponents.py: cost exponents at two kinds of singularity.
 
-The Extraction-Law conjecture (FRONTIER.md §3): the cost of extracting an answer
-near the non-removable singular set Σ* scales as dist^{-b}, with b set by the
-ANALYTIC TYPE of the singularity.  Two clean, complementary measurements:
+Working hypothesis (FRONTIER.md, Section 4): the cost of computing a quantity
+near the non-removable singular set scales as dist^{-b}, with b fixed by the
+analytic type of the singularity.  Two measurements:
 
-  (A) NON-HERMITIAN, exceptional point of order q.  The eigenvalue CONDITION
-      number (an algorithm-INDEPENDENT lower bound on extraction cost) diverges as
-      dist^{-(1-1/q)} as the EP is approached.  Companion family λ^q = s realizes
-      an exact order-q EP at s=0; splitting ~ s^{1/q} confirms the order.
+  (A) Non-Hermitian, exceptional point of order q.  The eigenvalue condition
+      number (an algorithm-independent lower bound on the cost) diverges as
+      dist^{-(1 - 1/q)}.  The companion family lambda^q = s has an exact order-q
+      exceptional point at s = 0; the splitting s^{1/q} confirms the order.
 
-  (B) HERMITIAN, continuum edge.  The ACTUAL Lanczos iteration count to resolve an
-      eigenvalue sitting a gap g above a DENSE bulk scales as g^{-1/2} — the
-      square-root spectral edge (the q=2 class), a genuine algorithmic cost.
+  (B) Hermitian, continuum edge.  The number of Lanczos iterations needed to
+      resolve an eigenvalue a gap g above a dense bulk; the square-root edge
+      predicts g^{-1/2}.  This is an iteration count, not a conditioning bound.
 
-Result: b_q = 1 − 1/q  (q=2→½, 3→⅔, 4→¾, …) for EP conditioning, and ½ for the
-Krylov edge cost — the same q=2 exponent by two different mechanisms.
+Result: b_q = 1 - 1/q for the conditioning at an order-q exceptional point,
+and about 1/2 (measured 0.434) for the Lanczos count at the edge.
 
-HONEST STATUS.  Neither exponent is new: the EP splitting s^{1/q} and conditioning
-s^{-(1-1/q)} are classical perturbation theory (Vishik–Lyusternik, Lidskii; the
-basis of EP sensing); the Krylov g^{-1/2} edge rate is Kaniel–Paige–Saad /
-potential theory.  The CONTRIBUTION is the unification — one cost exponent set by
-the singularity type, spanning Hermitian/non-Hermitian and conditioning/iteration
-count, quantized into classes.  What is NOT yet done: the full multi-parameter
-Arnold catastrophe stratification (fold vs cusp on one discriminant), and a
-rigorous algorithm-independent lower bound.
+Status.  Neither exponent is new: the splitting s^{1/q} and the conditioning
+s^{-(1-1/q)} are classical perturbation theory (Vishik and Lyusternik,
+Lidskii), and the Krylov rate at an edge follows from Kaniel, Paige and Saad.
+What is measured here is that one exponent, set by the singularity type,
+appears in both a conditioning bound and an iteration count.  The two-parameter
+stratification is measured in catastrophe_hardness.py; a rigorous lower bound
+is open.
 
-Run:  python3 theory/hardness_exponents.py
+Run:  python3 theory/hardness_exponents.py      (a few seconds)
 """
 import numpy as np
 
@@ -71,10 +69,10 @@ def lanczos_iters(d, target, eps=1e-8, kmax=6000):
 
 if __name__ == "__main__":
     print("=" * 72)
-    print("HARDNESS EXPONENTS — is the cost of an answer quantized by singularity type?")
+    print("HARDNESS EXPONENTS: is the cost of an answer quantized by singularity type?")
     print("=" * 72)
 
-    print("\n  (A) order-q exceptional point — eigenvalue conditioning (algorithm-free):")
+    print("\n  (A) order-q exceptional point: eigenvalue conditioning (algorithm-free):")
     print(f"      {'q':>3} {'splitting exp':>14} {'(1/q)':>7} {'cond. exp b':>13} {'(1−1/q)':>9}")
     ss = np.geomspace(1e-3, 1e-9, 13)
     for q in (2, 3, 4, 5):
@@ -85,7 +83,7 @@ if __name__ == "__main__":
         b = -np.polyfit(np.log(ss), np.log(cd), 1)[0]
         print(f"      {q:>3} {a:>14.4f} {1/q:>7.4f} {b:>13.4f} {1-1/q:>9.4f}")
 
-    print("\n  (B) Hermitian continuum edge — actual Lanczos iterations vs gap g:")
+    print("\n  (B) Hermitian continuum edge: actual Lanczos iterations vs gap g:")
     N = 3000
     gaps = np.geomspace(0.2, 2e-3, 8)
     its = np.array([lanczos_iters(np.concatenate([np.linspace(0, 1 - g, N - 1), [1.0]]), 1.0)
@@ -96,8 +94,8 @@ if __name__ == "__main__":
     print(f"      → iters ~ gap^(−{bedge:.3f})   (square-root edge: 1/2)")
 
     print("\n" + "=" * 72)
-    print("  b_q = 1 − 1/q for EP conditioning; 1/2 for the Krylov edge (the q=2 class)")
-    print("  — one cost exponent set by the singularity type, two mechanisms.  The")
-    print("  exponents are classical; the unification/quantization is the claim.  NOT")
-    print("  yet done: multi-parameter catastrophe strata, a rigorous lower bound.")
+    print("  b_q = 1 − 1/q for EP conditioning; about 1/2 for the Krylov edge (the q=2")
+    print("  class): one exponent set by the singularity type, two mechanisms.  The")
+    print("  exponents are classical; the common law is the hypothesis.  Not done")
+    print("  here: multi-parameter strata (catastrophe_hardness.py), a lower bound.")
     print("=" * 72)

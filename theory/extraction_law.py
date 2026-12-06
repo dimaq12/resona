@@ -1,24 +1,26 @@
-"""
-frontier/extraction_law.py
-=============================================================================
-THE EXTRACTION LAW — how hard it is to pull a solution out of the field that
-already contains it.
+"""extraction_law.py: iteration cost against the distance to a singularity.
 
-The "field of already-solved information" is the resolvent / Green's function
-G(z) = (z−A)^{-1}.  A solution is EXTRACTED by evaluating/contracting G near a
-query point z.  The cost is set by the GEOMETRY of the field — its singular set
-Σ (poles = eigenvalues, branch points = spectral edges, shocks = band mergers):
+The resolvent G(z) = (z - A)^{-1} contains the solution of every shifted
+linear system and every spectral quantity of A.  Computing one of them means
+evaluating G near some query point z, and the cost of that evaluation depends
+on where z sits relative to the singular set of G: poles (eigenvalues), branch
+points (spectral edges), shocks (band mergers).  The working hypothesis is
 
-      Cost(extract to accuracy ε)  ~  ε^{-a} · dist(z, Σ)^{-b}
+      Cost(accuracy eps)  ~  eps^{-a} dist(z, Sigma)^{-b},
 
-where b is set by the LOCAL TYPE of the obstructing singularity (its universality
-class).  The field already holds the answer; b·log(1/dist) is the toll to read it.
+with b fixed by the local type of the nearest singularity.
 
-This script verifies the exponent b for two singularity types, and shows the law
-lives on a MANIFOLD: over a parameter family the cost is a field, singular on the
-DISCRIMINANT locus (where eigenvalues collide) — the phase diagram of computability.
+The script measures b for two types, and draws the cost over a two-parameter
+family, where it is singular on the discriminant (the locus where two
+eigenvalues collide).
 
-Run:  python3 frontier/extraction_law.py
+  Act 1: MINRES on (A - z) x = b with z approaching an isolated eigenvalue.
+         The iteration count does not depend on the distance (b = 0).
+  Act 2: the subordination fixed point near a spectral edge.  The iteration
+         count grows as dist^{-0.82}; a square-root edge predicts 1/2.
+  Act 3: 1/(smallest eigenvalue gap) over the (k1, k2) plane.
+
+Run:  python3 theory/extraction_law.py      (a few seconds)
 """
 import numpy as np
 from scipy import linalg
@@ -32,10 +34,10 @@ def fit_exponent(d, c):
     return np.polyfit(np.log(d), np.log(c), 1)[0]
 
 
-# ── Act 1: cost ~ dist^{-b} to a POLE (eigenvalue) — Krylov solve ──
+# ── Act 1: cost against the distance to a pole (eigenvalue), Krylov solve ──
 def act1_pole():
     print("=" * 70)
-    print("ACT 1 — extraction near a POLE (eigenvalue): solve (A−z)x=b, Krylov cost")
+    print("ACT 1: extraction near a POLE (eigenvalue): solve (A−z)x=b, Krylov cost")
     print("=" * 70)
     N = 400
     M = rng.standard_normal((N, N)); A = (M + M.T) / 2
@@ -54,15 +56,15 @@ def act1_pole():
         print(f"   dist to pole = {d:.4f}   iterations = {cnt[0]}")
     b_exp = -fit_exponent(ds, iters)
     print(f"\n   fit: cost ~ dist^(-{b_exp:.2f})  →  b≈0: an ISOLATED pole is DEFLATABLE.")
-    print(f"   the field hands over isolated answers cheaply (Krylov kills one outlier).")
-    print(f"   the toll lives at NON-removable singularities (edges/shocks) — Act 2.\n")
+    print(f"   the count does not depend on the distance: Krylov deflates one outlier.")
+    print(f"   the distance matters at non-removable singularities (edges, shocks): Act 2.\n")
     return b_exp
 
 
-# ── Act 2: cost ~ dist^{-b} to the EDGE (branch point) — subordination ──
+# ── Act 2: cost against the distance to the edge (branch point), subordination ──
 def act2_edge():
     print("=" * 70)
-    print("ACT 2 — extraction near the EDGE (branch point): subordination cost")
+    print("ACT 2: extraction near the EDGE (branch point): subordination cost")
     print("=" * 70)
     N = 800
     a = np.linspace(-1, 1, N); sigma2 = 0.2
@@ -91,10 +93,10 @@ def act2_edge():
     return b_exp
 
 
-# ── Act 3: the law on a MANIFOLD — cost field singular on the discriminant ──
+# ── Act 3: the cost over a parameter plane, singular on the discriminant ──
 def act3_manifold():
     print("=" * 70)
-    print("ACT 3 — the law on a MANIFOLD: cost field, singular on the DISCRIMINANT")
+    print("ACT 3: the law on a MANIFOLD: cost field, singular on the DISCRIMINANT")
     print("=" * 70)
     N = 6
     R = lambda: (lambda M: (M + M.T) / 2)(rng.standard_normal((N, N)))
@@ -112,10 +114,9 @@ def act3_manifold():
     for i in range(0, len(ks), 2):
         line = "".join(chars[min(9, int(9 * g[i, j]))] for j in range(0, len(ks), 1))
         print("   " + line)
-    print("\n   the bright ridge is the DISCRIMINANT — the 1D locus where two")
-    print("   eigenvalues collide (avoided crossings / EPs).  ON it, extraction cost")
-    print("   diverges: the field's poles merge.  This ridge is the phase boundary")
-    print("   of computability = the defect locus = where freeness breaks.\n")
+    print("\n   the bright ridge is the discriminant: the 1D locus where two")
+    print("   eigenvalues collide (avoided crossings, EPs).  On it the cost")
+    print("   diverges, because two poles of the resolvent merge.\n")
 
 
 if __name__ == "__main__":
@@ -127,10 +128,8 @@ if __name__ == "__main__":
     print("=" * 70)
     print(f"   Cost(extract) ~ ε^(-a) · dist(z, Σ*)^(-b),  Σ* = the NON-removable")
     print(f"   singular set of the field (edges, branch points, shocks, continua).")
-    print(f"   isolated pole: b≈{b1:.2f} (DEFLATABLE — free);  edge: b≈{b2:.2f} (critical")
-    print(f"   slowing, ~1/2–1);  shock → critical;  structureless → extensive (Shor).")
-    print(f"   On a parameter MANIFOLD the cost is a field singular on the DISCRIMINANT")
-    print(f"   (EP/shock locus) — the phase diagram of computability.")
-    print(f"\n   The field already holds the answer; the toll to read it is the geometry")
-    print(f"   of the field's singularities.  One law — solves, spectra, disorder, P↔BQP.")
+    print(f"   isolated pole: b≈{b1:.2f} (deflatable);  edge: b≈{b2:.2f} (critical")
+    print(f"   slowing; a square-root edge predicts 1/2).")
+    print(f"   Over a parameter plane the cost is a field, singular on the discriminant")
+    print(f"   (the EP / band-merger locus).")
     print("=" * 70)

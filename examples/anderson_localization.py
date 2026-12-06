@@ -1,32 +1,27 @@
 """
-anderson_localization.py — where electrons stop conducting, matrix-free.
-==============================================================================
-THE PHYSICS.  Put a quantum particle (an electron) on a 3D lattice and add
-random on-site disorder of strength W (impurities, defects in a real crystal).
-At weak disorder the wavefunctions are EXTENDED — the electron travels, the
-material conducts.  Past a critical disorder W_c they become LOCALIZED — trapped
-in a finite region, the material becomes an insulator.  This is ANDERSON
-LOCALIZATION (Nobel 1977): a metal–insulator transition driven purely by
-disorder, with no interactions.  Finding W_c usually means diagonalizing a
-huge disordered Hamiltonian; here we never call eig.
+Anderson localization in 3D: the metal-insulator transition, matrix-free.
 
-THE ORDER PARAMETER — a DEFECT between two averages of the response.  The local
-density of states ρ_i(E) (how much spectral weight lives at site i) fluctuates
-wildly when states localize.  Compare its two averages over sites:
+The physics.  A quantum particle hops on a 3D cubic lattice with random
+on-site disorder of strength W.  At weak disorder the eigenstates are extended
+and the material conducts.  Beyond a critical disorder W_c ≈ 16.5 they are
+localized in finite regions and the material insulates.  This is Anderson
+localization: a metal-insulator transition caused by disorder alone, without
+interactions.  Locating W_c usually means diagonalizing a large disordered
+Hamiltonian; this script never calls eig.
+
+The order parameter.  The local density of states ρ_i(E), the spectral weight
+at site i, fluctuates strongly once states localize.  Compare two averages
+over sites:
       mean DOS    = arithmetic mean of ρ_i    (the usual smooth DOS)
-      typical DOS = geometric  mean of ρ_i  = exp⟨log ρ_i⟩
-      extended  ⇔  typical ≈ mean            (Λ = ∫typ/∫mean → 1)
-      localized ⇔  typical ≪ mean            (Λ → 0, log-normal LDOS)
-Localization is exactly the DEFECT between the geometric and arithmetic response
-average opening up — the same "defect" lens used throughout, here as a phase
-order parameter.
+      typical DOS = geometric mean of ρ_i = exp⟨log ρ_i⟩
+      extended   ⇔  typical ≈ mean            (Λ = ∫typ/∫mean → 1)
+      localized  ⇔  typical ≪ mean            (Λ → 0, log-normal LDOS)
 
-resona's ROLE.  The LOCAL density of states at site i is resona's response
-PROBED AT ONE SITE: run the Lanczos kernel from the unit vector e_i — the Ritz
-weights are |⟨i|ψ_n⟩|², i.e. exactly the local spectral weights.  So ρ_i is
-`resona.density` with a site probe instead of a random one.  Everything is
-matrix-free: only H·x products (sparse hopping + diagonal disorder), no matrix
-diagonalized, on L³ = 4096 sites on a laptop.
+How resona computes it.  ρ_i is the spectral measure of H seen from the unit
+vector e_i: one Lanczos run started at e_i has Ritz weights |⟨i|ψ_n⟩|², which
+are the local spectral weights.  `operator.local_density` does exactly this.
+Only products H·x are used (sparse hopping plus diagonal disorder), on
+L³ = 4096 sites.
 
 Run:  python3 examples/anderson_localization.py
 """
@@ -34,13 +29,13 @@ import sys, os, time
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import numpy as np
 from scipy import sparse
-import resona                                          # local_density = the response probed at one site
+from resona import operator
 
 rng = np.random.default_rng(5)
 
 
 def hopping_3d(L):
-    """3D cubic-lattice nearest-neighbour hopping (t=1), periodic — the 'kinetic' H."""
+    """Nearest-neighbour hopping (t=1) on a periodic 3D cubic lattice."""
     idx = lambda x, y, z: (x % L) + L * ((y % L) + L * (z % L))
     rows, cols = [], []
     for x in range(L):
@@ -53,17 +48,13 @@ def hopping_3d(L):
 
 
 def ldos_site(matvec, N, i, k, Egrid, eta):
-    """ρ_i(E) — local DOS at site i = resona's response PROBED AT e_i (matrix-free).
-
-    `resona.local_density` runs one Lanczos from the site vector e_i; its Ritz
-    weights are |⟨i|ψ_n⟩|² — exactly the local spectral density.
-    """
+    """ρ_i(E), the local DOS at site i: one Lanczos run from e_i."""
     v0 = np.zeros(N); v0[i] = 1.0
-    return resona.local_density(matvec, v0, Egrid, k=k, eta=eta)
+    return operator.local_density(matvec, v0, Egrid, k=k, eta=eta)
 
 
 def order_parameter(A0, W, L, n_sites=60, k=70, eta=0.15, nE=121):
-    """Λ(W) = (∫ typical DOS)/(∫ mean DOS) over the band.  Λ→1 extended, →0 localized."""
+    """Λ(W) = (∫ typical DOS)/(∫ mean DOS) over the band; 1 extended, 0 localized."""
     N = L ** 3
     w = W * (rng.random(N) - 0.5)                      # uniform on-site disorder [-W/2,W/2]
     matvec = lambda x: A0 @ x + w * x                  # H = hopping + disorder, matvec only
@@ -80,27 +71,27 @@ def order_parameter(A0, W, L, n_sites=60, k=70, eta=0.15, nE=121):
 
 if __name__ == "__main__":
     print("=" * 72)
-    print("ANDERSON LOCALIZATION — metal→insulator transition, matrix-free (no eig)")
+    print("Anderson localization: metal-insulator transition, matrix-free (no eig)")
     print("=" * 72)
     L = 16
     A0 = hopping_3d(L)
-    print(f"  3D cubic lattice, L={L}, N={L**3} sites.  W_c ≈ 16.5 (full localization).")
-    print(f"  LDOS = resona's response probed at each site; Λ = ∫typ/∫mean DOS.\n")
-    print(f"  {'W (disorder)':>13} {'Λ=∫typ/∫mean':>14}  conduction (█ = extended)")
+    print(f"  3D cubic lattice, L={L}, N={L**3} sites.  W_c ≈ 16.5.")
+    print(f"  LDOS from one Lanczos run per site; Λ = ∫typ/∫mean DOS.\n")
+    print(f"  {'W (disorder)':>13} {'Λ=∫typ/∫mean':>14}  bar length ∝ Λ")
     print("  " + "─" * 56)
     t0 = time.perf_counter()
     Lams = {}
     for W in (2.0, 6.0, 10.0, 14.0, 18.0, 24.0):
         Lam = order_parameter(A0, W, L)
         Lams[W] = Lam
-        tag = "metal" if Lam > 0.4 else ("crossover" if Lam > 0.2 else "INSULATOR")
+        tag = "metal" if Lam > 0.4 else ("crossover" if Lam > 0.2 else "insulator")
         print(f"  {W:>13.0f} {Lam:>14.3f}  {'█'*int(50*Lam)} {tag}")
-    print(f"\n  computed in {time.perf_counter()-t0:.1f}s, fully matrix-free (no eig).")
+    print(f"\n  computed in {time.perf_counter()-t0:.1f}s, matrix-free (no eig).")
     print(f"  Λ falls monotonically with disorder: {Lams[2.0]:.2f} → {Lams[24.0]:.2f}")
     print("\n" + "=" * 72)
-    print("  The metal→insulator transition seen as a DEFECT between the geometric and")
-    print("  arithmetic averages of the local response.  Each LDOS is resona's spectral")
-    print("  density probed at one site — same SLQ kernel, deterministic site probe — so")
-    print("  the whole order parameter is matrix-free on 4096 sites.  (Sharp mobility-")
-    print("  EDGE resolution within the band needs larger L; Λ(W) is robust at L=16.)")
+    print("  The transition appears as the gap between the geometric and arithmetic")
+    print("  averages of the local density of states.  Each LDOS is one Lanczos run")
+    print("  from a site vector, so the order parameter needs only matvecs on 4096")
+    print("  sites.  Resolving the mobility edge inside the band needs larger L;")
+    print("  Λ(W) itself is stable at L=16.")
     print("=" * 72)

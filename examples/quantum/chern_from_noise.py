@@ -1,46 +1,49 @@
 """
-AN INTEGER FROM NOISE — the Chern number read by Krylov chains.
+quantum/chern_from_noise.py
+==============================================================================
+An integer from polynomial chains: the Chern number read in real space.
 
-Topological invariants are the ultimate jaw test for a stochastic library:
-the answer is not "0.93 ± 0.05", it is an INTEGER — quantized by topology,
-indifferent to the noise in how you compute it.
+A topological invariant is a demanding test for an approximate method: the
+answer is not "0.93 ± 0.05" but an integer, fixed by topology and insensitive
+to the details of the computation.
 
-THE SETUP.  The Haldane model (honeycomb lattice, complex next-nearest
-hoppings, open boundaries — the original Chern insulator).  The local Chern
-marker (Bianco–Resta) reads the invariant from real space:
+The setup.  The Haldane model (honeycomb lattice, complex next-nearest
+hoppings, open boundaries), the original Chern insulator.  The local Chern
+marker of Bianco and Resta reads the invariant in real space:
 
-    C(r) = −(4π/A_cell) · Im ⟨r| P X̂ P Ŷ P |r⟩ ,    P = θ(μ − H),
+    C(r) = −(4π/A_cell) · Im ⟨r| P X̂ P Ŷ P |r⟩ ,    P = θ(μ − H).
 
-and the projector is the KPM engine's own move (the Jackson-damped Chebyshev
-measure behind `engine="kpm"`), inlined as a POLYNOMIAL: when one fixed
-function of H is applied thousands of times, precompute its Chebyshev
-coefficients ONCE and pay only matvecs per chain — no per-vector Lanczos
-restarts.  X̂/Ŷ are diagonal multiplications — three polynomial chains per
-site, no diagonalization, no k-space, no Berry-phase integration.
+The projector P is the operator form of the kernel polynomial method (the
+Jackson-damped Chebyshev measure behind engine="kpm"), written out as a
+polynomial: when one fixed function of H is applied thousands of times, its
+Chebyshev coefficients are computed once and each chain costs only matvecs,
+with no per-vector Lanczos restarts.  X̂ and Ŷ are diagonal multiplications,
+so the marker takes three polynomial chains per site, with no diagonalization,
+no k-space and no Berry-phase integration.
 
-WHAT PRINTS BELOW (all measured live):
-  • trivial phase (large staggered mass):  C = +0.000  — exactly zero;
-  • the two topological phases (φ = ±π/2): C = ∓0.93 at L=12, converging to
-    the integer with lattice size — measured 0.93 → 0.97 → 0.985 at
-    L = 12 → 16 → 20 (reproduce with --sweep);
-  • the deviation from the integer is a FINITE-SIZE effect (the open-boundary
-    edge states pinch the gap to ~0.04, which both the step polynomial and
-    the marker's locality feel) — it shrinks with L, the hallmark of a
+What the script prints (all computed at run time):
+  • the trivial phase (large staggered mass): C = +0.000, zero to four digits;
+  • the two topological phases (φ = ±π/2): C = ∓0.93 at L=12, approaching
+    the integer as the lattice grows: 0.93 → 0.97 → 0.985 at L = 12 → 16 → 20
+    (reproduce with --sweep);
+  • the deviation from the integer is a finite-size effect: the open-boundary
+    edge states narrow the gap to about 0.04, which both the step polynomial
+    and the locality of the marker feel.  It shrinks with L, as expected for a
     topological quantity.
 
-HONEST LIMITS.  The projector is a polynomial approximation of a step
-through a small gap: the degree must grow as the gap closes (degree=500 at
-L=12); the marker is exactly quantized only in the bulk/thermodynamic limit
-— we REPORT the finite-size value, not a rounded integer.
+Limits.  The projector is a polynomial approximation of a step across a small
+gap, so the degree must grow as the gap closes (degree 500 at L=12).  The
+marker is exactly quantized only in the bulk, thermodynamic limit; we report
+the finite-size value, not a rounded integer.
 
-ENGINE NOTE (the EPIC3 retrofit, measured): the first version of this stand
-used `resona.apply(H, step, v, k=160)` — a fresh Krylov factorization per
-chain.  Correct, but it re-derives the same step polynomial for every
-vector.  The precomputed Chebyshev projector below reads the SAME marker
-7× faster at L=12 (1 s vs 7 s) and buys L=20: C = +0.985.
+Design note.  resona.apply(H, step, v, k=160) gives the same marker, but it
+builds a fresh Krylov factorization for every chain and so recomputes the same
+step polynomial for every vector.  The precomputed Chebyshev projector below
+reads the same marker about 7× faster at L=12 (1 s against 7 s), which makes
+L=20 affordable: C = +0.985.
 
-Run:  python3 examples/quantum/chern_from_noise.py          (~5 s)
-      python3 examples/quantum/chern_from_noise.py --sweep  (adds L-convergence, ~15 s)
+Run:  python3 examples/quantum/chern_from_noise.py          (about 15 s)
+      python3 examples/quantum/chern_from_noise.py --sweep  (adds the L-convergence)
 """
 import sys, os, time
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -83,10 +86,10 @@ def haldane(L, t1=1.0, t2=T2, phi=np.pi / 2, m=0.0):
 def cheb_projector(H, degree):
     """P = θ(−H) as a Jackson-damped Chebyshev polynomial of degree `degree`.
 
-    The KPM measure as an OPERATOR: coefficients of the indicator 1_{λ<0}
+    The KPM measure as an operator: coefficients of the indicator 1_{λ<0}
     computed once (closed form), Jackson-damped against Gibbs ringing, then
     every application is `degree` matvecs through the three-term recurrence.
-    Interval from the Gershgorin bound — no eigensolve anywhere.
+    The interval comes from the Gershgorin bound; no eigensolver is used.
     """
     scale = float(np.abs(H).sum(axis=1).max()) * 1.001   # Gershgorin: |λ| ≤ scale
     th1, th2 = np.pi / 2, np.pi                          # λ/scale ∈ [−1,0] ⇔ θ ∈ [π/2,π]
@@ -126,12 +129,12 @@ def central_orbitals(idx, L):
 
 if __name__ == "__main__":
     print("=" * 74)
-    print("AN INTEGER FROM NOISE — the Chern marker via three Chebyshev chains/site")
+    print("The Chern marker from three Chebyshev projector chains per site")
     print("=" * 74)
     L = 12
     m_triv = T2 * 3 * np.sqrt(3) * 1.5
     print(f"\n  Haldane model, open {L}x{L} lattice (N={2 * L * L}), marker at the bulk")
-    print(f"  centre; P = θ(−H) is a degree-500 Jackson/Chebyshev polynomial —")
+    print(f"  centre; P = θ(−H) is a degree-500 Jackson/Chebyshev polynomial,")
     print(f"  the KPM measure as an operator, coefficients computed once.\n")
     print(f"    {'phase':>34} {'marker C':>10} {'expected':>9}")
     for name, phi, m, exp_C in [
@@ -143,8 +146,8 @@ if __name__ == "__main__":
         C = chern_marker(H, X, Y, central_orbitals(idx, L))
         print(f"    {name:>34} {C:+10.4f} {exp_C:>9}   [{time.perf_counter()-t0:.0f}s]")
     print(f"\n    (sign convention: marker = −C of the band below μ; ±0.93 at L=12 is")
-    print(f"     the finite-size value — see the sweep — while the trivial phase is")
-    print(f"     EXACTLY zero: topology does not do 'almost'.)")
+    print(f"     the finite-size value (see --sweep), while the trivial phase is")
+    print(f"     zero to four digits.)")
 
     if "--sweep" in sys.argv:
         print(f"\n  convergence to the integer (topological phase, φ=+π/2):")
@@ -154,12 +157,12 @@ if __name__ == "__main__":
             C = chern_marker(H, X, Y, central_orbitals(idx, Ls), degree=deg)
             print(f"    L={Ls:2d} (N={2*Ls*Ls:4d}): C = {C:+.4f}   [{time.perf_counter()-t0:.0f}s]")
         print(f"    → 0.93 → 0.97 → 0.985: the marker walks to the integer as the")
-        print(f"      bulk grows — the topology was never in doubt, only the boundary.")
+        print(f"      bulk grows; the deficit comes from the boundary.")
 
     print("\n" + "=" * 74)
-    print("  A topological INTEGER, read by Chebyshev projector chains from real")
-    print("  space — no diagonalization, no k-space, no Berry curvature integral.")
+    print("  A topological integer, read by Chebyshev projector chains in real")
+    print("  space: no diagonalization, no k-space, no Berry curvature integral.")
     print("  The trivial phase lands on 0 to four digits; the topological phases")
-    print("  land on ∓1 up to a finite-size deficit that dies with L (0.985 at")
-    print("  L=20).  Noise in, topology out.")
+    print("  land on ∓1 up to a finite-size deficit that shrinks with L (0.985 at")
+    print("  L=20, see --sweep).")
     print("=" * 74)

@@ -1,41 +1,36 @@
 """
 quantum/many_body_spectrum.py
 ==============================================================================
-THE WHOLE SPECTRUM OF A QUANTUM MANY-BODY HAMILTONIAN FROM TWO NUMBERS — no eigh.
+The spectrum of a many-body Hamiltonian from its support and two moments.
 
-THE PROBLEM.  A system of n qubits lives in a Hilbert space of dimension
-D = 2ⁿ.  Diagonalizing its Hamiltonian H (the textbook way to get its energy
-levels) costs O(D³) = O(8ⁿ) — it doubles in cost three times over with every
-qubit and is hopeless past n≈14.  This O(8ⁿ) wall is exactly what "you need a
-quantum computer" is usually pointing at.
+The problem.  n qubits live in a Hilbert space of dimension D = 2^n.  Full
+diagonalization of the Hamiltonian costs O(D^3) = O(8^n) and is out of reach
+beyond n of about 14.
 
-WHAT WE DO INSTEAD.  We never form or diagonalize H.  We `resona.of(H)` — ring
-the operator with a few random probe vectors (stochastic Lanczos quadrature) —
-and read off only:
-      E₀, E_max  = extreme()         the spectral SUPPORT  (cheap Lanczos)
-      μ₁ = Tr(H)/D = moment(1)/D     the 1st spectral moment (Hutchinson)
-      μ₂ = Tr(H²)/D = moment(2)/D    the 2nd spectral moment
-Three numbers, all matrix-free, at O(probes·k·D) cost — i.e. O(D), one factor of
-D below dense eig (O(D²)) and TWO below diagonalization (O(D³)).
+What we do instead.  H is never diagonalized.  resona.probe(matvec, D) runs
+stochastic Lanczos quadrature with a few random probe vectors, and we read
+three quantities from the resulting HermitianSpectrum:
 
-WHY THREE NUMBERS ARE ENOUGH (this is the real content).  H = Σ local terms.
-The density of its eigenvalues is the distribution of a sum of many weakly-
-dependent local contributions, so a central-limit effect makes that density
-SMOOTH and nearly determined by its first two moments on its bounded support
-[E₀, E_max].  The maximum-entropy density with a prescribed mean, variance and
-finite support is a BETA distribution.  So:
+      E_0, E_max  = extreme()         the spectral support (Lanczos)
+      mu_1 = Tr(H)/D   = moment(1)/D  the first spectral moment
+      mu_2 = Tr(H^2)/D = moment(2)/D  the second spectral moment
 
-      λ_j  ≈  E₀ + (E_max − E₀) · Beta⁻¹( (j+½)/D ; a, b )
+All three are matrix-free and cost O(probes * k * D) operations.
 
-with (a, b) fixed by (μ₁, μ₂).  The inverse-CDF (ppf) hands back ALL D levels in
-O(D) — the entire spectrum reconstructed from support + two moments.  This is the
-"defect/response" philosophy: the answer pre-exists in the operator's response;
-we harvest the few invariants that pin it down instead of solving for every level.
+Why this is enough here.  H is a sum of local terms, so its level density is
+the distribution of a sum of many weakly dependent contributions.  It is smooth
+and close to the maximum-entropy density with the given mean, variance and
+bounded support, which is a Beta distribution:
 
-MODEL.  The transverse-field Ising chain H(h) = −Σ ZᵢZᵢ₊₁ − h Σ Xᵢ — the canonical
-quantum many-body / quantum-phase-transition Hamiltonian.  It is REAL symmetric,
-so resona's real Lanczos applies directly; it is also genuinely sparse (n·2ⁿ
-nonzeros), so the matvec is O(n·D), never O(D²).
+      lambda_j  ~  E_0 + (E_max - E_0) * BetaPPF((j + 1/2)/D; a, b)
+
+with (a, b) fixed by (mu_1, mu_2).  rmt.beta_levels evaluates this inverse CDF
+and returns all D levels in O(D).  The result is an approximation (a few per
+cent mean absolute error, printed below), not an exact spectrum.
+
+Model.  The transverse-field Ising chain H(h) = -sum Z_i Z_{i+1} - h sum X_i at
+the critical point h = 1.  It is real symmetric and sparse (n * 2^n nonzeros),
+so one matvec costs O(n * D).
 
 Run:  python3 examples/quantum/many_body_spectrum.py
 """
@@ -44,20 +39,20 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 import numpy as np
 from scipy import sparse as sp
 import resona
-from resona import beta as resona_beta  # library primitive: replaces local beta_spectrum
+from resona import rmt
 
 
 def build_tfim(n, h):
-    """Sparse TFIM  H = −Σ ZᵢZᵢ₊₁ − h Σ Xᵢ  (periodic), real symmetric, D=2ⁿ."""
+    """Sparse TFIM  H = -sum Z_i Z_{i+1} - h sum X_i  (periodic), real symmetric, D = 2^n."""
     D = 1 << n
     states = np.arange(D, dtype=np.int64)
-    diag = np.zeros(D)                                     # −Σ ZᵢZᵢ₊₁  (diagonal)
+    diag = np.zeros(D)                                     # -sum Z_i Z_{i+1}  (diagonal)
     for i in range(n):
         j = (i + 1) % n
         zi = 1 - 2 * ((states >> i) & 1)
         zj = 1 - 2 * ((states >> j) & 1)
         diag -= zi * zj
-    rows = np.repeat(states, n)                            # −h Σ Xᵢ  (single bit-flips)
+    rows = np.tile(states, n)                              # -h sum X_i  (single bit flips)
     cols = np.concatenate([states ^ (1 << i) for i in range(n)])
     Hx = sp.coo_matrix((-np.ones(D * n), (rows, cols)), shape=(D, D)).tocsr()
     return (sp.diags(diag) + h * Hx).tocsr()
@@ -65,38 +60,37 @@ def build_tfim(n, h):
 
 if __name__ == "__main__":
     print("=" * 74)
-    print("QUANTUM MANY-BODY SPECTRUM from support + 2 moments — matrix-free, no eigh")
+    print("Many-body spectrum from support and two moments (matrix-free, no eigh)")
     print("=" * 74)
-    print("  TFIM  H = −Σ ZZ − h Σ X  at the critical point h=1.  resona reads")
-    print("  E₀,E_max = extreme(),  μ₁,μ₂ = moment(1,2)/D.  Beta closes the spectrum.\n")
-    print(f"  {'n':>3} {'D=2ⁿ':>7} {'eigh ms':>9} {'resona ms':>10} {'speedup':>8}"
+    print("  TFIM  H = -sum ZZ - h sum X  at the critical point h=1.  resona reads")
+    print("  E_0, E_max = extreme() and mu_1, mu_2 = moment(1,2)/D; a Beta law gives the levels.\n")
+    print(f"  {'n':>3} {'D=2^n':>7} {'eigh ms':>9} {'resona ms':>10} {'speedup':>8}"
           f" {'MAE %':>7} {'(a,b)':>14}")
-    print("  " + "─" * 64)
+    print("  " + "-" * 64)
     for n in range(4, 13):
         H = build_tfim(n, h=1.0)
         D = H.shape[0]
         matvec = lambda v: H @ v
 
         t0 = time.perf_counter()
-        exact = np.sort(np.linalg.eigvalsh(H.toarray()))   # ground truth O(D³)
+        exact = np.sort(np.linalg.eigvalsh(H.toarray()))   # ground truth, O(D^3)
         t_eigh = time.perf_counter() - t0
 
         t1 = time.perf_counter()
-        s = resona.of(matvec, D, k=min(80, D - 2), probes=8)
+        s = resona.probe(matvec, D, krylov_dim=min(80, D - 2), probes=8)
         E0, Emax = s.extreme()
         mu1, mu2 = s.moment(1) / D, s.moment(2) / D         # per-dimension moments
-        approx, (a, b) = resona_beta.beta_spectrum(E0, Emax, mu1, mu2, D, return_params=True)
+        approx, (a, b) = rmt.beta_levels(E0, Emax, mu1, mu2, D, return_params=True)
         t_res = time.perf_counter() - t1
 
         mae = 100 * np.mean(np.abs(exact - approx)) / (Emax - E0)
         print(f"  {n:>3} {D:>7} {t_eigh*1e3:>8.2f} {t_res*1e3:>9.2f}"
-              f" {t_eigh/max(t_res,1e-9):>7.0f}× {mae:>6.2f}% {f'({a:.1f},{b:.1f})':>14}")
+              f" {t_eigh/max(t_res,1e-9):>7.0f}x {mae:>6.2f}% {f'({a:.1f},{b:.1f})':>14}")
 
     print("\n" + "=" * 74)
-    print("  WHY IT WORKS: H is a sum of local terms ⇒ its level density is smooth")
-    print("  (central-limit) and, on a bounded support, the maximum-entropy density")
-    print("  fixed by two moments is Beta.  resona harvests the support + two moments")
-    print("  matrix-free in O(D); the inverse-CDF unfolds all 2ⁿ levels.  eig is O(D³)")
-    print("  — the O(8ⁿ) wall people invoke to justify a quantum computer; here the")
-    print("  spectrum was never an 8ⁿ object, only a 3-number one.")
+    print("  H is a sum of local terms, so its level density is smooth; on a bounded")
+    print("  support the maximum-entropy density with two given moments is a Beta law.")
+    print("  The support and the two moments cost O(D) matvec work; the inverse CDF")
+    print("  returns all 2^n levels.  Dense eigh costs O(D^3).  Timings depend on the")
+    print("  machine; the speedup grows with D, and the closure error stays at a few per cent.")
     print("=" * 74)

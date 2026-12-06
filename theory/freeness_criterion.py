@@ -1,21 +1,18 @@
-"""
-response_algebra/freeness_criterion.py
-=============================================================================
-THE NON-CLOSABLE RESIDUE == THE FREENESS DEFECT == MIXED FREE CUMULANTS.
-Turns the honest boundary into a theorem (Voiculescu / Speicher).
+"""freeness_criterion.py: alternating centred moments as the freeness defect.
 
-Freeness (definition): A, B are free  ⟺  φ(Ẋ₁ Ẏ₁ Ẋ₂ Ẏ₂ …) = 0  for every
-ALTERNATING product of CENTERED elements Ẋ=p(A)-φ(p(A)), Ẏ=q(B)-φ(q(B)).
-Equivalently: all MIXED free cumulants vanish (Speicher).
+Definition (Voiculescu).  A and B are free if and only if
+tau(X_1 Y_1 X_2 Y_2 ...) = 0 for every alternating product of centred elements
+X = p(A) - tau(p(A)), Y = q(B) - tau(q(B)).  Equivalently, all mixed free
+cumulants vanish (Speicher).
 
-So the obstruction to closure is EXACTLY the magnitude of these alternating
-centered moments — the freeness defect, computable and zero iff free.
+The size of these alternating centred moments is therefore a computable
+measure of how far a pair is from free, and it is zero exactly for free pairs.
 
-We verify:
-  FREE pair  (B = Q·A²·Qᵀ, Haar): alternating centered moments ≈ 0 (O(1/√N)).
-  NON-free   (B = A², shared basis): they are large — the residue, made visible.
+The script compares, at N = 2000:
+  a free pair (B = Q A^2 Q^T with Haar Q): moments of order N^{-1/2};
+  a non-free pair (B = A^2, shared eigenbasis): moments of order one.
 
-Run:  python3 response_algebra/freeness_criterion.py
+Run:  python3 theory/freeness_criterion.py      (under 1 min)
 """
 import sys, os
 sys.path.insert(0, os.path.dirname(__file__))
@@ -55,7 +52,7 @@ if __name__ == "__main__":
     print("FREENESS DEFECT = alternating centered moments = the non-closable residue")
     print("=" * 72)
     print(f"  N={N}.  A and B=A² ;  free pair rotates B by Haar Q.")
-    print(f"  φ(Ȧ Ḃ Ȧ Ḃ …) — must vanish for a FREE pair (Voiculescu/Speicher).\n")
+    print(f"  φ(Ȧ Ḃ Ȧ Ḃ …): must vanish for a FREE pair (Voiculescu/Speicher).\n")
     print(f"  {'word length L':>14} {'FREE  |φ|':>14} {'NON-free  |φ|':>16}")
     df, dn = 0.0, 0.0
     for L in range(2, 7):
@@ -64,13 +61,13 @@ if __name__ == "__main__":
         df, dn = max(df, f), max(dn, n)
         print(f"  {L:>14} {f:>14.2e} {n:>16.2e}")
     print(f"\n  FREE: all alternating centered moments ≈ 0 (worst {df:.1e}, the O(1/√N) floor)")
-    print(f"  NON-free: large (worst {dn:.1e}) — the freeness defect, made a number.")
+    print(f"  NON-free: large (worst {dn:.1e}): the freeness defect, made a number.")
     print(f"  ratio non-free/free = {dn/df:.0f}×")
     print("\n" + "=" * 72)
     print("THEOREM (boundary → theorem)")
     print("=" * 72)
-    print("  Closure of the response algebra under composition is EXACT ⟺ the operators")
-    print("  are FREE ⟺ all mixed free cumulants (= alternating centered moments) vanish.")
-    print("  The non-closable residue is not vague — it IS the freeness defect, computable")
-    print("  and zero exactly when composition closes.  (Speicher's vanishing criterion.)")
+    print("  The spectra of A and B determine those of their sums and products exactly")
+    print("  when A and B are free, i.e. when all mixed free cumulants (equivalently the")
+    print("  alternating centred moments) vanish.  The residue is the freeness defect,")
+    print("  computable and zero exactly for free pairs (Speicher's vanishing criterion).")
     print("=" * 72)

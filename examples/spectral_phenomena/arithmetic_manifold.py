@@ -1,32 +1,22 @@
 """
-ARITHMETIC MANIFOLD — spectral invariants cluster elementary operations.
+arithmetic_manifold.py: do spectral invariants group elementary operations into families?
 
-WHAT:  12 elementary bit/arithmetic operations (+, min, max, &, |, ^, ~&,
-       <<1, >>1, >, =, ⊕1) are each turned into an operator matrix A (rows=
-       output states, cols=input states |a⟩⊗|b⟩ for 3-bit integers a,b∈{0..7}).
-       Their spectral response invariants — moments and effective_rank via
-       resona.of — are used as feature vectors.  K-means (k=4) and pairwise
-       distances show whether the operations cluster into the expected families
-       Boolean / Arithmetic / Shift / Relational WITHOUT supervision.
+Twelve elementary bit and arithmetic operations (+, min, max, &, |, ^, ~&,
+parity, <<1, >>1, >, =) on 3-bit integers are each written as an operator
+matrix A (rows: output states, columns: input states |a⟩⊗|b⟩, a, b ∈ {0..7}).
+`resona.probe` reads the spectrum of the Gram matrix AᵀA (symmetric, so
+non-square operators are handled) and six numbers form each operation's
+fingerprint: effective rank, extreme eigenvalues and the first three moments.
+k-means (k = 4) and pairwise distances then test whether the operations fall
+into the families Boolean / Arithmetic / Shift / Relational without labels.
 
-WHY:   In the FA program, the "arithmetic manifold" experiment claims that a
-       trained God Operator Φ spontaneously separates arithmetic primitives
-       into natural clusters.  Here we replace Φ with resona's universal
-       spectral probe (no training required) and ask: do the INTRINSIC spectral
-       invariants of the operator matrices already encode the functional families?
+Part 2 adds the free cumulants κ₁..κ₄ of the same probed spectra
+(`free.cumulants(s, 4, on='probe')`, no extra matvecs) and clusters again.
 
-RESONA's role:  resona.of(matvec, N, k, probes) extracts Ritz nodes and
-       weights from A^T A (non-square operators promoted via A^T A, symmetric)
-       → moments Tr((AᵀA)^p), effective_rank, extreme singular values.
-       These 6 numbers form each operator's "spectral fingerprint".
-       ACT 2 enriches it with the free cumulants κ₁..κ₄ (s.cumulants — the
-       canonical additive coordinates of free probability), read from the SAME
-       Spectral objects at zero extra matvec cost, and re-clusters.
-
-Honest caveat:  Clustering 12 points with 6 features is not a rigorous ML
-       result — it is an exploratory demonstration.  We report silhouette
-       score and the actual cluster membership; the user should judge whether
-       the grouping is meaningful.
+Result and limitation: this is an exploratory experiment with 12 points.  The
+clusters are compact (silhouette 0.40, and 0.61 with the cumulants), but they
+match the expected families only 50% of the time.  The spectral invariants
+capture part of the structure, not the family labels.
 
 Run:   python3 examples/spectral_phenomena/arithmetic_manifold.py
 """
@@ -34,8 +24,9 @@ import sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../.."))
 import numpy as np
 import resona
+from resona import free
 
-# ── build 12 elementary operation matrices ───────────────────────────────────
+# build the 12 elementary operation matrices
 # 3-bit integers: a, b ∈ {0..7}.  Input state: index a*M + b (M=8).
 # Output state: index = f(a,b) % M (or clamped to output dimension).
 
@@ -53,7 +44,7 @@ def bitop(func, out_dim=M):
 
 ops = {}
 
-# ── Arithmetic ──
+# arithmetic
 A_add = np.zeros((2 * M - 1, M * M))   # sum can be 0..14
 for a in range(M):
     for b in range(M):
@@ -72,18 +63,18 @@ for a in range(M):
         A_max[max(a, b), a * M + b] = 1.0
 ops['max'] = A_max
 
-# ── Boolean ──
+# Boolean
 ops['&']  = bitop(lambda a, b: a & b)
 ops['|']  = bitop(lambda a, b: a | b)
 ops['^']  = bitop(lambda a, b: a ^ b)
 ops['~&'] = bitop(lambda a, b: (~a) & b)
-ops['xp1'] = bitop(lambda a, b: (a ^ b) & 1)   # parity (renamed for ASCII compat)
+ops['xp1'] = bitop(lambda a, b: (a ^ b) & 1)   # parity
 
-# ── Shifts ──
+# shifts
 ops['<<1'] = bitop(lambda a, b: (a << 1) & 7)
 ops['>>1'] = bitop(lambda a, b: a >> 1)
 
-# ── Relational ──
+# relational
 A_gt = np.zeros((2, M * M))
 for a in range(M):
     for b in range(M):
@@ -97,16 +88,15 @@ for a in range(M):
 ops['='] = A_eq
 
 
-# ── extract spectral fingerprint via resona ──────────────────────────────────
+# spectral fingerprint
 
 def spectral_fingerprint(A, k=20, probes=12):
     """
-    Spectral invariants of A via resona.of on the Gram matrix AᵀA.
+    Spectral invariants of A from resona.probe on the Gram matrix AᵀA.
     Returns (base, kappa):
-      base  — 6 features [eff_rank, lam_min, lam_max, m1, m2, m3];
-      kappa — 4 free cumulants κ₁..κ₄ of the same spectrum (s.cumulants),
-              the canonical coordinates of free probability (one extra
-              readout of the SAME Spectral object — no extra matvecs).
+      base   6 features [eff_rank, lam_min, lam_max, m1, m2, m3];
+      kappa  4 free cumulants κ₁..κ₄ of the same probed spectrum
+             (read from the same object, no extra matvecs).
     A can be non-square.
     """
     n = A.shape[1]   # input dimension
@@ -115,14 +105,14 @@ def spectral_fingerprint(A, k=20, probes=12):
     def mv(v):
         return ATA @ v
 
-    s = resona.of(mv, n, k=min(k, n - 1), probes=probes)
+    s = resona.probe(mv, n, krylov_dim=min(k, n - 1), probes=probes)
     lam_min, lam_max = s.extreme()
     er = s.effective_rank()
     m1 = s.moment(1)
     m2 = s.moment(2)
     m3 = s.moment(3)
     base = np.array([er, lam_min, lam_max, m1, m2, m3])
-    kappa = np.asarray(s.cumulants(4))
+    kappa = np.asarray(free.cumulants(s, 4, on="probe"))
     return base, kappa
 
 
@@ -197,7 +187,7 @@ labels_k4 = kmeans(X_norm, k=4)
 sil_k4 = silhouette(X_norm, labels_k4)
 
 
-# ── ground-truth grouping (expected by the FA hypothesis) ───────────────────
+# expected grouping
 EXPECTED = {
     'Boolean':    {'&', '|', '^', '~&', 'xp1'},
     'Arithmetic': {'+', 'min', 'max'},
@@ -228,10 +218,9 @@ def label_accuracy(pred, true):
 acc = label_accuracy(labels_k4, expected_labels)
 
 
-# ── ACT 2: enriched fingerprint — append the free cumulants κ₁..κ₄ ──────────
-# s.cumulants() gives the coordinates in which spectra ADD under free
-# convolution — a sharper shape descriptor than raw moments.  Same Spectral
-# objects, 4 extra numbers per operator, no extra matvecs.
+# Part 2: enriched fingerprint with the free cumulants κ₁..κ₄ (the coordinates
+# in which spectra add under free convolution).  Same probed spectra, 4 extra
+# numbers per operator, no extra matvecs.
 X_rich = np.array([np.concatenate([fingerprints[n], cumulant_fp[n]]) for n in names])  # 12 × 10
 X_rich_norm = (X_rich - X_rich.mean(axis=0)) / (X_rich.std(axis=0) + 1e-12)
 
@@ -245,10 +234,10 @@ for i in range(n_ops):
         D_rich[i, j] = np.linalg.norm(X_rich_norm[i] - X_rich_norm[j])
 
 
-# ── main report ───────────────────────────────────────────────────────────────
+# report
 if __name__ == "__main__":
     print("=" * 72)
-    print("  ARITHMETIC MANIFOLD — spectral invariants cluster elementary ops")
+    print("  Arithmetic manifold: do spectral invariants group elementary operations?")
     print("=" * 72)
     print(f"\n  {n_ops} operators  (M=8 → input dim {M*M}, spectral fingerprint dim 6)")
     print(f"  Features: effective_rank, λ_min, λ_max, Tr(AᵀA), Tr((AᵀA)²), Tr((AᵀA)³)")
@@ -289,9 +278,9 @@ if __name__ == "__main__":
     sep = np.mean(inter) / max(np.mean(intra), 1e-12)
     print(f"    Separation ratio (inter/intra mean): {sep:.2f}x")
 
-    # ── ACT 2 report: free-cumulant-enriched fingerprint ────────────────────
-    print(f"\n  ACT 2 — enriched fingerprint: base 6 features + free cumulants κ₁..κ₄")
-    print(f"  (s.cumulants(4): coordinates in which spectra ADD under free convolution)")
+    # Part 2 report
+    print(f"\n  Part 2. Enriched fingerprint: the 6 base features plus free cumulants κ₁..κ₄")
+    print(f"  (free.cumulants(s, 4, on='probe'): the coordinates in which spectra add under ⊞)")
     print(f"\n  {'Op':>6s}  {'κ₁':>9s}  {'κ₂':>10s}  {'κ₃':>11s}  {'κ₄':>12s}  {'cluster':>8s}")
     print(f"  {'-'*6}  {'-'*9}  {'-'*10}  {'-'*11}  {'-'*12}  {'-'*8}")
     for i, name in enumerate(names):
@@ -318,16 +307,17 @@ if __name__ == "__main__":
 
     print("\n" + "=" * 72)
     print(f"  Silhouette {sil_k4:.2f}, best-perm accuracy {acc*100:.0f}%.")
-    print(f"  Spectral invariants from resona.of (no training, no labels)")
+    print(f"  Spectral invariants from resona.probe (no training, no labels)")
     print(f"  separate the 12 operations with inter/intra distance ratio {sep:.1f}x.")
     if sil_k4 > 0.3:
-        print(f"  The clustering is MEANINGFUL (silhouette > 0.3).")
+        print(f"  The clusters are compact (silhouette > 0.3), but they match the expected")
+        print(f"  families only {acc*100:.0f}% of the time.")
     elif sil_k4 > 0.0:
-        print(f"  The clustering is WEAK (silhouette 0–0.3): partial structure visible.")
+        print(f"  The clustering is weak (silhouette 0 to 0.3): partial structure only.")
     else:
-        print(f"  The clustering is POOR (silhouette ≤ 0): spectral moments alone")
-        print(f"  do not separate these operators — richer features needed.")
-    print(f"  Adding free cumulants κ₁..κ₄ (s.cumulants) sharpens the geometry:")
+        print(f"  The clustering is poor (silhouette ≤ 0): spectral moments alone")
+        print(f"  do not separate these operators; richer features are needed.")
+    print(f"  Adding the free cumulants κ₁..κ₄ makes the clusters tighter:")
     print(f"  silhouette {sil_k4:.2f} → {sil_rich:.2f}, separation {sep:.2f}x → {sep_rich:.2f}x,")
-    print(f"  accuracy unchanged at {acc_rich*100:.0f}% — tighter clusters, same family map.")
+    print(f"  but the accuracy against the families stays at {acc_rich*100:.0f}%.")
     print("=" * 72)

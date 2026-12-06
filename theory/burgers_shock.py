@@ -1,22 +1,23 @@
-"""
-resolvent_algebra/burgers_shock.py
-=============================================================================
-THE DEFECT IS A SHOCK.  Free convolution = a heat flow whose PDE is the complex
-inviscid Burgers equation; its SHOCKS are the spectral edges = the defect.
+"""burgers_shock.py: free convolution with a semicircle as a Burgers flow.
 
-Adding free semicircle of variance t to μ₀ evolves the Cauchy transform G(t,z)
-by  ∂_t G + G ∂_z G = 0  (complex Burgers / Hopf), solved implicitly by the
-subordination  G_t(z) = G₀(z − t·G_t(z)).  Characteristics z(t)=x₀+t·G₀(x₀) are
-straight lines; where they CROSS a shock forms — that is the spectral edge,
-where the DOS support boundary / a band merger appears.
+Adding a free semicircular element of variance t to a measure mu_0 evolves its
+Cauchy transform G(t, z) by the complex inviscid Burgers (Hopf) equation
 
-Demo: μ₀ = ½δ₋₁ + ½δ₊₁ (a gap at 0).  As t grows, the gap CLOSES at a critical
-t_c — a band-merger PHASE TRANSITION = a Burgers shock collision.
-Analytic shock time at x=0:  t_c = −1/G₀'(0).  For two atoms G₀'(0)=−1 ⇒ t_c=1.
+    d_t G + G d_z G = 0,
 
-This closes the loop to defect_calculus: the DEFECT is literally a PDE SHOCK.
+solved implicitly by subordination, G_t(z) = G_0(z - t G_t(z)).  The
+characteristics z(t) = x_0 + t G_0(x_0) are straight lines.  Where they cross,
+a shock forms; on the real axis this is an edge of the support of the density.
 
-Run:  python3 resolvent_algebra/burgers_shock.py
+Example: mu_0 = (delta_{-1} + delta_{+1})/2, with a gap at 0.  The gap closes at
+the time where the characteristics through x = 0 meet:
+t_c = -1/G_0'(0) = 1, since G_0'(0) = -1 for these two atoms.
+
+The density at x = 0 is read with a broadening eta = 1e-3, so the label
+"OPEN"/"CLOSED" (threshold 1e-3 on the density) switches slightly before t_c;
+the density itself stays below 2e-3 up to t = 0.8 and rises sharply near t = 1.
+
+Run:  python3 theory/burgers_shock.py      (under 1 s)
 """
 import numpy as np
 
@@ -41,7 +42,7 @@ def dos(x, t, eta=1e-3):
 
 if __name__ == "__main__":
     print("=" * 72)
-    print("THE DEFECT IS A SHOCK — free heat flow = complex Burgers; edges = shocks")
+    print("THE DEFECT IS A SHOCK: free heat flow = complex Burgers; edges = shocks")
     print("=" * 72)
     Gp0 = -0.5 / (0 - 1) ** 2 - 0.5 / (0 + 1) ** 2  # G₀'(0)
     t_c = -1.0 / Gp0
@@ -61,10 +62,9 @@ if __name__ == "__main__":
         print(f"    t={t}:  |{prof}|")
 
     print("\n" + "=" * 72)
-    print(f"  The gap CLOSES at t_c={t_c:.2f} — a band-merger phase transition = the")
-    print(f"  collision of two Burgers shocks (characteristics crossing at x=0).")
-    print(f"  Free convolution is a HEAT FLOW; the spectral EDGE is its SHOCK; the SHOCK")
-    print(f"  is the DEFECT.  This is the same critical point where the subordination map")
-    print(f"  loses contraction (subordination_chaos) — and it is literally a PDE shock,")
-    print(f"  closing the loop to defect_calculus, where the journey began.")
+    print(f"  The gap closes at t_c={t_c:.2f}: a band merger, where two Burgers shocks")
+    print(f"  collide (characteristics crossing at x=0).  Free convolution with a")
+    print(f"  semicircle is a heat flow, and the spectral edge is its shock.  The same")
+    print(f"  point is where the subordination map loses contraction")
+    print(f"  (subordination_chaos.py).")
     print("=" * 72)

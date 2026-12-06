@@ -1,134 +1,96 @@
-# resona — how-to (the cookbook)
+# Documentation Index (`resona 6.0.0`)
 
-**First time here?** Take **[the tour](tour.md)** — ten stops, plain words
-first, the math second, from "what is a matvec" to synthesizing operators.
+`resona` studies linear operators, random matrices, and nonlinear dynamics through spectral measures and Krylov subspaces. In almost every forward problem you never need to store a dense matrix: a function `v -> A v` (a `matvec`), a sparse matrix, or a `scipy.sparse.linalg.LinearOperator` is enough.
 
-**Or enter through your door** — half a page each, your first five tasks
-mapped to five calls:
-[quants & statisticians](personas/quant.md) ·
-[physicists](personas/physicist.md) ·
-[ML people](personas/ml.md) ·
-[dynamics & data](personas/dynamics.md) ·
-[numerical analysts](personas/numerical-analyst.md)
+If you are new to the library, start with the **[guided tour](tour.md)**, which walks through all seven subsystems (`operator`, `free`, `rmt`, `algebra`, `dynamics`, `defect`, and `solve`) in eight runnable stops.
 
-Task-oriented guides: **find your task in the table, copy the recipe, follow the
-guide, read the full example.**  The root **[`COOKBOOK.md`](../COOKBOOK.md)**
-has the task → primitive → snippet recipes with measured numbers and
-limits, including one per 4.0 instrument.  Every recipe is matrix-free unless noted — you
-supply a `matvec` (a function `v → A·v`), never a matrix.
+If you already know your domain problem, open the short entry guide written for your field:
+- **[Machine learning](personas/ml.md):** Hessian spectra, Gaussian-process log-determinants, singular-value shrinkage, and certified polar factors.
+- **[Quantitative finance and statistics](personas/quant.md):** Marchenko-Pastur spike detection and rotation-invariant covariance or precision cleaning.
+- **[Physics](personas/physicist.md):** many-body densities of states, typicality thermodynamics, localization, and level statistics.
+- **[Dynamical systems](personas/dynamics.md):** affine Koopman operators, modulus-phase reduced-order models, and Carleman lifts.
+- **[Numerical analysis](personas/numerical-analyst.md):** Gauss-Radau brackets, pseudospectra, discretization defects, and certified polynomial roots.
+
+For side-by-side code recipes with measured tolerances and operating limits, read **[`COOKBOOK.md`](../COOKBOOK.md)** and run **[`examples/showcase.py`](../examples/showcase.py)**.
+
+## Quick start
 
 ```python
-import numpy as np, resona
-matvec = lambda v: A @ v          # your operator, however you can apply it
+import numpy as np
+import resona
+
+rng = np.random.default_rng(7)
+N = 400
+X = rng.standard_normal((N, N))
+A = X @ X.T / N + 0.25 * np.eye(N)
+mv = lambda v: A @ v
+
+s = resona.probe(mv, N, seed=1)
+lo, hi = s.extreme()
+val, err = s.trace(np.log, with_err=True)
+print(f"support=[{lo:.3f}, {hi:.3f}]  logdet={val:.2f} +/- {err:.2f}  eff_rank={s.effective_rank():.1f}")
 ```
 
-(1.5+: a scipy `LinearOperator`, a sparse matrix, or a dense array work
-directly everywhere a matvec is taken — `resona.of(L)`, N read off `.shape`.)
+## Task directory
 
-## I want to…
+Every row maps a concrete task to its `6.0.0` entry point, the topic guide that explains the method and its failure modes, and a runnable script in [`examples/`](../examples/README.md).
 
-| I want to… | recipe | guide | full example |
-|------------|--------|:-----:|--------------|
-| compute `log\|A\|`, `Tr A⁻¹`, `Tr f(A)` without forming A | `resona.of(mv,N).trace(f)` | [reading-spectra](reading-spectra.md) | [`killer_tasks.py`](../examples/killer_tasks.py) |
-| get the density of states / spectrum shape | `resona.of(mv,N).density(xs)` | [reading-spectra](reading-spectra.md) | [`signals.py`](../examples/signals.py) |
-| get the largest/smallest eigenvalue | `resona.of(mv,N).extreme()` | [reading-spectra](reading-spectra.md) | [`spike_detection.py`](../examples/spike_detection.py) |
-| grade a problem's structure / cost (Φ₁) | `resona.of(mv,N).effective_rank()` | [measuring-difficulty](measuring-difficulty.md) | [`killer_tasks.py`](../examples/killer_tasks.py) |
-| solve `A x = b` matrix-free | `resona.apply(mv, lambda l: 1/l, b)` | [solving-and-evolving](solving-and-evolving.md) | [`spectral_phenomena/universal_solver.py`](../examples/spectral_phenomena/universal_solver.py) |
-| evolve a (linear) PDE `u_t = A u` | `resona.apply(mv, lambda l: np.exp(t*l), u0)` | [solving-and-evolving](solving-and-evolving.md) | [`nonlinear_pde.py`](../examples/nonlinear_pde.py) |
-| simulate quantum dynamics `e^{-iHt}ψ` (H Hermitian) | `resona.apply(mv, lambda l: np.exp(-1j*t*l), psi)` | [solving-and-evolving](solving-and-evolving.md) | [`quantum/`](../examples/quantum/) |
-| solve a NONLINEAR PDE | lift → `resona.apply` | [lifting-nonlinear](lifting-nonlinear.md) | [`nonlinear_pde.py`](../examples/nonlinear_pde.py) |
-| denoise a signal / image | `resona.apply(L, lowpass, x)` | [solving-and-evolving](solving-and-evolving.md) | [`image_anomaly.py`](../examples/image_anomaly.py) |
-| get the spectrum of `A+B` without forming it | `(sA + sB).extreme()` | [composing-operators](composing-operators.md) | [`killer_tasks.py`](../examples/killer_tasks.py) |
-| compose two spectra you measured separately | `resona.lift.free_convolution(sA,sB)` | [composing-operators](composing-operators.md) | [`spectral_phenomena/free_convolution_flow.py`](../examples/spectral_phenomena/free_convolution_flow.py) |
-| CLEAN a noisy sample covariance (free deconvolution / RIE) | `resona.free.rie_clean(eigs, q=N/T)` | [composing-operators](composing-operators.md) | [`covariance_cleaning.py`](../examples/covariance_cleaning.py) |
-| subtract additive noise from a spectrum | `resona.free.rie_clean_additive(eigs, σ)` | [composing-operators](composing-operators.md) | [`covariance_cleaning.py`](../examples/covariance_cleaning.py) |
-| get error bars on a stochastic trace | `s.trace(f, with_err=True)` | [reading-spectra](reading-spectra.md) | — |
-| collapse the variance on a spiked operator (Hutch++) | `resona.of(mv, N, deflate=K)` | [reading-spectra](reading-spectra.md) | — |
-| high-resolution density without reorthogonalization | `resona.of(mv, N, k=256, engine="kpm")` | [reading-spectra](reading-spectra.md) | — |
-| get a CERTIFIED bracket on a quadratic form vᵀf(A)v | `resona.quadform(mv, "inv", v, certified=True, support=(a,None))` | [precision-and-defects](precision-and-defects.md) | [`certified_logdet.py`](../examples/certified_logdet.py) |
-| certify the k-truncation of a trace estimate | `s.trace_certified("log", support=(a,None))` | [precision-and-defects](precision-and-defects.md) | [`certified_logdet.py`](../examples/certified_logdet.py) |
-| error bars on density / cumulants / extremes | `s.density(xs, with_err=True)` etc. — every stochastic read has one | [reading-spectra](reading-spectra.md) | — |
-| DIFFERENTIATE a spectral read (∂/∂θ Tr f(A(θ))) | `resona.grad_trace(mv, dmvs, fprime, N)` | [reading-spectra](reading-spectra.md) | — |
-| resolve INTERIOR eigenvalues (spectrum slicing) | `s.zoom(a, b)` → polish nodes | [reading-spectra](reading-spectra.md) | [`spectra_to_machine_precision.py`](../examples/spectra_to_machine_precision.py) |
-| check how close a disorder computation is to the critical edge | `resona.subordination.contraction(s, xs, σ²)` → compare to 1 | [composing-operators](composing-operators.md) | — |
-| read the Koopman generator out of a legacy solver's error | `resona.defect.generator_read(P_n, P_2n, t, n)` | [precision-and-defects](precision-and-defects.md) | [`defect_spectroscopy.py`](../examples/defect_spectroscopy.py) |
-| …with its own convergence certificate (3 resolutions) | `resona.defect.generator_read_converged(P_n, P_2n, P_4n, t, n)` | [precision-and-defects](precision-and-defects.md) | — |
-| read per-band barycentres from the same error (blind-zone-free) | `resona.defect.defect_barycentres(power, bands, coords)` | [precision-and-defects](precision-and-defects.md) | [`defect_spectroscopy.py`](../examples/defect_spectroscopy.py) |
-| follow eigenvalues through CROSSINGS along a parameter path | `resona.wkernel.track(A0, Bs, path)` | [inverse-problems](inverse-problems.md) | — |
-| size a safe parameter step (trust region for frozen W) | `resona.wkernel.kappa_w(A0, Bs, k0)` | [inverse-problems](inverse-problems.md) | — |
-| disorder-average a DOS (no realizations) | `resona.subordination.averaged_dos(sA,σ,xs)` | [composing-operators](composing-operators.md) | [`anderson_localization.py`](../examples/anderson_localization.py) |
-| CONSTRUCT an operator with a prescribed spectrum | `resona.synthesize(levels, np.full(N, 1/N))` → (α, β) Jacobi bands | [inverse-problems](inverse-problems.md) | [`spectral_phenomena/operator_synthesis.py`](../examples/spectral_phenomena/operator_synthesis.py) |
-| invert an R/S-transform for spectral design | `resona.lift.r_inverse(s, target)` | [composing-operators](composing-operators.md) | — |
-| probe a NON-HERMITIAN operator (Markov, Koopman, damping) | `resona.cloud(mv, N)` → `.radius() .abscissa() .nodes` | [reading-spectra](reading-spectra.md) | [`science/koopman_dynamics.py`](../examples/science/koopman_dynamics.py) |
-| read a topological invariant matrix-free | P = `apply(H, step, v)` chains → Chern marker | [solving-and-evolving](solving-and-evolving.md) | [`quantum/chern_from_noise.py`](../examples/quantum/chern_from_noise.py) |
-| turn a TIME SERIES into an operator | `mv, rmv, r = resona.lift.koopman(snapshots)` | [lifting-nonlinear](lifting-nonlinear.md) | [`science/koopman_dynamics.py`](../examples/science/koopman_dynamics.py) |
-| thermal expectation ⟨O⟩_β matrix-free (typicality) | `resona.thermal.expect(Hmv, Omv, beta, N)` | [solving-and-evolving](solving-and-evolving.md) | — |
-| dynamical correlator ⟨O(t)O⟩_β / spectral function | `resona.thermal.correlator(Hmv, Omv, beta, ts, N)` | [solving-and-evolving](solving-and-evolving.md) | [`quantum/thermal_response.py`](../examples/quantum/thermal_response.py) |
-| recover the operator from its spectrum | `resona.from_eigenbasis(λ,V)` / `from_measure(λ,w)` | [inverse-problems](inverse-problems.md) | [`inverse_spectral.py`](../examples/inverse_spectral.py) |
-| design parameters to hit a target spectrum | `resona.wkernel.design(W, Δλ, reg=…)` | [inverse-problems](inverse-problems.md) | [`graphs/inverse_graph_design.py`](../examples/graphs/inverse_graph_design.py) |
-| linearize a nonlinear ODE / logic function | `resona.lift.carleman_scalar / carleman_gf` | [lifting-nonlinear](lifting-nonlinear.md) | [`logic/`](../examples/logic/) |
-| tell if a problem is tractable or a wall | `resona.cost.is_extractable(signal)` | [measuring-difficulty](measuring-difficulty.md) | [`spectral_phenomena/extraction_law.py`](../examples/spectral_phenomena/extraction_law.py) |
-| detect a planted signal in noise | `resona.of(mv,N).extreme()` (BBP) | [reading-spectra](reading-spectra.md) | [`spike_detection.py`](../examples/spike_detection.py) |
-| polish ONE eigenvalue to machine precision | `resona.solve.rayleigh_polish(mv, seed, N=N)` | [precision-and-defects](precision-and-defects.md) | [`spectra_to_machine_precision.py`](../examples/spectra_to_machine_precision.py) |
-| solve a CLUSTERED / near-degenerate root problem fully | `resona.solve.catastrophe_solve(coeffs)` | [precision-and-defects](precision-and-defects.md) | [`spectra_to_machine_precision.py`](../examples/spectra_to_machine_precision.py) |
-| know if my eigenvalue is trustworthy (non-normal defect) | `resona.defect.pseudospectrum_radius(A, ε, z0=λ)` | [precision-and-defects](precision-and-defects.md) | [`spectral_phenomena/nonnormal_convergence.py`](../examples/spectral_phenomena/nonnormal_convergence.py) |
-| predict whether GMRES will stall | `resona.defect.sigma_min(A, 0)` + the bloom | [precision-and-defects](precision-and-defects.md) | [`spectral_phenomena/nonnormal_convergence.py`](../examples/spectral_phenomena/nonnormal_convergence.py) |
-| tell integrable from chaotic (is there a lift?) | `resona.cost.level_spacing_ratio(λ)` | [measuring-difficulty](measuring-difficulty.md) | [`quantum/integrability_detector.py`](../examples/quantum/integrability_detector.py) |
-| find conserved charges blind | `resona.lift.conserved_charge(H, basis)` | [lifting-nonlinear](lifting-nonlinear.md) | [`quantum/integrability_detector.py`](../examples/quantum/integrability_detector.py) |
-| get a condition number matrix-free (a LOWER bound; `polish=True` for exact edges) | `resona.of(mv,N).condition()` | [measuring-difficulty](measuring-difficulty.md) | [`killer_tasks.py`](../examples/killer_tasks.py) |
-| certify Arnoldi Ritz values — drop the ghosts at zero matvecs (4.0) | `resona.cloud(mv, N).certify(tol)` | [precision-and-defects](precision-and-defects.md) | [`v4_showcase.py`](../examples/v4_showcase.py) |
-| read complex dispersion (damping + sign) from a solver's error (4.0) | `resona.defect.defect_phase(P_n, P_2n, t, n, P_4n=)` | [precision-and-defects](precision-and-defects.md) | [`v4_showcase.py`](../examples/v4_showcase.py) |
-| find a transition without knowing its energy (4.0) | `resona.defect.hard_points(family, ks, None, E=None)` / `(family, ks, B, E="auto")` | [precision-and-defects](precision-and-defects.md) | [`v4_showcase.py`](../examples/v4_showcase.py) |
-| rank + effective rank of an operator from p matvecs (4.0) | `resona.cost.mp_rank(A, probes=128)` | [measuring-difficulty](measuring-difficulty.md) | [`v4_showcase.py`](../examples/v4_showcase.py) |
-| read a Weyl exponent through an unknown shift / resolvent (4.0) | `resona.cost.weyl_exponent(λ, k=2)` | [measuring-difficulty](measuring-difficulty.md) | [`v4_showcase.py`](../examples/v4_showcase.py) |
-| typical LDOS (Anderson order parameter) on a block of sites (4.0) | `resona.local_density(mv, V, xs, typical=True)` | [reading-spectra](reading-spectra.md) | [`v4_showcase.py`](../examples/v4_showcase.py) |
-| predict a large spectrum from two small ones (4.0) | `resona.beta.beta_spectrum(E0, Emax, μ1, μ2, N, ref=(λ_D1, λ_D2))` | [reading-spectra](reading-spectra.md) | [`v4_showcase.py`](../examples/v4_showcase.py) |
-| exact band-merger time of the free heat flow (4.0) | `resona.flow.shock_time(s, caustic=True)` | [composing-operators](composing-operators.md) | [`v4_showcase.py`](../examples/v4_showcase.py) |
-| order matrix of a gate / operator schedule (4.0) | `K, counts = resona.free.order_matrix(seq, whiten=False)` | [composing-operators](composing-operators.md) | [`v4_showcase.py`](../examples/v4_showcase.py) |
-| clean a covariance without shrinking its spikes (4.0) | `resona.free.rie_clean(eigs, q)` (4.0 default) | [composing-operators](composing-operators.md) | [`v4_showcase.py`](../examples/v4_showcase.py) |
-| second-order eigenvalue response ∂²λ (4.0) | `resona.wkernel.hessian(λ, V, Bs)` | [inverse-problems](inverse-problems.md) | [`v4_showcase.py`](../examples/v4_showcase.py) |
-| complete a truncated spectral measure (4.0) | `resona.from_measure(λ, w, ref_measure=(λ0, w0))` | [inverse-problems](inverse-problems.md) | [`v4_showcase.py`](../examples/v4_showcase.py) |
-| reduce TRANSPORT data (travelling waves) and forecast (4.0) | `rec, predict_at = resona.lift.shadow_rom(U, rank)` | [lifting-nonlinear](lifting-nonlinear.md) | [`v4_showcase.py`](../examples/v4_showcase.py) |
-| fixed point of an iteration from its trajectory (4.0) | `mv, rmv, r, predict = resona.lift.koopman(X, affine=True)`; `predict(np.inf)` | [lifting-nonlinear](lifting-nonlinear.md) | [`v4_showcase.py`](../examples/v4_showcase.py) |
+| Task | `resona 6.0.0` call | Topic guide | Example script |
+|---|---|---|---|
+| Estimate `log det A`, `Tr A⁻¹`, or `Tr f(A)` matrix-free | `operator.probe(mv, N).trace(f, with_err=True)` | [reading-spectra](reading-spectra.md) | [`killer_tasks.py`](../examples/killer_tasks.py) |
+| Compute a smoothed density of states or spectral edges | `s.density(xs)` and `s.extreme()` | [reading-spectra](reading-spectra.md) | [`signals.py`](../examples/signals.py) |
+| Cut stochastic trace variance on a spiked operator | `operator.probe(mv, N, deflate=K)` | [reading-spectra](reading-spectra.md) | [`data/hessian_spectrum.py`](../examples/data/hessian_spectrum.py) |
+| High-degree spectral density without storing Krylov vectors | `operator.probe(mv, N, krylov_dim=256, engine="kpm")` | [reading-spectra](reading-spectra.md) | [`anderson_localization.py`](../examples/anderson_localization.py) |
+| Certify Lanczos orthogonality and residual bounds | `operator.probe(mv, N, certify=True).krylov_cert` | [reading-spectra](reading-spectra.md) | [`showcase.py`](../examples/showcase.py) |
+| Resolve interior eigenvalues in `[a, b]` | `s.zoom(a, b)` | [reading-spectra](reading-spectra.md) | [`spectra_to_machine_precision.py`](../examples/spectra_to_machine_precision.py) |
+| Probe non-Hermitian eigenvalues and drop Arnoldi ghosts | `operator.probe(A, hermitian=False).certify(tol)` | [reading-spectra](reading-spectra.md) | [`showcase.py`](../examples/showcase.py) |
+| Compute typical local density of states on lattice sites | `operator.local_density(H, V, xs, typical=True)` | [reading-spectra](reading-spectra.md) | [`anderson_localization.py`](../examples/anderson_localization.py) |
+| Differentiate `Tr f(A(θ))` with respect to parameters | `operator.grad_trace(mv, dmvs, fprime, N)` | [reading-spectra](reading-spectra.md) | [`killer_tasks.py`](../examples/killer_tasks.py) |
+| Bracket `vᵀ f(A) v` with deterministic Gauss-Radau bounds | `operator.quadform(mv, "inv", v, certified=True, support=(a, None))` | [precision-and-defects](precision-and-defects.md) | [`certified_logdet.py`](../examples/certified_logdet.py) |
+| Apply `f(A) v` to solve, diffuse, or propagate waves | `operator.apply(mv, f, v)` | [solving-and-evolving](solving-and-evolving.md) | [`spectral_phenomena/universal_solver.py`](../examples/spectral_phenomena/universal_solver.py) |
+| Compute finite-temperature expectations and correlators | `operator.thermal_expectation` and `dynamics.thermal_correlator` | [solving-and-evolving](solving-and-evolving.md) | [`quantum/thermal_response.py`](../examples/quantum/thermal_response.py) |
+| Add two operators exactly or via free additive convolution | `sA + sB` or `free.boxplus(sA, sB)` | [composing-operators](composing-operators.md) | [`spectral_phenomena/free_probability.py`](../examples/spectral_phenomena/free_probability.py) |
+| Test whether two operators are asymptotically free | `free.freeness_defect(mvA, mvB, N)` | [composing-operators](composing-operators.md) | [`spectral_phenomena/free_probability.py`](../examples/spectral_phenomena/free_probability.py) |
+| Disorder-average `A + σ W` without Monte Carlo realizations | `free.averaged_density(sA, sigma, xs)` | [composing-operators](composing-operators.md) | [`spectral_phenomena/free_convolution_flow.py`](../examples/spectral_phenomena/free_convolution_flow.py) |
+| Find the exact band-merger time under free heat flow | `free.caustic_time(s)` | [composing-operators](composing-operators.md) | [`showcase.py`](../examples/showcase.py) |
+| Compute the Brown measure of a non-normal operator | `free.brown_measure(A, grid=...)` | [composing-operators](composing-operators.md) | [`spectral_phenomena/spectrum_that_lies.py`](../examples/spectral_phenomena/spectrum_that_lies.py) |
+| Count signal spikes and shrink noisy singular values | `rmt.spikes(X)` and `rmt.shrink_singular(X)` | [measuring-difficulty](measuring-difficulty.md) | [`spike_detection.py`](../examples/spike_detection.py) |
+| Clean a sample covariance or precision matrix (`N/T < 1`) | `rmt.clean_covariance(C, N / T, inverse=True)` | [composing-operators](composing-operators.md) | [`covariance_cleaning.py`](../examples/covariance_cleaning.py) |
+| Estimate rank and participation ratio from random sketches | `rmt.mp_rank(A, probes=128)` | [measuring-difficulty](measuring-difficulty.md) | [`showcase.py`](../examples/showcase.py) |
+| Detect integrability or universality class from levels | `rmt.level_spacing_ratio(ev)` and `rmt.classify_ensemble(ev)` | [measuring-difficulty](measuring-difficulty.md) | [`quantum/integrability_detector.py`](../examples/quantum/integrability_detector.py) |
+| Read a Weyl growth exponent invariant under Mobius maps | `rmt.weyl_exponent(ev)` | [measuring-difficulty](measuring-difficulty.md) | [`showcase.py`](../examples/showcase.py) |
+| Compute a polar factor with a Freivalds `(V, s)` certificate | `algebra.polar(X)` | [precision-and-defects](precision-and-defects.md) | [`showcase.py`](../examples/showcase.py) |
+| Jointly diagonalize a family of operators | `algebra.joint_diag(ops)` | [precision-and-defects](precision-and-defects.md) | [`grand_tour.py`](../examples/grand_tour.py) |
+| Measure commutator error of a non-commuting gate schedule | `algebra.cross_similarity(seq, whiten=False)` | [lifting-nonlinear](lifting-nonlinear.md) | [`showcase.py`](../examples/showcase.py) |
+| Fit an affine Koopman propagator with Schur-Cohn check | `dynamics.koopman(snapshots, affine=True)` | [lifting-nonlinear](lifting-nonlinear.md) | [`science/koopman_dynamics.py`](../examples/science/koopman_dynamics.py) |
+| Compress and forecast travelling waves without mode proliferation | `dynamics.reduced_order_model(U, rank=2)` | [lifting-nonlinear](lifting-nonlinear.md) | [`showcase.py`](../examples/showcase.py) |
+| Linearize polynomial ODEs or finite-field logic maps | `dynamics.carleman` and `dynamics.carleman_generating_function` | [lifting-nonlinear](lifting-nonlinear.md) | [`logic/boolean_carleman.py`](../examples/logic/boolean_carleman.py) |
+| Search a candidate operator basis for conserved quantities | `dynamics.conserved_quantities(H, basis)` | [lifting-nonlinear](lifting-nonlinear.md) | [`quantum/integrability_detector.py`](../examples/quantum/integrability_detector.py) |
+| Reconstruct a Jacobi operator from a spectral measure or basis | `operator.from_measure` and `operator.from_eigenbasis` | [inverse-problems](inverse-problems.md) | [`inverse_spectral.py`](../examples/inverse_spectral.py) |
+| Perturb parameters to hit target eigenvalues or track crossings | `dynamics.design_perturbation` and `dynamics.track_branches` | [inverse-problems](inverse-problems.md) | [`graphs/inverse_graph_design.py`](../examples/graphs/inverse_graph_design.py) |
+| Locate an exceptional point along a non-Hermitian scan | `dynamics.exceptional_point(A0, Bs, bracket, pair)` | [inverse-problems](inverse-problems.md) | [`showcase.py`](../examples/showcase.py) |
+| Measure non-normality and pseudospectral bloom | `defect.pseudospectral_radius(A, eps)` and `defect.smallest_singular_value` | [precision-and-defects](precision-and-defects.md) | [`spectral_phenomena/nonnormal_convergence.py`](../examples/spectral_phenomena/nonnormal_convergence.py) |
+| Extrapolate grid errors and read generator symbols from defects | `defect.richardson_extrapolate` and `defect.generator_symbol` | [precision-and-defects](precision-and-defects.md) | [`defect_spectroscopy.py`](../examples/defect_spectroscopy.py) |
+| Solve linear systems and eigenproblems matrix-free | `solve.minres`, `solve.gmres`, `solve.block_cg`, `solve.eigsh` | [solving-and-evolving](solving-and-evolving.md) | [`spectral_phenomena/universal_solver.py`](../examples/spectral_phenomena/universal_solver.py) |
+| Polish one eigenvalue or certify clustered polynomial roots | `solve.rayleigh_polish` and `solve.polynomial_roots_exact` | [precision-and-defects](precision-and-defects.md) | [`spectra_to_machine_precision.py`](../examples/spectra_to_machine_precision.py) |
+| Minimize nonsmooth functions and escape Clarke saddles | `solve.nonsmooth_ravine(f, x0, verify_quasidiff=True)` | [solving-and-evolving](solving-and-evolving.md) | [`showcase.py`](../examples/showcase.py) |
+| Test whether a time series has a finite linear lift | `solve.is_extractable(signal)` and `solve.spectral_complexity(s)` | [measuring-difficulty](measuring-difficulty.md) | [`spectral_phenomena/extraction_law.py`](../examples/spectral_phenomena/extraction_law.py) |
 
-## The mental model
+## Seven subsystems, one kernel
 
-Three verbs on one object — the operator's **spectral response**:
+`resona 6.0.0` is organized into seven peer packages around a shared numerical core (`resona._core`). No subsystem imports another, so you can read and use each one independently:
 
-```
-        PROBE                      READ                       COMPOSE
-   resona.of(matvec,N)  ─────▶  .trace/.density/.extreme   sA + sB ,  sA @ sB
-        │  (matrix-free, the matvec is the only cost)         │
-        │                                                     ▼
-        └────────────▶  resona.apply(matvec,f,v)  ────▶  f(A)·v  (solve / evolve / filter)
-```
+1. **`resona.operator`** ([reading-spectra](reading-spectra.md), [inverse-problems](inverse-problems.md)): stochastic Lanczos and Chebyshev spectral probing, `apply`, `quadform`, local densities, trace gradients, typicality states, and Jacobi reconstruction.
+2. **`resona.free`** ([composing-operators](composing-operators.md), [inverse-problems](inverse-problems.md)): Cauchy, R-, and S-transforms (with inverses), free cumulants, `boxplus`, Pastur subordination, Burgers heat flow, Biane caustic times, and Brown measures.
+3. **`resona.rmt`** ([measuring-difficulty](measuring-difficulty.md), [composing-operators](composing-operators.md)): Marchenko-Pastur bulk edges, spike counting, singular-value shrinkage, rotation-invariant covariance and precision cleaning, level-spacing statistics, and Weyl exponents.
+4. **`resona.algebra`** ([precision-and-defects](precision-and-defects.md), [lifting-nonlinear](lifting-nonlinear.md)): polar decomposition and joint diagonalization with randomized certificates, Procrustes alignment, subspace angles, streaming SVD, and sequence cross-similarity.
+5. **`resona.dynamics`** ([lifting-nonlinear](lifting-nonlinear.md), [inverse-problems](inverse-problems.md)): affine Koopman fitting, modulus-phase reduced-order models, Carleman linearization, conserved quantities, perturbation kernels, branch tracking, and exceptional points.
+6. **`resona.defect`** ([precision-and-defects](precision-and-defects.md)): Richardson extrapolation, generator symbols and dispersion phases from solver defects, normality defects, and pseudospectra.
+7. **`resona.solve`** ([solving-and-evolving](solving-and-evolving.md), [precision-and-defects](precision-and-defects.md), [measuring-difficulty](measuring-difficulty.md)): matrix-free Krylov solvers (`minres`, `gmres`, `block_cg`, `eigsh`, `shift_invert_eigs`), Rayleigh polishing, exact polynomial root isolation, limited-memory space dilation (`nonsmooth_ravine`), and complexity estimates.
 
-Everything else reads off the same object — the `Spectral` hub:
+## Conventions worth knowing upfront
 
-```python
-s.boxplus(t)                  # A ⊞ B at the measure level (no joint matvec)
-s.cauchy(z); s.r(w); s.s(w)   # the lifted coordinates (R linearizes ⊞, S linearizes ⊠)
-s.cumulants(); s.flow(t, xs); s.shock_time()
-s.levels(N)                   # whole spectrum from 4 numbers (Beta closure)
-s.effective_rank(); s.condition()
-```
-
-Plus the **theory modules** (`wkernel`, `lift`, `beta`, `defect`, `free`,
-`subordination`, `cost`, `flow`, `solve`) and the **inverse** (`from_measure`,
-`from_eigenbasis`) — see the guides.
-
-## Conventions & gotchas (read once)
-
-- **You supply a matvec**, not a matrix. Sparse/implicit operators are the point.
-- **Forward is matrix-free and cheap** (cost = the matvec); **inverse is polynomial
-  in N** — see [`COMPLEXITY.md`](../COMPLEXITY.md).
-- **`hermitian=False`** in `apply` is for **non-symmetric** operators (Arnoldi).
-  A complex `f` on a Hermitian H — quantum `e^{-iHt}` — stays on the default
-  Lanczos path (since 3.2.0 it keeps complex `f(θ)`; measured 4.4e-16 vs `scipy` `expm`),
-  which is the cheapest: ~10× faster than Arnoldi for a real start vector.
-- **Limits** are stated in each guide (conditioning, regularization,
-  approximation order) — resona reports the real number, never a headline.
-
-The references for full, runnable, *verified* implementations are the
-[`examples/`](../examples/) (see [`examples/README.md`](../examples/README.md));
-the theory behind each is in [`THEORY.md`](../THEORY.md).
+- **Matrix-free by default:** anywhere an operator is expected, pass a callable `mv(v)` alongside dimension `N`, or pass a dense array, SciPy sparse matrix, or `LinearOperator` (whose shape supplies `N` automatically).
+- **Symmetry belongs to the operator, not the scalar function:** in `operator.apply(H, f, v, hermitian=True)`, a Hermitian operator `H` uses the symmetric Lanczos recurrence even when `f` is complex-valued, such as `lambda e: np.exp(-1j * t * e)`. Reserve `hermitian=False` for genuinely non-Hermitian operators.
+- **Typed errors vs iterative diagnostics:** invalid inputs or violated operator assumptions raise `resona.ResonaError` (a `ValueError` subclass with eleven specific error codes; see [precision-and-defects](precision-and-defects.md)). Iterative routines that hit a step budget do not raise; they report `.converged`, `.stop_reason`, or an `info` status code on the returned object.
+- **Background reading:** mathematical derivations live in [`THEORY.md`](../THEORY.md), asymptotic costs in [`COMPLEXITY.md`](../COMPLEXITY.md), and open research questions in [`FRONTIER.md`](../FRONTIER.md).

@@ -1,116 +1,154 @@
-# resona — complexity of each method
+# resona — computational complexity, accelerators, and devices
 
-Cost of every public method, with the architectural point made explicit: the
-**forward** transforms are *matrix-free* (cost set by the matvec, not by `N`), the
-**inverses** are polynomial in `N`, and the difficulty mirrors how much spectral
-data each consumes.  Notation: `N` = dimension, `C` = cost of one matvec (`O(N)`
-dense, `O(nnz)` sparse), `k` = Lanczos/Arnoldi steps, `p` = probes.  Empirical
-slopes (measured `time ∝ N^s` on tridiagonal operators, N=64…512) are in **bold**.
+This reference summarizes the asymptotic operator-application count, host and device arithmetic cost, working memory, and matrix-free status of every public routine across the seven subsystems of `resona`.
 
-## Forward / read — MATRIX-FREE (the point of the library)
+Throughout the tables below:
+- `N` (or `m, n` with `d = min(m, n)`, `D = max(m, n)`) is the ambient vector or matrix dimension.
+- `C` is the cost of a single matrix-vector product `v -> A @ v` (`O(nnz)` for sparse operators, `O(N log N)` for FFT stencils, `O(N^2)` for dense arrays).
+- `k` is the Krylov subspace depth (`krylov_dim`, typically `32` to `96`), and `p` is the number of stochastic probes (`probes`, typically `4` to `32`).
+- In the **Matrix-free** column, `yes` means the routine touches `A` exclusively through `matvec` (and `rmatvec` where noted); `measure` means it operates purely on a compressed spectral measure `(nodes, weights)` already harvested matrix-free; `dense` means it requires explicit matrix entries.
 
-| method | time | data | matrix-free | notes |
-|--------|------|------|:-----------:|-------|
-| `of(matvec,N,k,p)` | `O(p·k·C + p·k²)` — **N^0.2 (flat)** | matvec | ✓ | SLQ; cost is the matvec, not N.  If the matvec maps blocks (`A@X`, verified automatically, N≥120 since 4.0), all p probes ride ONE block matvec per step — BLAS-3; measured 1.4–2.9× at N=120…1000, 3–8× at N=2000 |
-| `of(..., deflate=K)` | + one padded Lanczos `O((K+16)·C)` | matvec | ✓ | Hutch++ at the measure level: top-K exact atoms + complement probes.  Measured variance drop on spiked operators: **63× (Tr A²), 724× (Tr e^A)**; ~1× for log-flattened f — `effective_rank` predicts the gain |
-| `of(..., engine="kpm")` | `O(p·4k·C)` matvecs, **no reorth** (the `p·k²·N` term vanishes) | matvec | ✓ | Chebyshev/Jackson harvest → same `Spectral` via the measure's recurrence.  Wins at high resolution: **2.7× at k=256** with equal-or-better moments; edges smoothed ~span/(4k); no certificates |
-| `apply(matvec,f,v,k)` | `O(k·C + k²·N)` (+`k³` Arnoldi) — **N^0.2** | matvec | ✓ | f(A)·v; solve/evolve |
-| GPU / device operators (CuPy; torch & array-API for the `spectral` reads) | unchanged, on the operator's device | matvec | ✓ | invisible dispatch on the array namespace of the operator's output / the input vector; vectors never leave the device — only (α,β), k×k projections and per-probe scalars visit the host.  COVERAGE (5.0): `of` (lanczos, kpm, deflate; real and complex-Hermitian), `zoom`, `apply` (vector and block), `quadform`, `local_spectrum`, `local_density`, `cost.mp_rank`, `defect.sigma_min` / `normality` / `hard_points`, `free.freeness_defect`, `cloud`, `wkernel.kappa_w` / `track` (`modes=k`), `wkernel.hessian(..., A0=)`; the dense `modes='all'` paths stay on the host.  The numpy path is unchanged.  Measured on an RTX 5090 vs numpy on 32 cores (dense symmetric): N = 2·10³ 0.4–1.0× (host syncs dominate); N = 10⁴ 2.4–4.4×, `kappa_w` / `cloud` 19.5×; N = 3·10⁴ SLQ 8.2×, kpm 7.5×, block `apply` 7.9×, `mp_rank` 3.8×, `kappa_w` 31×, `cloud` 30× (table in `CHANGELOG.md`, 5.0.0).  fp32 precision: float32 operators cap SLQ at single precision (3e-8 rel. err on Tr A², 2–3 digits for stiff f); build the operator in float64 for ~1e-12 agreement |
-| `local_spectrum / local_density` | `O(k·C + k²·N)` | matvec, one probe | ✓ | one Lanczos from a chosen v |
-| `local_density(mv, V(N,S), xs, typical=)` | one block Lanczos: `O(k·C_block + k·S²·N)` | matvec, S probe vectors | ✓ | all S local densities harvested together (block vs per-site 9e-16); `typical=True` → geometric mean |
-| `moment / trace / extreme / effective_rank / density` | `O(p·k)` | the nodes/weights | ✓ | reads of's output |
-| `trace_certified(...)` / `quadform(certified=True)` | `O(p·k³)` (Radau eigh per probe) | stored (α,β) | ✓ | rigorous Gauss–Radau brackets, zero extra matvecs |
-| `Spectral.zoom(a,b,degree)` | `O(p·(degree+k)·C)` | matvec | ✓ | Chebyshev slicing; transition band ~span·π/degree |
-| `free.freeness_defect / cross_moment` | `O(p·|word|·C)` | matvec | ✓ | Hutchinson |
-| `subordination.pastur` | `O(iters·N)` per z | spectrum (nodes,w) | ✓* | scalar fixed point |
-| `subordination.pastur_grid / averaged_dos / flow.burgers_density` | `O(iters·n_x·p·k)` vectorized | spectrum | ✓* | whole x-grid in ONE damped iteration with an active mask (~10× the scalar loop), same fixed point & tol |
-| `flow.shock_time` | `O(n_t · averaged_dos)` | spectrum | ✓* | default fill read: 32-point bracket + 18 bisections on the vectorized grid |
-| `flow.shock_time(caustic=True)` | one 1-D root solve in the widest gap, `O(iters·#atoms)` — **~0.2 ms** | spectrum (nodes,w) | ✓* | exact gap-closing time (Biane); no density scan |
-| `defect.sigma_min(matvec,z)` | `O(k·C)` (2N realified Lanczos) | matvec (+rmatvec) | ✓ | dense path: one SVD `O(N³)`, exact (on the GPU for a CuPy matrix) |
-| `defect.pseudospectrum_radius` | `O(iters·sigma_min)` | matvec (+rmatvec) | ✓ | log-bisection on the bloom, ~60 σ_min calls |
-| `defect.normality(matvec,N,rmatvec)` | `O(p·C)` (p probes × matvec+rmatvec) | matvec (+rmatvec) | ✓ | global `‖[A,A*]‖²_F` by Hutchinson; the non-normality flag, no `eig` |
-| `defect.hard_points(family,ks,B)` | `O(\|ks\|·p·k_cg·C)` | matvec (+B matvec) | ✓ | EP / avoided-crossing locator: `argmax_k Φ_η` via Hutchinson+CG (shared probes, warm-started CG), never diagonalizes |
-| `defect.hard_points(..., E=None)` | per k: one block matvec on fixed probes + 2 `eigsh` edge solves, **no CG** | matvec | ✓ | blind moment invariant Ω₂(k), shift-invariant; `B` unused |
-| `defect.hard_points(..., E="auto")` | the CG scan above + one barycentre read (`O(N)` diagonal for a matrix; Hutchinson for a matvec) | matvec | ✓ | resolvent scan at Tr H/N |
-| `defect.defect_phase(P_n,P_2n,t,n)` | `O(#modes)` | mode amplitudes of 2–3 BE runs | ✓ | complex λ per mode; asymptotic in \|tλ\|²/n |
-| `cost.level_spacing_ratio(λ)` | `O(N log N)` | eigenvalues | — | 3 lines; resolve symmetry sectors first |
-| `defect.generator_read` | `O(N)` (a scaled difference) | two solver runs | ✓ | BE-specific constant; refuses CN (measured O(1) deviation) |
-| `defect.defect_barycentres` | `O(Σ\|band\|)` | the defect power in the caller's basis | ✓ | barycentre read; ±1-bin rounding; ~5× the ratio method's matvecs upstream |
-| `wkernel.track(modes='all')` | `O(steps·N³)` (one eigh per midpoint) | dense family (A0, B_j) | ✗ | crossing-safe; ~100× frozen-W accuracy per eigh; 44–302× fewer eigh than FD continuation |
-| `wkernel.track(modes=k)` | `O(steps·N·k)` (one `eigsh` block per midpoint) | matvec family | ✓ | selected bottom/top-k modes, MATRIX-FREE — closes the W-side dense `O(N³)`; ~294× at N=4000, rel.err 1e-10; `guard` warns on a mode leaving the block |
-| `wkernel.kappa_w(modes='all')` | `O(probes·N³)` | dense family | ✗ | frozen-W ACCURACY dial (ρ=0.93); NOT a cost dial (blind ρ≈0.05) |
-| `wkernel.kappa_w(modes=k)` | `O(probes·N·k)` (`eigsh` sub-Jacobian) | matvec family | ✓ | curvature of the selected-mode sub-Jacobian, MATRIX-FREE — the conjugate W-side completed |
-| `subordination.contraction` | one `pastur_grid` + one G′ eval | spectrum | ✓* | pure read; critical window narrows with σ² (measured) |
-| `cloud(mv,N,k,p)` | `O(p·k·C + p·k²·N)` (Arnoldi+CGS2) | matvec | ✓ | complex Ritz cloud ⊂ numerical range; reads are transient-growth dials |
-| `Cloud.residuals / Cloud.certify(tol)` | **zero extra matvecs** (`O(p·k²)` from the Arnoldi relation) | stored Hessenberg | ✓ | proves θ ∈ Λ_ε(A), not proximity to an eigenvalue |
-| `brown.brown_measure(A)` | `O(grid·p·k·C)` — one SLQ log-det per grid point | matvec (+rmatvec) | ✓ | Brown measure via hermitization: `S(z)=(1/2N)Tr log((A−z)*(A−z))`, `μ=(1/2π)ΔS`; exact-SVD path is `O(grid·N³)` |
-| `brown.brown_boxplus(A,B)` | `O(grid·(per-z free conv.))` | spectra | ✓* | free additive sum of two Brown measures (per-z Hermitian free convolution of the hermitizations) |
-| `cloud_flow.cloud_wkernel / cloud_track` | `O(m·k_arn·C)` shift-invert Arnoldi (matrix-free) / `O(N³)` dense eig | matvec family | ✓ | biorthogonal `∂λ=(u*Bv)/(u*v)` from left+right Ritz pairs; EP locator (denom→0) |
-| `cost.rmt_class(λ)` | `O(N log N)` | eigenvalues | — | R4 / spacing universality class (Poisson / GOE / GUE) |
-| `cost.mp_rank(A, probes=p)` | `p` matvecs + a `p×p` Gram | matvec | ✓ | sketch rank (exact when rank < p) + unbiased participation ratio; 1.5% at p=128, 17% at p=32 (measured, rank-60 test) |
-| `cost.weyl_exponent(λ, k)` | `O(1)` after sorting (4 quantiles) | eigenvalues | — | Möbius-invariant α; asymptotic |
-| `lift.koopman(X)` | one thin SVD `O(n·T·min)` | snapshot matrix | — | returns the r×r reduced action; r = reported data rank |
-| `lift.koopman(X, affine=True)` | one thin SVD of the increments | snapshot matrix | — | + `predict(steps)`, `predict(np.inf)` = fixed point |
-| `lift.shadow_rom(U, rank)` | one FFT + two SVDs (modulus, unwrapped phase) | snapshot matrix | — | transport-shaped data; ties POD on diffusion |
-| `thermal.expect/correlator` | `O(probes·k·C)`; correlator `O(probes·k)` matvecs (one Lanczos basis per vector for the whole t-grid) when the a-posteriori Krylov check passes, else `·len(ts)·2` stepping | matvec | ✓ | typicality error ~1/√D_eff, stderr reported; L=8, t≤5: 10.9 → 0.16 s |
+---
 
-`✓*` = matrix-free given the spectrum, which `of` reads matrix-free.
+## 1. `resona.operator`
 
-## Optional C99 kernel `resona._accel` (5.0)
+Forward spectroscopy scales with `p * k` operator applications rather than `O(N^3)` factorization. When an operator maps `(N, p)` blocks at once (`A @ V`), `probe`, `grad_trace`, and block `local_density` advance all probes in a single `BLAS`-3 call per step.
 
-Built at install time when a compiler is present; otherwise the numpy paths run
-with the same results.  `import resona._accel` tells which one you have.
+| Routine | Time / matvec cost | Memory | Matrix-free | Notes |
+|---------|--------------------|--------|-------------|-------|
+| `probe(A, n, hermitian=True)` | `O(p * k * C + p * k^2 * N)` | `O(k * N)` per chunk (capped at 1 GiB) | yes | Stochastic Lanczos quadrature (`SLQ`) with full reorthogonalization; `certify=True` adds one `k`-step Lanczos audit (`KrylovCert`). |
+| `probe(..., reorth=False)` | `O(p * k * C + p * k^2)` | `O(p * N)` | yes | Bare three-term recurrence; drops `O(N * k^2)` orthogonalization and coalesces duplicate Ritz copies (not Gauss-Radau certifiable). |
+| `probe(..., deflate=K)` | `SLQ` + `O((K + 16) * C)` | `O((K + k) * N)` | yes | Hutch++ at the measure level: captures top-`K` eigenpairs exactly and projects probes onto the orthogonal complement. |
+| `probe(..., engine='kpm')` | `O(4 * p * k * C)` | `O(p * N)` | yes | Jackson-damped Chebyshev moments (`4k` moments, zero reorthogonalization); smooths sharp band edges by `~span / (4k)`. |
+| `probe(A, n, hermitian=False)` | `O(p * k * C + p * k^2 * N + p * k^3)` | `O(k * N)` | yes | Pooled Arnoldi with `cgs2`; `.certify(tol)` audits residuals, error discs, and probe stability in `O(p * k^2)` with zero extra matvecs. |
+| `apply(A, f, v, k)` | `O(k * C + k^2 * N + k^3)` | `O(k * N)` | yes | Evaluates `f(A)v` (or block `f(A)V`) in one Lanczos (`hermitian=True`) or Arnoldi (`hermitian=False`) subspace. |
+| `quadform(A, f, v, k)` | `O(k * C + k^2 * N + k^3)` | `O(N)` (no basis kept) | yes | Single-vector Gauss (or provable Gauss-Radau `[lo, hi]` with `certified=True`) read of `v^H f(A) v`. |
+| `HermitianSpectrum.trace / density / extreme / moment` | `O(p * k)` (`O(p * k^3)` for `certified=True`) | `O(p * k)` | measure | Pure post-processing on stored quadrature nodes, weights, and tridiagonal coefficients; zero extra matvecs. |
+| `HermitianSpectrum.zoom(a, b)` | `O(p * (degree + k) * C + p * k^2 * N)` | `O(k * N)` | yes | Jackson-Chebyshev polynomial filter of degree `degree` followed by `k`-step Lanczos inside `[a, b]`. |
+| `local_spectrum` / `local_density` | `O(k * C + k^2 * N)` (`O(k * C_block + k * S^2 * N)` for `S` sites) | `O(k * S * N)` | yes | Vector-resolved measure or Lorentzian `LDOS`; `typical=True` computes the geometric mean across `S` site vectors. |
+| `grad_trace(A, dAs, fprime)` | `O(p * k * C + p * M * C_dA)` | `O(p * N)` | yes | Differentiates `Tr f(A(theta))` across `M` parameter derivatives sharing one block `apply(A, fprime, Z)` call. |
+| `thermal_state` / `thermal_expectation` | `O(p * k * C)` | `O(k * N)` | yes | Quantum typicality `exp(-beta H / 2) |r>`; statistical standard error decays as `O(1 / sqrt(p * D_eff))`. |
+| `from_measure(nodes, weights)` | `O(M^2)` (`M = len(nodes)`) | `O(M)` | measure | Inverse Stieltjes-Lanczos reconstruction of Jacobi `(alpha, beta)`; `ref_measure` completes truncated spectra in `O(N log N)` sort. |
+| `from_eigenbasis(lam, V)` | `O(N^2)` | `O(N^2)` | dense | Direct tridiagonal band read from full eigenbasis `V`; well-conditioned even on sharp spectra. |
 
-| kernel | used by | cost | measured (best of N) |
-|--------|---------|------|----------------------|
-| first-row Golub–Welsch (implicit QL, first eigenvector row only) | every Gauss rule (`of` reads) | `O(k²)` per rule vs `O(k³)` eigh | 2–6× per rule; end to end ≈ 1× (matvecs dominate) |
-| free cumulants ↔ moments (power-series recursion) | `free.free_cumulants`, `moments_from_cumulants`, `cumulants` | `O(n³)` scalar, no allocation | n = 30: 0.09 → 0.01 ms; `cumulants(with_err)` 3.5 → 2.4 ms |
-| log\|det(H − zI)\| for an upper-Hessenberg H, many z | `brown` exact log-potential | `O(N²)` per z after one `O(N³)` Hessenberg | N = 200, 41×41 grid: 4099 ms (4.0.1) → 187 ms (numpy) → 64 ms (C) |
-| Beta quantile (Lentz continued fraction + Halley) | `beta` | `O(iters)` per point | 10⁷ points: 3.1 s (scipy 6.9 s); numpy fallback 10⁶ points 455 ms |
+---
 
-## Inverse — recover the operator (the DATA ↔ CONDITIONING hierarchy)
+## 2. `resona.free`
 
-| method | time | data needed | matrix-free | conditioning |
-|--------|------|-------------|:-----------:|--------------|
-| `from_eigenbasis(λ,V)` | `O(N²)` — **N^1.9** | full eigenbasis `V` (`O(N²)`) | ✗ (needs eig) | EXACT, every operator (~1e-14) |
-| `from_measure(λ,w)` | `O(N²)`–`O(N³)` — **N^1.5** | one boundary measure (`O(N)`) | ✓* | exact (smooth) / blows up (sharp) |
-| `wkernel.design(W,y,reg)` | `O(N³)` SVD (reg) / `O(m·M·minⁿ)` lstsq | response `W` | depends | bounded (reg>0), smoothed |
-| `wkernel.wkernel(V,B)` | `O(m·M·C)` | m eigenvectors + M perturbations | ✗ (needs eigvecs) | — |
-| `wkernel.hessian(λ,V,Bs)` | one `V^H B_j V` per perturbation: `O(M·N·C + M·m·N²)` on the full eigenbasis, **zero eigensolves** | full eigenbasis + M perturbations | ✗ (needs eigvecs) | needs simple λ_i |
-| `from_measure(..., ref_measure=)` | as `from_measure` + a sort and an `O(N)` tail fill (shift by the Weyl mean, rescale to the missing mass) | observed measure + reference measure | ✓* | completes a truncated measure |
+| Routine | Time / matvec cost | Memory | Matrix-free | Notes |
+|---------|--------------------|--------|-------------|-------|
+| `cauchy(s, z)` | `O(len(z) * M)` (`M` = atom count) | `O(len(z))` | measure | Stieltjes transform `G(z) = sum_i w_i / (z - lambda_i)`. |
+| `r_transform` / `s_transform` | `O(110 * len(w) * M)` | `O(len(w))` | measure | Vectorized bisection inverting `G(z)` across all query points `w` simultaneously. |
+| `cumulants` / `moments_from_cumulants` | `O(order^3)` | `O(order^2)` | measure | Non-crossing moment-cumulant recursion; accelerated by the C99 `_accel` kernel when compiled. |
+| `boxplus(a, b, order)` | `O(order^3)` | `O(order^2)` | measure | Free additive convolution `A [+] B` returning moments (`level='moments'`) or Golub-Welsch `Spectrum` (`level='spectrum'`). |
+| `freeness_defect` / `cross_moment` | `O(p * len(word) * C)` | `O(p * N)` | yes | Rademacher-Hutchinson trace of alternating centered words `tau(A_0 B_0 ...)` or arbitrary operator words. |
+| `pastur_subordination` / `pastur_subordination_grid` | `O(iters * n_z * M)` | `O(n_z)` | measure | Damped fixed-point solver for `g = G_A(z - sigma^2 g)` with compacted active-set masking and relative convergence. |
+| `averaged_density` / `burgers_flow` / `subordination_contraction` | `O(iters * n_x * M)` | `O(n_x)` | measure | Closed-form semicircular disorder density `-Im g / pi` and fixed-point Jacobian `sigma^2 |G_A'|`. |
+| `caustic_time(spectrum)` | `O(iters * M)` per candidate gap | `O(M)` | measure | Exact safeguarded-Newton + extended-precision root of `sum_i w_i / (u - lambda_i)^3 = 0`; sub-millisecond. |
+| `shock_time(spectrum)` | `O(n_t * iters * n_x * M)` | `O(n_x)` | measure | Empirical 2% midpoint fill time via 32-point bracket + 18 bisections on `averaged_density`. |
+| `log_potential` / `brown_measure` | `O(n_z * p * k * C)` matrix-free; `O(N^3 + n_z * N^2)` with `exact=True, eta=0` | `O(n_z + k * N)` (`O(N^2)` exact) | yes (needs `rmatvec`) | Hermitized `SLQ` `Tr log` on `R^{2N}` per grid point `z`, or exact Householder Hessenberg + `O(N^2)` pivoted elimination. |
+| `brown_boxplus(A, B)` | `O(n_z * (p * k * C + iters * nfreq * nbins))` | `O(n_z + k * N)` | yes (needs `rmatvec`) | Per-`z` Belinschi-Bercovici subordination on binned symmetrized singular measures. |
 
-The more data you keep, the better conditioned the inverse: full `V` (`O(N²)` data)
-→ exact; boundary measure (`O(N)` data) → ill-posed for sharp operators; eigenvalues
-only → needs regularization (bounded but biased).  *Difficulty = data discarded.*
+---
 
-## Theory transforms
+## 3. `resona.rmt`
 
-| method | time | notes |
-|--------|------|-------|
-| `lift.r_transform / s_transform` | `O(110·n_w·p·k)` | vectorized bisection over `G(z)=Σw/(z−λ)`, ALL w at once (~4× the per-point root-find, tighter than brentq) |
-| `lift.conserved_charge(H, basis)` | `O(|basis|·D²·ω)` commutators + `O(|basis|³)` eigh | dense H; the heavy tool — it FORMS `[H,O_a]` |
-| `solve.catastrophe_solve` | float64 `np.roots` + `mp.polyroots` at `dps=q·target` | budget auto-set by the detected cluster order q |
-| `solve.rayleigh_polish` | `O(iters·N³)` dense solve / `O(iters·k·C)` minres | cubic convergence: iters ≈ 4–6 |
-| `lift.free_convolution` | `O(order³)` | cumulants ↔ moments, small `order` |
-| `lift.carleman_scalar` | `O(order²)` build + `apply` | polynomial-ODE lift |
-| `lift.carleman_gf(p,n,·)` | `O(M³)`, `M=pⁿ` (numpy-vectorized, ~20× the Python loop) | exact GF(p) logic lift; the one genuinely heavy kernel |
-| `beta.beta_spectrum / beta_from` | `O(N)` | inverse-CDF |
-| `defect.richardson` | `O(N)`; `richardson_limit` `O(L²·N)` | extrapolation |
-| `free.free_cumulants / moments_from_cumulants` | `O(n³)` (truncated poly powers) | small n (moments) |
-| `free.order_matrix(seq)` | `O(L·m)` (one-hot prefix counts, one matrix product) | L=2e5 in 15 ms (measured) |
-| `free.rie_clean(λ, q, loo=True)` | `O(N²)` (as the plain RIE) | leave-one-out, scale-covariant |
-| `cost.lift_rank` | `O(k³)` (SVD of a k×k Hankel); `is_extractable` `O(#windows·k³)` | the dial |
-| `cost.extraction_cost / fit_law` | `O(#data)` | the law |
+| Routine | Time / matvec cost | Memory | Matrix-free | Notes |
+|---------|--------------------|--------|-------------|-------|
+| `spikes(X)` / `marchenko_pastur(X)` | `O(D * d^2)` | `O(d^2)` (`O(m * n)` in `fp32`) | dense | Forms smaller Gram in `float64` (or compact `SVD` in `float32` to avoid squaring condition numbers) + iterative MP median fit. |
+| `mp_rank(A, probes=p)` | `O(p * C + p^2 * N + p^3)` | `O(p * N)` | yes | Gaussian sketch rank and unbiased U-statistic effective rank; supports `center=True` without copying sparse data. |
+| `shrink_singular(X)` | `O(B * D * d^2)` (`B` = batch size) | `O(B * m * n)` | dense | Compact `SVD` on the input's own device + `O(d^2)` empirical D-transform (`'optshrink'`) or analytic weights on host. |
+| `clean_covariance(C, q)` | `O(B * n^3)` for matrices; `O(B * n^2)` for eigenvalue vectors | `O(B * n^2)` or `O(B * n)` | dense | `eigh` + `O(n^2)` leave-one-out Stieltjes shrinkage (`mode='multiplicative'` or `'additive'`, direct or `inverse=True` precision). |
+| `conditional_covariance_spikes(X, y)` | `O(n * d^2 + n_perm * n_slices * d^3)` | `O(n * d + d^2)` | dense | Whitens `X` (`(n, d)`), accumulates `SAVE` slice matrices, and calibrates threshold across `n_permutations` shuffles. |
+| `level_spacing_ratio` / `classify_ensemble` / `weyl_exponent` | `O(N log N)` (`O(1)` after sort for `weyl_exponent`) | `O(N)` | measure | Spacing ratios, polynomial CDF unfolding (`R4` tail rigidity), and Möbius-invariant 4-quantile cross-ratios. |
+| `beta_levels` / `fit_beta_levels` / `levels` | `O(N)` (`+ O(p * C)` if `robust=True`) | `O(N)` | measure | Inverse incomplete-Beta quantiles via Lentz continued fraction + Halley polish (`_accel` C99 fast path when built). |
+| `dyson_ensemble(beta, n)` | `O(n^3)` for `beta` in `{1, 2, 4}`; `O(n^2)` otherwise | `O(n^2)` | measure | Dense GOE/GUE/GSE reference draws or Dumitriu-Edelman tridiagonal eigenvalues for general `beta > 0`. |
 
-## The headline
+---
 
-- **Forward = matrix-free.** `of`/`apply` cost the matvec, not `O(N³)` — flat in the
-  measurement. That is the whole library: never form the matrix, never call `eig`.
-- **Inverse = polynomial, and conditioning ∝ data kept.** `from_eigenbasis` is exact
-  (`O(N²)`, full eigenbasis); `from_measure` uses `O(N)` boundary data and is
-  ill-posed for sharp operators; regularization buys robustness at the price of bias.
-- **One heavy kernel:** `lift.carleman_gf` is `O(pⁿ·³)` — exponential in the number of
-  variables (it builds the full GF(p) monomial table); fine for `n ≲ 10`, vectorized.
+## 4. `resona.algebra`
 
-*Measured with the benchmark in the commit that added this file; reproduce by timing
-the methods across `N` and fitting `log(time)` vs `log(N)`.*
+| Routine | Time / matvec cost | Memory | Matrix-free | Notes |
+|---------|--------------------|--------|-------------|-------|
+| `polar(X, solver='svd')` | `O(B * D * d^2 + B * m * n * k_f)` | `O(B * m * n)` | dense | Exact, `'gavish_donoho'`, or `'optshrink'` polar factor + `k_f = 30` Gaussian Freivalds probes per batch slice. |
+| `polar(X, denoise='optshrink', solver='randomized')` | `O(B * q_it * m * n * r + B * (m + n) * r^2)` | `O(B * m * n)` | dense | Adaptive range sketch of width `r ~ spikes + 5` with `cgs2` power steps; avoids full `SVD` on low-rank noisy matrices. |
+| `polar(X, denoise='bulk_filter', solver='polynomial')` | `O(B * D * d^2)` | `O(B * m * n)` | dense | Gram MP bulk cut followed by cubic Newton-Schulz iterations `Z <- (3Z - Z Z^H Z) / 2`. |
+| `joint_diag(ops)` | `O(B * iters * K * n^3)` | `O(B * K * n^2)` | dense | Sweep-based Jacobi rotations on `K` matrices of size `n x n` + `O(K * n^2 * k_f)` Freivalds/stationarity certificate. |
+| `procrustes(A, B)` | `O(B * (m * n^2 + n^3))` | `O(B * (m * n + n^2))` | dense | Cross-covariance `A^H B` followed by `n x n` compact `SVD`; supports `scaling=True` and arbitrary leading batch axes. |
+| `subspace_angles` / `orthogonal_projector` | `O(D * d^2)` | `O(m * n)` (`O(B * m^2)` projector) | dense | Compact `SVD` range extraction + Björck-Golub sine/cosine principal angles. |
+| `streaming_svd(stream, rank)` | `O(N_cols * m * ell + n_blocks * ell^3)` (`ell = rank + oversample`) | `O(m * ell)` | stream | Single-pass Brand incremental `SVD` with QR drift guard and exact triangle-inequality truncation bound. |
+| `hermitian_dilation(X)` | `O(C + C_adj)` per matvec on `LinearOperator`; `O(B * (m + n)^2)` copy if dense | `O(1)` wrapper or `O(B * (m + n)^2)` | yes (with `rmatvec`) | Embeds `X` into `[[0, X], [X^H, 0]]` with eigenvalues `+-sigma(X)`. |
+| `cross_similarity(seq, m)` | `O(L * m + m^2)` | `O(L * m)` | sequence | Prefix one-hot accumulation and single matrix product for sequence length `L` over alphabet size `m`. |
+
+---
+
+## 5. `resona.dynamics`
+
+| Routine | Time / matvec cost | Memory | Matrix-free | Notes |
+|---------|--------------------|--------|-------------|-------|
+| `koopman(snapshots)` | `O(n * T * min(n, T) + r^3)` | `O(n * T)` | dense | Thin `SVD` on snapshots (or increments when `affine=True`), optional shrinkage, `O(n * T * k_f)` probe check, exact rational Schur-Cohn for `r <= 24`. |
+| `reduced_order_model(snapshots, rank)` | `O(n_x * n_t * log n_x + n_x * n_t * min(n_x, n_t))` | `O(n_x * n_t)` | dense | One spatial `FFT` plus two thin `SVD`s on amplitude and modulus-weighted unwrapped phase. |
+| `carleman(coeffs, order)` | `O(order^2)` build | `O(order^2)` | dense (small `order`) | Builds `(order + 1) x (order + 1)` monomial generator for scalar polynomial ODEs. |
+| `carleman_generating_function(p, n, func)` | `O(p^{3n})` | `O(p^{2n})` | dense | Exact Vandermonde Gauss-Jordan lift over `GF(p)` on `M = p^n` monomials; exponential in variable count `n` (practical for `p^n <= 1024`). |
+| `conserved_quantities(H, basis)` | `O(|basis| * N^3 + |basis|^3)` | `O(|basis| * N^2)` | dense | Forms commutators `[H, O_a]` and solves generalized Gram eigenproblem `G c = mu S c`. |
+| `response_kernel_from_eigenbasis(V, Bs)` | `O(m * M * C_B)` | `O(N * m + m * M)` | yes (for `B_j`) | Hellmann-Feynman Jacobian `W_{ij} = v_i^H B_j v_i` with degenerate block diagonalization when `eigvals` are given. |
+| `spectral_hessian(lam, V, Bs)` | `O(M * N^3)` full `V`; `O(m * M * k_minres * C)` partial `V` with `A0` | `O(N^2)` or `O(N * m)` | yes (with `A0`) | Rayleigh-Schrödinger sum over states, or matrix-free Dalgarno-Lewis / Sternheimer `MINRES` solves from `m < N` modes. |
+| `design_perturbation(W, shift)` | `O(m * M * min(m, M))` | `O(m * M)` | dense (`m x M`) | Least-squares or Tikhonov-regularized (`reg > 0`) inverse parameter step `dk`. |
+| `track_branches(..., hermitian=True)` | `O(T * steps * N^3)` (`modes='all'`); `O(T * steps * k_eigsh * C)` (`modes=k`) | `O(N^2)` or `O(N * |k|)` | yes (`modes=k`) | Midpoint Hellmann-Feynman integration with Hungarian eigenvector matching. |
+| `kernel_condition(..., modes=...)` | `O(probes * N^3)` (`'all'`); `O(probes * k_eigsh * C)` (`modes=k`) | `O(N^2)` or `O(N * |k|)` | yes (`modes=k`) | Directional finite-difference Lipschitz curvature of `W(k)` for sizing continuation steps. |
+| `biorthogonal_eigs` / `response_kernel` / `phase_rigidity` / `track_branches(hermitian=False)` / `exceptional_point` | `O(n_evals * N^3)` dense; `O(n_evals * (C_lu + k_arn * C_solve))` with `matrix_free=True` | `O(N^2)` dense; `O(N * bandwidth)` sparse banded | sparse / shift-invert | Left/right eigenpairs via dense `eig` or sparse `LU` / banded `LU` shift-invert Arnoldi. |
+| `thermal_correlator(H, O, beta, ts, N)` | `O(p * k * C)` (single Krylov basis across `ts` when residual passes) | `O(k * N)` | yes | Dynamical correlation `<O(t) O>_beta` by imaginary- and real-time Krylov evolution. |
+
+---
+
+## 6. `resona.defect`
+
+| Routine | Time / matvec cost | Memory | Matrix-free | Notes |
+|---------|--------------------|--------|-------------|-------|
+| `discretization_defect` / `richardson_extrapolate` / `generator_symbol` / `dispersion_phase` / `band_barycentres` | `O(N)` (`O(L^2 * N)` for `richardson_limit` over `L` levels) | `O(N)` | yes (snapshot arrays) | Vectorized defect algebra on solver outputs `P_n, P_{2n}, P_{4n}` without touching the solver internals. |
+| `convergence_order_jumps(D_n, J, n)` | `O(n * C_J)` | `O(N)` | yes | Propagates stationary linear defect `D_{2n} = J^n D_n`. |
+| `smallest_singular_value(A, z)` | `O(k_lanczos * C)` matrix-free; `O(D * d^2)` dense | `O(k * min(m, n))` or `O(m * n)` | yes (needs `rmatvec`) | Thick-restart Lanczos on realified `(A - zI)^* (A - zI)` for square or rectangular operators. |
+| `pseudospectrum` / `pseudospectral_radius` | `O(iters * cost(smallest_singular_value))` (`iters ~ 60` for radius, `len(zs)` for grid) | `O(k * N)` (chunked `<= 256` MiB if dense) | yes (needs `rmatvec`) | Geometric log-bisection on `s_min(A - (z_0 + r * dir)I) < eps` or grid mask evaluation. |
+| `normality_defect(A)` | `O(p * C)` matrix-free; `O(N^3)` dense | `O(p * N)` or `O(N^2)` | yes (needs `rmatvec`) | Median-of-means Rademacher-Hutchinson estimator of `||[A, A^*]||_F^2`. |
+| `hard_points(family, ks, B)` | `O(|ks| * p * k_cg * C)` (`E` float/`'auto'`); `O(|ks| * (p + k_eigsh) * C)` (`E=None`) | `O(p * N)` | yes | Warm-started `block_cg` resolvent susceptibility scan, or CG-free moment-ratio curvature (`E=None`). |
+| `spectral_mismatch(s, ref)` | `O((M_1 + M_2) log(M_1 + M_2))` | `O(M_1 + M_2)` | measure | Exact quantile step-function integration for `W_infty` (`'max'`), `W_1` (`'l1'`), or `W_2` (`'l2'`). |
+
+---
+
+## 7. `resona.solve`
+
+| Routine | Time / matvec cost | Memory | Matrix-free | Notes |
+|---------|--------------------|--------|-------------|-------|
+| `minres(op, b)` | `O(iters * (C + N))` | `O(N)` (7 vectors) | yes | Paige-Saunders recurrence for symmetric/Hermitian indefinite systems, with true-residual verification and up to 3 refinement passes. |
+| `gmres(op, b, restart=m)` | `O(restarts * (m * C + m^2 * N))` | `O(m * N)` | yes | Restarted `GMRES(m)` with `cgs2` orthogonalization and Givens rotations; graceful singular-subspace return (`info = -1`). |
+| `block_cg(op, B)` | `O(iters * (C_block + p * N))` | `O(p * N)` | yes | Simultaneous `CG` on `p` right-hand sides; converged columns drop out of the active block dynamically. |
+| `eigsh(op, N, k)` | `O(restarts * (ncv * C + ncv^2 * N))` | `O(ncv * N)` | yes | Deterministic Wu-Simon thick-restart Lanczos with deflated random-probe continuation to complete degenerate eigenspaces. |
+| `shift_invert_eigs(solve, matvec, N, sigma, nev)` | `O(restarts * (ncv * C_solve + ncv^2 * N))` | `O(ncv * N)` | yes | Restarted shift-invert Arnoldi reusing `S V` across QR restarts without repeating linear solves. |
+| `rayleigh_polish(A, sigma)` | `O(max_iter * k_krylov * C)` matrix-free; `O(max_iter * N^3)` dense | `O(N)` (`O(m * N)` non-symmetric `GMRES`) | yes | Cubic (symmetric) or quadratic (two-sided non-symmetric) Rayleigh-quotient refinement; typically `3` to `6` solves. |
+| `polynomial_roots_exact` / `exact_polynomial` | `O(deg^2)` exact integer GCD + Sturm/Krawczyk at `dps = q * target_digits + 15` | `O(deg * bits)` | polynomial | Exact Yun square-free split, parameter-free cluster order detection `q`, outward-rounded isolating intervals/discs. |
+| `nonsmooth_ravine(func, x0)` | `O(calls * C_oracle + iters * (memory_rank * d + memory_rank^3))` | `O(memory_rank * d)` | oracle `(f, g)` | Limited-memory Shor space dilation (`r`-algorithm) with optional `verify_quasidiff=True` LP/zonotope Demyanov-Rubinov check. |
+| `lift_rank` / `is_extractable` / `extraction_cost` / `fit_cost_law` / `spectral_complexity` | `O(w^3)` Hankel `SVD` (`lift_rank`); `O(M log M)` (`spectral_complexity`) | `O(w^2)` or `O(M)` | signal / measure | Trajectory Hankel effective rank saturation and Chebyshev/CG/MINRES step bounds. |
+
+---
+
+## Optional C99 extension (`resona._core._accel`)
+
+When a C compiler is present during `pip install`, `setup.py` compiles `resona/_core/_accel.c` (also importable at `resona._accel`) as an optional `ISO` `C99` extension using Python's stable `cp311` limited interface on Python 3.11+. If no compiler is available, installation succeeds cleanly and falls back to bit-compatible pure-NumPy implementations.
+
+| Kernel | Subsystems accelerated | Asymptotic improvement | Typical measured speedup |
+|--------|------------------------|------------------------|--------------------------|
+| `golub_welsch` | `operator.probe`, `local_density`, `free.boxplus(level='spectrum')` | `O(k^2)` implicit QL tracking only the first eigenvector row vs `O(k^3)` dense `eigh` | `2x` to `6x` on the quadrature rule itself (overall `probe` runtime is dominated by `matvec` for large `N`). |
+| non-crossing cumulant recursion | `free.cumulants`, `free.moments_from_cumulants`, `free.boxplus` | `O(order^3)` scalar loop with zero temporary array allocations | `9x` at `order = 30` (`0.09 ms -> 0.01 ms`). |
+| `hessenberg_logabsdet` | `free.log_potential(..., exact=True, eta=0)`, `free.brown_measure(..., exact=True)` | `O(N^2)` adjacent-row pivoted elimination per `z` without Python loop overhead (after one `O(N^3)` Hessenberg reduction) | `3x` over vectorized NumPy (`187 ms -> 64 ms` on `N = 200`, `41 x 41` grid) and `64x` over per-point `SVD`. |
+| `beta_ppf` | `rmt.beta_levels`, `rmt.fit_beta_levels`, `rmt.levels` | Fused Lentz continued fraction + Halley polish per quantile | `10^7` quantiles in `3.1 s` (faster than `scipy.stats.beta.ppf` at `6.9 s`). |
+
+---
+
+## GPU and array-API device behavior
+
+`resona._core` dispatches on the array namespace (`numpy`, `torch`, `cupy`, or any Python Array API standard tensor) without copying device tensors back to CPU memory unnecessarily:
+
+1. **Zero-copy matrix and batch routines**: `algebra.polar`, `rmt.shrink_singular`, `algebra.procrustes`, `algebra.orthogonal_projector`, `algebra.hermitian_dilation`, `rmt.spikes`, `defect.smallest_singular_value` (dense), `defect.pseudospectrum` (dense), and `defect.normality_defect` (dense) run their heavy `SVD` or `GEMM` kernels directly on the input tensor's device and return tensors in the same namespace, device, and dtype. Small scalar thresholds or Freivalds checks (`k = 30` vectors) touch only compact summary arrays on the host.
+2. **Matrix-free Krylov routines on device operators**: When `matvec` consumes and returns PyTorch or CuPy tensors, `operator.probe` (both `hermitian=True` and `hermitian=False`, including `engine='kpm'` and `deflate`), `operator.apply`, `operator.quadform`, `operator.local_spectrum`, `operator.local_density`, `operator.grad_trace`, `rmt.mp_rank`, `free.freeness_defect`, `defect.smallest_singular_value`, `defect.normality_defect`, `defect.hard_points`, `solve.minres`, `solve.block_cg`, and `solve.eigsh` allocate their Krylov bases on the device. Only `k`-dimensional scalars `(alpha, beta)` or `k x k` Rayleigh quotients cross to the host. Below `N ~ 2000`, per-step host-device synchronization outweighs GPU bandwidth, so CPU `BLAS` is typically faster; past `N ~ 10000`, GPU execution yields `4x` to `30x` speedups.
+3. **Host-assisted spectral cleaners**: `rmt.clean_covariance`, `algebra.joint_diag`, and `dynamics.koopman` accept device tensors, perform their scalar fixed-point or Jacobi sweeps on the host, and place all output arrays back onto the caller's original device and namespace.
+4. **Precision discipline**: `resona` never silently promotes `float32` tensors to `float64`. Because Lanczos recurrences and log-determinants lose accuracy near `10^{-7}` unit roundoff, use `float64` device tensors whenever you need more than 2 to 3 digits from `SLQ` or stiff linear solves.

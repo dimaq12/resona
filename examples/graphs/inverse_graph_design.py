@@ -1,28 +1,26 @@
 """
-inverse_graph_design.py — choose edge weights so the Laplacian's first K
-eigenvalues match a target, using the spectral Jacobian (Hellmann-Feynman).
-=============================================================================
-WHAT.  Given a graph topology and a target spectrum [λ₁*,...,λ_K*], find edge
-weights w such that the weighted Laplacian's first K eigenvalues match the
-target.  The key ingredient is the spectral Jacobian:
+Choose edge weights so that the first K Laplacian eigenvalues hit a target.
 
-    dλ_k/dw_e = ⟨φ_k, (dL/dw_e) φ_k⟩
+Problem: given a graph topology and a target spectrum [lambda_1*, ..., lambda_K*],
+find edge weights w for which the weighted Laplacian's first K nonzero eigenvalues
+match the target.
 
-where dL/dw_e is the "edge Laplacian" for edge e (a rank-2 update), and φ_k
-is the k-th eigenvector.  This is the Hellmann-Feynman theorem: once you have
-the eigenvectors, the gradient is free — no extra eigensolves.
+The key ingredient is the spectral Jacobian (Hellmann-Feynman):
 
-WHY (speedup).  A naive finite-difference Jacobian costs K+1 eigensolves per
-gradient step (one for the residual, K for each parameter perturbation in the
-general case; or ≥2 per parameter for 2-point FD).  The analytical Jacobian
-costs exactly 1 eigensolver call (for the K eigenpairs) plus O(K·E) cheap
-inner products.  On a graph with E edges and K modes, this is a speedup of
-roughly E/K eigensolves per gradient step — significant when E >> K.
+    d lambda_k / d w_e = <phi_k, (dL/dw_e) phi_k>,
 
-resona's ROLE.  resona.of is called on the final weighted Laplacian to report
-the spectral effective_rank and support as a "health check" on the designed
-graph — confirming the optimised weights produce a well-conditioned operator
-rather than a degenerate one.
+where dL/dw_e is the rank-2 Laplacian of edge e and phi_k the k-th eigenvector.
+Once the eigenvectors are known the gradient costs only inner products, with no
+further eigensolves. dynamics.response_kernel_from_eigenbasis builds J, and
+dynamics.design_perturbation takes the regularized Gauss-Newton step.
+
+Cost comparison: a finite-difference Jacobian needs one extra eigensolve per edge,
+M + 1 per step in total; the analytical Jacobian needs one. With M = 59 edges the
+eigensolve count drops 60x for the same number of steps. Both methods reach a
+similar final error after 20 steps.
+
+At the end operator.probe reads the support and effective rank of the designed
+Laplacian as a quick check that the result is not degenerate.
 
 Run:  python3 examples/graphs/inverse_graph_design.py
 """
@@ -32,7 +30,7 @@ import numpy as np
 from scipy import sparse
 from scipy.sparse.linalg import eigsh
 import resona
-from resona import wkernel as wk  # spectral Jacobian primitive: W[k,e] = v_k^T B_e v_k
+from resona import dynamics  # spectral Jacobian W[k,e] = v_k^T B_e v_k and its regularized inverse
 
 rng = np.random.default_rng(7)
 
@@ -73,8 +71,8 @@ def edge_laplacians(N: int) -> list:
 # ---------------------------------------------------------------------------
 
 def spectral_jacobian(eigvecs: np.ndarray, edge_laps: list, K: int) -> np.ndarray:
-    """J[k, e] = dλ_k/dw_e — routed through resona.wkernel (Hellmann-Feynman)."""
-    return wk.wkernel(eigvecs, edge_laps)
+    """J[k, e] = dλ_k/dw_e by Hellmann-Feynman."""
+    return dynamics.response_kernel_from_eigenbasis(eigvecs, edge_laps)
 
 
 # ---------------------------------------------------------------------------
@@ -86,7 +84,7 @@ K = 30      # modes to match (out of N-1=59 non-zero; K/M ≈ 0.51)
 M = N - 1   # edges (path graph: exactly N-1)
 
 print("=" * 72)
-print(f"INVERSE GRAPH DESIGN — Hellmann-Feynman Jacobian (N={N}, K={K}, M={M})")
+print(f"Inverse graph design with the Hellmann-Feynman Jacobian (N={N}, K={K}, M={M})")
 print(f"  (K/M = {K/M:.2f}: well-determined when K ≈ M)")
 print("=" * 72)
 
@@ -123,10 +121,10 @@ for step in range(HF_STEPS):
     err = float(np.max(np.abs(residual)))
     hf_errors.append(err)
 
-    J = spectral_jacobian(phi_cur, edge_laps, K)      # O(K·M) — one eigsolve
-    # Gauss-Newton step via resona.wkernel.design — the regularized inverse of the
-    # spectral Jacobian (SVD form, Tikhonov dial reg).  No hand-formed normal equations.
-    dw = wk.design(J, residual, reg=1e-3)
+    J = spectral_jacobian(phi_cur, edge_laps, K)      # O(K·M), one eigensolve
+    # Gauss-Newton step from the regularized (Tikhonov, SVD form) inverse of the
+    # spectral Jacobian. No hand-formed normal equations.
+    dw = dynamics.design_perturbation(J, residual, reg=1e-3)
     w_hf = np.clip(w_hf - dw, 0.05, 5.0)
 
 hf_ms = (time.perf_counter() - t_hf) * 1000
@@ -180,12 +178,12 @@ print(f"\n  Convergence (max |Δλ|):")
 print(f"    HF  step 1→{HF_STEPS}: {hf_errors[0]:.3e} → {hf_errors[-1]:.3e}")
 print(f"    FD  step 1→{FD_STEPS}: {fd_errors[0]:.3e} → {fd_errors[-1]:.3e}")
 
-# ---------- resona health-check on the designed Laplacian ---------------
+# ---------- spectral check of the designed Laplacian ---------------------
 
-print(f"\n  resona spectral health-check on the HF-designed Laplacian:")
+print(f"\n  operator.probe check of the HF-designed Laplacian:")
 L_hf = path_laplacian(N, w_hf)
 mv_hf = lambda v: L_hf @ v
-s_hf = resona.of(mv_hf, N, k=48, probes=12)
+s_hf = resona.probe(mv_hf, N, krylov_dim=48, probes=12)
 eff_r = s_hf.effective_rank()
 lo, hi = s_hf.extreme()
 print(f"    support=[{lo:.4f}, {hi:.4f}], eff_rank={eff_r:.1f} / {N}")
@@ -195,5 +193,5 @@ print()
 print("=" * 72)
 print(f"  HF Jacobian: 1 eigsolve/step + O(K·M) dot products = {hf_eig_count} total.")
 print(f"  FD Jacobian: {M+1} eigsolves/step = {fd_eig_count} total. Ratio: {speedup_eigs:.0f}x.")
-print(f"  Hellmann-Feynman is exact — no finite-difference noise in the gradient.")
+print(f"  The Hellmann-Feynman gradient is exact: no finite-difference step to tune.")
 print("=" * 72)

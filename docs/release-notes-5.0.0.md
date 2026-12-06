@@ -6,7 +6,7 @@ spectral measure, composes free operators through the R/S-transforms, linearizes
 nonlinear and transport dynamics, and certifies what it reports.
 
 Every number below is printed by a test or measured on one machine (32-core x86,
-RTX 5090, best of N). The full list is in [`CHANGELOG.md`](CHANGELOG.md).
+RTX 5090, best of N). The full list is in [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## 1. The release in three lines
 

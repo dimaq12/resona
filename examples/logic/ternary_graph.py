@@ -1,53 +1,33 @@
 """
-ternary_graph.py — 3-valued edge graph: ternary Laplacian + resona spectral fingerprint.
-==========================================================================================
-WHAT.  Build a graph whose edges carry TERNARY weights from {0, 1, 2}:
-  0 = no connection  (edge absent)
-  1 = weak link      (soft / co-occurrence relation)
-  2 = strong link    (implication / hard logical constraint)
+A graph with three-valued edge labels, read through its Laplacian spectrum.
 
-We build a ternary Laplacian L_T — weak edges get real weight 0.5, strong edges
-get real weight 2.0 (4x contrast) — then pass it to resona.of which reads the
-spectral fingerprint WITHOUT calling eig: effective rank, spectral moments, the
-spectral density curve, the free cumulants κ₁..κ₄ (s.cumulants — they obey the
-exact scaling law κ_n → cⁿκ_n under weight contrast c), the condition number
-(s.condition — valid because the +0.01 shift makes L_T PD), and the Beta-closure
-spectrum (s.levels), whose residual against dense eig doubles as a block-
-structure detector.
+Edges carry labels from {0, 1, 2}: 0 = absent, 1 = weak link, 2 = strong link.
+The labels become real Laplacian weights (weak 0.5, strong 2.0, a 4x contrast),
+plus a +0.01 diagonal shift that makes L positive definite. operator.probe then
+reads a spectral fingerprint by stochastic Lanczos quadrature, without calling
+eig:
+- the effective rank (participation ratio Tr(L)^2 / Tr(L^2)), the mean
+  eigenvalue and the spread;
+- the first four free cumulants (free.cumulants), which scale as
+  kappa_n -> c^n kappa_n when all weights are multiplied by c;
+- the condition number s.condition(), meaningful because L is positive definite;
+- the Beta-closure spectrum rmt.levels(s, n), compared with dense eigvalsh.
 
-Three graph families are compared:
-  A. PURE RANDOM WEAK:    all edges label=1, Erdos-Renyi-style
-  B. PURE RANDOM STRONG:  all edges label=2
-  C. MIXED TERNARY:       ~60% weak, ~40% strong (realistic logical network)
+Three graphs share one stochastic block model topology (8 cliques of 10 nodes,
+5% inter-cluster edges): all weak, all strong, and mixed (40% strong).
 
-WHY THIS MATTERS.  A standard (binary) graph uses weights in {0,1}, encoding
-only presence/absence.  Ternary weights encode LOGICAL COMMITMENT LEVEL.  The
-ratio of strong to weak edges shifts the spectral effective rank: a graph of
-purely strong edges is more spectrally CONCENTRATED (lower r_eff) than one
-with only weak edges, because the strong-edge clusters dominate the low-
-frequency eigenmodes.
+What the run shows: multiplying every weight by 4 multiplies the mean eigenvalue
+by 4 and kappa_n by about 4^n, and leaves the participation ratio unchanged, since
+that ratio is scale invariant (only the small shift breaks the invariance). Mixing
+weak and strong edges does lower it, from 70.6 to 66.4 of 80. The Beta closure
+assumes a smooth spectrum, and its 12% residual on the mixed graph reflects the
+block structure that a smooth shape cannot represent.
 
-RESONA / LIFT CONNECTION.  The ternary edge labels are a GF(3) signal on the
-edge set: label in {0,1,2} mod 3.  The Carleman multiplication table of
-ternary_carleman.py tells us how these labels compose under product (0->absorb,
-1->identity, 2->flip).  The graph Laplacian is the degree-1 Fourier mode of
-this product structure.  resona.of reads its spectral effective rank — the
-"dimension count" of the logical network — matrix-free via Stochastic Lanczos
-Quadrature, the same engine used throughout resona for operator spectra.
+Limitation: the Laplacian is real. The GF(3) labels are used only as weights; a
+genuine GF(3) operator would need cube roots of unity and complex spectral
+analysis, which this example does not attempt.
 
-r_eff = exp( H[ spectral density ] ), where H is Shannon entropy.
-r_eff = n  =>  flat spectrum (uniform eigenvalues, maximally spread).
-r_eff << n =>  spectrum concentrated on a few modes (structured clusters).
-
-HONEST CAVEAT.  The Laplacian here is real-valued (standard graph theory),
-not a GF(3) operator.  A true GF(3) Laplacian uses cube-root-of-unity
-eigenvalues and requires a complex spectral analysis — that is beyond standard
-real-symmetric Laplacians.  What we show: ternary LABELS as edge WEIGHTS in a
-real Laplacian, combined with resona's spectral probe.  The GF(3)/Carleman
-connection is conceptually correct (labels are GF(3) signals, composition is
-GF(3) multiplication) but the spectral algebra is real, not GF(3).
-
-Run:  cd /home/dima/resona && python3 examples/logic/ternary_graph.py
+Run:  python3 examples/logic/ternary_graph.py
 """
 
 import sys, os, time
@@ -55,10 +35,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 import numpy as np
 from scipy import sparse
 import resona
+from resona import free, rmt
 
 
 # ---------------------------------------------------------------------------
-# 1.  GRAPH CONSTRUCTION
+# 1.  Graph construction
 # ---------------------------------------------------------------------------
 
 WEIGHT_MAP = {1: 0.5, 2: 2.0}   # GF(3) label -> real weight; 4x contrast
@@ -72,8 +53,7 @@ def clustered_ternary_graph(n_clusters, cluster_size, inter_prob,
     Inter-cluster edges: present with probability inter_prob.
     Labels assigned by strong_fraction (fraction of edges that get label=2).
 
-    This produces a STRUCTURED graph where spectral concentration is visible:
-    strong intra-cluster edges create tight cliques that dominate the low modes.
+    The result is a structured graph: tight cliques joined by a few sparse links.
     """
     rng = np.random.default_rng(seed)
     n = n_clusters * cluster_size
@@ -119,18 +99,18 @@ def build_ternary_laplacian(n, edge_list):
 
 
 # ---------------------------------------------------------------------------
-# 2.  SPECTRAL FINGERPRINT VIA RESONA
+# 2.  Spectral fingerprint via operator.probe
 # ---------------------------------------------------------------------------
 
 def spectral_fingerprint(L):
-    """Run resona.of, return dict with key spectral metrics.
+    """Probe L and return a dict with key spectral metrics.
 
-    resona.moment(p) returns Tr(A^p).  Mean eigenvalue = Tr(L)/n.
+    s.moment(p) returns Tr(L^p).  Mean eigenvalue = Tr(L)/n.
     Variance = Tr(L^2)/n - (Tr(L)/n)^2.
     """
     n = L.shape[0]
     matvec = lambda x: L @ x
-    sp = resona.of(matvec, n, k=min(48, n - 1), probes=16, seed=7)
+    sp = resona.probe(matvec, n, krylov_dim=min(48, n - 1), probes=16, seed=7)
     r_eff    = sp.effective_rank()
     trace1   = sp.moment(1)          # Tr(L)
     trace2   = sp.moment(2)          # Tr(L^2)
@@ -139,15 +119,15 @@ def spectral_fingerprint(L):
     xs       = np.linspace(0.01, mean_lam + 4 * spread + 0.1, 300)
     rho      = sp.density(xs)
     peak     = float(xs[np.argmax(rho)])
-    # Deeper hub readouts from the SAME Spectral object (no extra matvecs):
-    kappa    = tuple(sp.cumulants(4))   # free cumulants — additive coordinates
+    # Further reads from the same spectrum (no extra matvecs):
+    kappa    = tuple(free.cumulants(sp, 4, on="probe"))   # free cumulants, additive coordinates
     cond     = sp.condition()           # κ = λ_max/λ_min (valid: L is PD, +0.01 shift)
     return dict(n=n, r_eff=r_eff, mu1=mean_lam, spread=spread, peak=peak,
                 kappa=kappa, cond=cond), sp
 
 
 # ---------------------------------------------------------------------------
-# 3.  GF(3) LABEL ARITHMETIC  (from ternary_carleman.py)
+# 3.  GF(3) label arithmetic (as in ternary_carleman.py)
 # ---------------------------------------------------------------------------
 
 def ternary_product(a, b):
@@ -170,18 +150,17 @@ def edge_product_spectrum(edge_list):
 
 
 # ---------------------------------------------------------------------------
-# 4.  MAIN
+# 4.  Main
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
     # Stochastic block model: 8 clusters of 10 nodes each = 80 total
     # Intra-cluster: all connected (dense cliques).
     # Inter-cluster: sparse (5% probability).
-    # The clique structure makes spectral concentration measurable.
     K = 8; M = 10   # 8 clusters x 10 nodes = 80 nodes
 
     print("=" * 72)
-    print("TERNARY GRAPH — 3-valued edge weights, spectral fingerprint via resona")
+    print("Ternary graph: 3-valued edge weights, spectral fingerprint via operator.probe")
     print("=" * 72)
     print(f"  Stochastic block model: {K} clusters x {M} nodes = {K*M} nodes total")
     print(f"  Intra-cluster: all edges present.  Inter-cluster: ~5% sparsity.")
@@ -196,7 +175,7 @@ if __name__ == "__main__":
     ]
 
     results = []
-    spectra = []   # (Spectral, Laplacian) per config — for the deeper hub readouts
+    spectra = []   # (spectrum, Laplacian) per config, for the reads below
     for label, s_frac in configs:
         n, edges = clustered_ternary_graph(K, M, inter_prob=0.05,
                                            strong_fraction=s_frac, seed=42)
@@ -234,15 +213,11 @@ if __name__ == "__main__":
     print(f"    mixed      r_eff = {r_mixed:.2f}  (r_eff/n = {r_mixed/n_nodes:.3f})")
     print()
 
-    # Honest assessment
     if abs(r_strong - r_weak) / r_weak < 0.02:
-        print(f"  NOTE: r_eff(weak) ~= r_eff(strong) (differ by <2%).")
-        print(f"  For clustered-but-complete-clique graphs, the Laplacian's spectral")
-        print(f"  entropy is dominated by graph TOPOLOGY (cluster structure), not just")
-        print(f"  edge weights.  The 4x weight contrast shifts mean_lam by 4x but leaves")
-        print(f"  r_eff nearly unchanged because all cliques remain equally tight.")
-        print(f"  Spectral concentration emerges more strongly when TOPOLOGY is varied")
-        print(f"  (e.g. some cliques fully connected with strong, others sparse with weak).")
+        print(f"  r_eff(weak) and r_eff(strong) differ by less than 2%. The participation")
+        print(f"  ratio Tr(L)²/Tr(L²) is invariant under a uniform weight scaling, so the")
+        print(f"  4x contrast moves mean_lam by 4x and leaves r_eff unchanged (up to the")
+        print(f"  +0.01 shift). Mixing weak and strong edges changes the shape and lowers r_eff.")
     else:
         delta = (r_weak - r_strong) / r_weak * 100
         print(f"  r_eff drops by {delta:.1f}% going from all-weak to all-strong.")
@@ -252,10 +227,10 @@ if __name__ == "__main__":
     print(f"  Mean eigenvalue ratio (strong/weak): "
           f"{results[1][3]['mu1']/results[0][3]['mu1']:.2f}x  (= weight ratio 2.0/0.5 = 4x, as expected)")
 
-    # ── Deeper hub readouts (same Spectral objects, no extra matvecs) ────────
+    # Further reads from the same spectra (no extra matvecs)
     print()
-    print(f"  Free-cumulant fingerprint κ₁..κ₄ (s.cumulants — the coordinates that")
-    print(f"  ADD under free convolution; weight scaling w → c·w sends κ_n → cⁿ·κ_n):")
+    print(f"  Free-cumulant fingerprint κ₁..κ₄ (free.cumulants: the coordinates that")
+    print(f"  add under free convolution; weight scaling w → c·w sends κ_n → cⁿ·κ_n):")
     for lbl, _, _, fp, _, _ in results:
         k1, k2, k3, k4 = fp['kappa']
         print(f"    {lbl:24s}  κ₁={k1:7.3f}  κ₂={k2:8.2f}  κ₃={k3:9.1f}  κ₄={k4:11.1f}")
@@ -263,21 +238,20 @@ if __name__ == "__main__":
     print(f"    scaling check (strong/weak): κ₁ ratio = {ks[0]/kw[0]:.2f} (≈ 4¹)   "
           f"κ₂ ratio = {ks[1]/kw[1]:.2f} (≈ 4² = 16)")
     print()
-    print(f"  PD health-check via s.condition() (valid: the +0.01 shift makes L PD;")
+    print(f"  Condition number s.condition() (valid: the +0.01 shift makes L positive definite;")
     print(f"  κ here reads λ_max in units of the regularised zero mode):")
     for (lbl, _, _, fp, _, _) in results:
         print(f"    {lbl:24s}  κ = {fp['cond']:10.1f}")
     print()
     sp_mix, L_mix = spectra[2]
     lam_dense = np.sort(np.linalg.eigvalsh(L_mix.toarray()))
-    lam_beta = sp_mix.levels(len(lam_dense))
+    lam_beta = rmt.levels(sp_mix, len(lam_dense))
     lvl_err = np.abs(lam_beta - lam_dense)
     rel = lvl_err.mean() / max(lam_dense.std(), 1e-12)
-    print(f"  Beta-closure spectrum (mixed graph): s.levels({len(lam_dense)}) vs dense eigvalsh")
+    print(f"  Beta-closure spectrum (mixed graph): rmt.levels(s, {len(lam_dense)}) vs dense eigvalsh")
     print(f"    mean |Δλ| = {lvl_err.mean():.3f}  ({rel*100:.1f}% of the spectral spread)")
-    print(f"    The Beta closure assumes a SMOOTH spectrum; its residual here is a")
-    print(f"    structure detector — the SBM's clique band deviates from the smooth")
-    print(f"    maximum-entropy shape exactly where the 8 block modes sit.")
+    print(f"    The Beta closure assumes a smooth spectrum; the residual reflects the")
+    print(f"    block structure of the graph, which a smooth shape cannot represent.")
 
     print()
     print(f"  GF(3) edge label product distribution:")
@@ -286,18 +260,13 @@ if __name__ == "__main__":
         print(f"    {lbl:24s}  {dist}")
 
     print()
-    print(f"  RESONA: spectral fingerprint computed MATRIX-FREE via resona.of")
-    print(f"  (Stochastic Lanczos Quadrature on L_T matvec, no eig called, n={n_nodes}).")
-    print(f"  (One dense eigvalsh appears above ONLY as ground truth for the")
-    print(f"   s.levels Beta-closure check — the fingerprint itself never calls eig.)")
-    print(f"  r_eff = exp(H[spectral density]) measures the 'dimension' of the graph's")
-    print(f"  logical space: how many independent modes the ternary-weighted Laplacian spans.")
+    print(f"  The fingerprint is computed matrix-free by operator.probe (stochastic")
+    print(f"  Lanczos quadrature on the L_T matvec, n={n_nodes}). The one dense eigvalsh")
+    print(f"  above serves only as ground truth for the Beta-closure check.")
+    print(f"  r_eff = Tr(L)²/Tr(L²) is the participation ratio: roughly how many")
+    print(f"  eigenvalues carry the spectral weight.")
     print()
-    print(f"  LIFT FRAMING: ternary edge labels in GF(3) are Carleman basis elements at")
-    print(f"  degree 1.  The Laplacian IS the linear (degree-1) Carleman operator on the")
-    print(f"  graph's function space.  ternary_carleman.py gives the full quadratic lift.")
-    print()
-    print(f"  CAVEAT: this Laplacian is real-valued.  A proper GF(3) Laplacian would use")
+    print(f"  Limitation: this Laplacian is real-valued. A GF(3) Laplacian would use")
     print(f"  cube-root-of-unity eigenvalues; that requires complex-valued spectral analysis")
     print(f"  and is outside the scope of this demo.")
     print("=" * 72)

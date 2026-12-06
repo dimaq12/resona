@@ -835,7 +835,7 @@ fifth was demoted by its own table and NOT shipped).  Boundary contract held:
 - 96 tests; the ratchet stayed clean throughout.
 
 ## [1.2.0] — 2026-06-12
-The epic (see [EPIC.md](EPIC.md)) — three contracts held throughout: zero new
+The epic (see EPIC.md) — three contracts held throughout: zero new
 top-level verbs, the metric ratchet (full-gallery diff at every phase, zero
 regressions), pre-registered honest limits.
 - **Certificates**: `s.trace(f, certified=True, support=)` → Gauss–Radau

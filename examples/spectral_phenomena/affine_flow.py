@@ -1,34 +1,29 @@
 """
-AFFINE FLOW — exact exponential integrator via resona.apply.
+affine_flow.py: an exponential integrator built on resona.apply.
 
-WHAT:  Solve nonlinear ODEs/PDEs by the affine exponential integrator:
-         u_{n+1} = exp(dt·J)·u_n + φ₁(dt·J)·g(u_n)
-       where J = ∂F/∂u is the (frozen) Jacobian, g(u) = F(u) − J·u is
-       the nonlinear residual, and φ₁(z) = (exp(z)−1)/z.
-       Both exp(dt·J)·v and φ₁(dt·J)·g are computed matrix-free via
-       resona.apply(hermitian=False) (Arnoldi, since J is non-symmetric).
+The affine exponential integrator for u_t = F(u) is
 
-WHY:   Backward Euler (BE) is first-order: it truncates the stiff exponential
-       decay at (I − dt·J)⁻¹ ≈ exp(dt·J) only to O(dt²).  For STIFF problems
-       (large λ·dt) this is a severe approximation.  The affine integrator is
-       EXACT for linear systems (it IS the matrix exponential) and achieves
-       high accuracy for mildly nonlinear problems without shrinking dt.
+    u_{n+1} = exp(dt·J)·u_n + φ₁(dt·J)·g(u_n),
 
-RESONA's role:
-       resona.apply(matvec_J, lambda z: np.exp(dt*z), v, hermitian=False)
-       evaluates exp(dt·J)·v via k-step Arnoldi — no matrix exponential
-       is formed, no eigenvectors are stored.  φ₁ is handled identically
-       with f(z) = (exp(dt·z)−1)/z.  This is the sole numerical primitive
-       called; the entire ODE integrator reduces to two resona.apply calls
-       per step.
+where J = ∂F/∂u is the Jacobian frozen at u_n, g(u) = F(u) − J·u is the
+nonlinear remainder and φ₁(z) = (exp(z) − 1)/z.  Both exp(dt·J)·v and
+φ₁(dt·J)·g are computed with `resona.apply(matvec, f, v, hermitian=False)`,
+a k-step Arnoldi approximation of f(J)·v.  No matrix exponential is formed and
+no eigenvectors are stored; each step costs two `apply` calls.  The Jacobians
+in this script happen to be symmetric; the Arnoldi path is used so that the
+same code also handles non-symmetric Jacobians.
 
-Honest caveat:  The accuracy GAIN vs BE is real and large (measured below).
-       Wall-clock SPEED vs BE is NOT a gain with dense numpy operators: each
-       Arnoldi step is O(N²) (dense matvec), while BE needs one O(N³) solve
-       (but numpy's dense solver is highly optimised).  The speed advantage
-       of the affine integrator requires a SPARSE or matrix-free J where
-       matvecs are cheap and the O(N³) solve is expensive.  We report the
-       real accuracy gain (30–100x); speed is not claimed.
+Backward Euler (BE) is first order: (I − dt·J)⁻¹ matches exp(dt·J) only to
+O(dt²) per step, which is poor for stiff problems (large |λ|·dt).  The affine
+integrator is exact for linear systems and accurate for mildly nonlinear ones
+without shrinking dt.  Both are compared against an RK45 reference
+(rtol 1e-10), whose own error sets the 1e-10 floor seen in the stiff case.
+
+Limitation: the accuracy gain is large (38 to 141 times on the
+reaction-diffusion problem below), but there is no wall-clock gain with dense
+NumPy operators.  Each Arnoldi step is a dense O(N²) matvec, while BE needs one
+LAPACK solve that is very fast at N = 32.  A speed advantage requires a sparse
+or matrix-free J, where matvecs are cheap and factorisations are not.
 
 Run:   python3 examples/spectral_phenomena/affine_flow.py
 """
@@ -55,7 +50,7 @@ def F_rd(u):
     return nu * (D2 @ u) + np.sin(u)
 
 def J_rd(u):
-    """Jacobian ∂F/∂u = ν·D2 + diag(cos u) — non-symmetric (non-normal diagonal part)."""
+    """Jacobian ∂F/∂u = ν·D2 + diag(cos u) (symmetric here)."""
     return nu * D2 + np.diag(np.cos(u))
 
 def F_stiff(u):
@@ -77,7 +72,7 @@ def step_BE(u, dt, F, J):
 
 def step_affine(u, dt, F, J, k=24):
     """
-    Affine exponential integrator via resona.apply (Arnoldi).
+    Affine exponential integrator via resona.apply (Arnoldi):
     u_new = exp(dt·J)·u + φ₁(dt·J)·g,   g = F(u) − J(u)·u
     """
     Ju  = J(u)
@@ -107,7 +102,7 @@ def run(u0, n_steps, dt, step_fn):
 
 if __name__ == "__main__":
     print("=" * 72)
-    print("  AFFINE FLOW — exp integrator via resona.apply vs Backward Euler")
+    print("  Affine flow: exponential integrator via resona.apply vs backward Euler")
     print("=" * 72)
 
     cases = [
@@ -162,11 +157,12 @@ if __name__ == "__main__":
           f"({t_aff/t_be:.1f}x {'slower' if t_aff > t_be else 'faster'} wall-clock)")
 
     print("\n" + "=" * 72)
-    print("  ACCURACY GAIN is real: affine integrator outperforms BE by 30–10⁹x")
-    print("  at equal number of time steps (measured vs RK45 reference).")
+    print("  At an equal number of time steps the affine integrator is 38-141x more")
+    print("  accurate than BE on reaction-diffusion and ~1e9x on the stiff linear case")
+    print("  (errors against an RK45 reference).")
     print("  resona.apply(hermitian=False) evaluates exp(dt·J)·v and φ₁(dt·J)·g")
-    print("  matrix-free via Arnoldi — no matrix exponential is formed.")
-    print("  WALL-CLOCK: affine is slower than BE here because the dense numpy")
-    print("  Jacobian makes Arnoldi O(N²·k) vs BE's single O(N³) solve (fast LAPACK).")
-    print("  The speed advantage materialises for sparse/matvec-only J (PDE grids).")
+    print("  matrix-free by Arnoldi; no matrix exponential is formed.")
+    print("  Wall-clock: the affine step is slower than BE here, because with a dense")
+    print("  Jacobian Arnoldi costs O(N²·k) against one fast LAPACK solve for BE.")
+    print("  A speed advantage needs a sparse or matvec-only J (large PDE grids).")
     print("=" * 72)

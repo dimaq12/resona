@@ -1,31 +1,31 @@
 """
 quantum/laptop_quantum.py
 ==============================================================================
-J1-J2 HEISENBERG SPIN CHAIN AT SCALE — ground energy and trace monomials,
-no diagonalization, no dense matrix.
+The J1-J2 Heisenberg chain at scale: ground energy and trace moments with no
+diagonalization and no dense matrix.
 
-THE PROBLEM.  The frustrated J1-J2 Heisenberg chain
+The problem.  The frustrated J1-J2 Heisenberg chain
 
     H = J1 Σ Sᵢ·Sᵢ₊₁  +  J2 Σ Sᵢ·Sᵢ₊₂       (J1=1, J2=0.5)
 
-at L=16 has D = 2^16 = 65536 states.  Full diagonalization requires O(D³) ≈
-2.8×10¹⁴ floating-point operations and O(D²) ≈ 32 GB memory — infeasible on
-any single machine.  The Hilbert-space matrix itself has ~4.3×10⁹ elements.
+has D = 2^16 = 65536 states at L=16.  Full diagonalization needs O(D³) ≈
+2.8×10¹⁴ floating-point operations and O(D²) ≈ 32 GB of memory; the dense
+matrix alone has about 4.3×10⁹ entries.
 
-WHAT WE DO INSTEAD.  We never store H.  A matrix-free matvec applies H to a
-vector in O(D·L) time.  resona.of(matvec, N) uses stochastic Lanczos quadrature
-(SLQ) to read:
-  • E₀  = s.extreme()[0]          ground energy,  O(probes·k·D) matvecs
-  • Tr(H^p) = s.moment(p)         spectral monomials, same cost
+What we do instead.  H is never stored.  A matrix-free matvec applies H to a
+vector in O(D·L) time, and resona.probe(matvec, N) uses stochastic Lanczos
+quadrature (SLQ) to read
+  • E₀  = s.extreme()[0]          the ground energy, O(probes·k·D) work
+  • Tr(H^p) = s.moment(p)         the spectral moments, at the same cost
 
-Calibration note: The ground energy from SLQ/Lanczos is a rigorous UPPER BOUND
-(variational principle), and at k=48 probes=8 it is typically within ~1% of the
-true E₀ for these system sizes.  The trace monomials Tr(H^p)/D are unbiased
-stochastic estimators with statistical noise ∝ 1/√(probes).
+Calibration.  The Lanczos ground energy is a rigorous upper bound (variational
+principle); at k=48, probes=8 it is typically within about 1% of the true E₀
+for these sizes.  The moments Tr(H^p)/D are unbiased stochastic estimates with
+noise ∝ 1/√probes.
 
-WHY IT MATTERS.  At L=16 the dimensional hierarchy flips completely:
-  eigh: 2.8×10¹⁴ FLOP, ~32 GB RAM — impossible.
-  matvec: O(D·L) ≈ 10⁶ FLOP per apply — laptop in seconds.
+Scale.  At L=16:
+  eigh: 2.8×10¹⁴ flops and about 32 GB of RAM.
+  matvec: O(D·L) ≈ 10⁶ flops per application, seconds on a laptop.
 
 Run:  python3 examples/quantum/laptop_quantum.py
 """
@@ -70,11 +70,11 @@ def build_j1j2(L, J1=1.0, J2=0.5):
 
 if __name__ == "__main__":
     print("=" * 74)
-    print("J1-J2 HEISENBERG SPIN CHAIN — ground energy + trace monomials, no eigh")
+    print("J1-J2 Heisenberg chain: ground energy and trace moments, no eigh")
     print("=" * 74)
     print("  H = J1 Σ Sᵢ·Sᵢ₊₁ + J2 Σ Sᵢ·Sᵢ₊₂  (J1=1, J2=0.5, periodic)")
-    print("  resona.extreme() → E₀ (matrix-free Lanczos upper bound)")
-    print("  resona.moment(p) → Tr(H^p) (Hutchinson stochastic estimator)\n")
+    print("  s.extreme() → E₀ (matrix-free Lanczos upper bound)")
+    print("  s.moment(p) → Tr(H^p) (stochastic trace estimate)\n")
 
     # Small-L exact comparison table
     print(f"  {'L':>3}  {'D=2^L':>7}  {'E0/L exact':>12}  {'E0/L resona':>12}  "
@@ -89,7 +89,7 @@ if __name__ == "__main__":
         exact_e0 = np.linalg.eigvalsh(H.toarray())[0]
 
         t0 = time.perf_counter()
-        s = resona.of(matvec, D, k=64, probes=12)
+        s = resona.probe(matvec, D, krylov_dim=64, probes=12)
         E0_res = s.extreme()[0]
         m2 = s.moment(2) / D
         t_ms = (time.perf_counter() - t0) * 1e3
@@ -98,7 +98,7 @@ if __name__ == "__main__":
         print(f"  {L:>3}  {D:>7}  {exact_e0/L:>12.5f}  {E0_res/L:>12.5f}  "
               f"{err_pct:>5.2f}%  {m2:>10.5f}  {t_ms:>9.1f}")
 
-    # Scale-up: L=14 and L=16 — eigh impossible
+    # Scale-up: L=14 and L=16, where eigh is out of reach
     print()
     print(f"  {'L':>3}  {'D':>7}  {'eigh FLOP':>14}  {'E0/L resona':>12}  "
           f"{'Tr(H²)/D':>10}  {'Tr(H⁴)/D':>10}  {'time s':>7}")
@@ -111,7 +111,7 @@ if __name__ == "__main__":
         matvec = lambda v, H=H: H @ v
 
         t0 = time.perf_counter()
-        s = resona.of(matvec, D, k=48, probes=8)
+        s = resona.probe(matvec, D, krylov_dim=48, probes=8)
         E0_res = s.extreme()[0]
         m2 = s.moment(2) / D
         m4 = s.moment(4) / D
@@ -125,6 +125,6 @@ if __name__ == "__main__":
     print("  Calibration: E0/L resona is a Lanczos upper bound, typically <1% above")
     print("  the true ground energy.  Tr(H^p)/D are unbiased stochastic estimates.")
     print()
-    print(f"  L=16: eigh needs ~{(1<<16)**3:.1e} FLOP + ~{(1<<16)**2*8/1e9:.0f} GB RAM — infeasible.")
+    print(f"  L=16: eigh needs ~{(1<<16)**3:.1e} FLOP + ~{(1<<16)**2*8/1e9:.0f} GB RAM: infeasible.")
     print(f"        resona needs O(D·L·k·probes) ≈ {(1<<16)*16*48*8:.2e} FLOP,  O(D) memory.")
     print("=" * 74)

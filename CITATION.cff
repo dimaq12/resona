@@ -1,7 +1,17 @@
 cff-version: 1.2.0
 message: "If you use resona in research, please cite this software."
-title: "resona: matrix-free operator spectroscopy"
+title: "resona: spectral algebra of operators and data, matrix-free"
+abstract: >-
+  resona is a Python library that reads the spectrum of an operator from
+  matrix-vector products alone, composes spectra with free probability, separates
+  signal from random-matrix noise, and computes certified factorisations,
+  polynomial roots and nonsmooth minimisers. It is organised in seven subsystems
+  (operator, free, rmt, algebra, dynamics, defect, solve) around a shared kernel,
+  depends only on NumPy, and keeps CuPy, PyTorch and array-API inputs on their
+  device.
 type: software
+version: "6.0.0"
+date-released: "2026-12-06"
 authors:
   - family-names: Sierikov
     given-names: Dmitry
@@ -9,3 +19,10 @@ license: MIT
 repository-code: "https://github.com/dimaq12/resona"
 doi: "10.5281/zenodo.24735154"
 url: "https://doi.org/10.5281/zenodo.20667850"
+keywords:
+  - spectral methods
+  - stochastic Lanczos quadrature
+  - free probability
+  - random matrix theory
+  - matrix-free linear algebra
+  - certified computation

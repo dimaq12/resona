@@ -1,28 +1,24 @@
-"""
-resolvent_algebra/subordination_chaos.py
-=============================================================================
-THE EDGE OF CHAOS OF THE SPECTRAL COMPUTATION — where the defect lives.
+"""subordination_chaos.py: the contraction rate of the Pastur fixed point.
 
-The averaged resolvent of  H = A + (Gaussian disorder, variance σ²)  solves the
-self-consistent SUBORDINATION equation (free probability):
+The averaged resolvent of H = A + W, with W Gaussian disorder of variance
+sigma^2, solves the subordination equation of free probability
 
-      g(z) = G_A( z − σ² g(z) ),     G_A(w) = (1/N) Σ_i 1/(w − a_i).
+      g(z) = G_A(z - sigma^2 g(z)),     G_A(w) = (1/N) sum_i 1/(w - a_i).
 
-This is a FIXED-POINT MAP  g ↦ T(g) = G_A(z − σ²g).  Its convergence is governed
-by the contraction factor
+This is a fixed-point map g -> T(g) = G_A(z - sigma^2 g), and its convergence is
+governed by the contraction factor
 
-      |T'(g*)| = | σ² · (1/N) Σ_i 1/(z − σ²g* − a_i)² |.
+      |T'(g*)| = | sigma^2 (1/N) sum_i 1/(z - sigma^2 g* - a_i)^2 |.
 
-CLAIM: in the spectral BULK the map is a strong contraction (|T'|≪1, converges in
-a few steps); at the spectral EDGE it becomes MARGINAL (|T'| → 1, critical
-slowing — many steps).  The edge of the support is the EDGE OF CHAOS of the
-spectral computation — and that is exactly where the DEFECT lives (band edge:
-sparse eigenvalues, finite-size effects, localization).
+Claim: inside the spectrum, away from the edges, the map contracts strongly
+(|T'| about 0.2, 17 iterations at the centre); at the edge of the support it
+becomes marginal (|T'| -> 1: 485 iterations at |T'| = 0.953) and convergence
+slows down critically.  Outside the support it contracts again.  The edge is
+also where spectral computations are hardest for other reasons (few
+eigenvalues, finite-size effects, localisation).  critical_window.py measures
+how the width of the slow region scales with sigma^2.
 
-So: defect (hard to compute) = edge of chaos of the free-probability fixed point
-= the spectral phase boundary.  Three names, one place.
-
-Run:  python3 resolvent_algebra/subordination_chaos.py
+Run:  python3 theory/subordination_chaos.py      (under 1 s)
 """
 import numpy as np
 
@@ -50,7 +46,7 @@ if __name__ == "__main__":
     eta = 1e-3
 
     print("=" * 72)
-    print("SUBORDINATION FIXED POINT — its edge of chaos = where the defect lives")
+    print("SUBORDINATION FIXED POINT: its edge of chaos = where the defect lives")
     print("=" * 72)
     print(f"  A: flat spectrum [-1,1], N={N}.  H=A+disorder, σ²={sigma2}.")
     print(f"  scan energy x; iterate g=G_A(x+iη − σ²g).  |T'| = contraction factor.\n")
@@ -62,17 +58,16 @@ if __name__ == "__main__":
         dos = max(-g.imag / np.pi, 0.0)
         if it > max_it and dos > 1e-3:
             max_it, edge_x = it, x
-        regime = ("BULK (easy)" if Tp < 0.5 else
+        regime = ("contracting" if Tp < 0.5 else
                   "EDGE→critical" if Tp < 0.97 else
                   "CRITICAL/gap")
         bar = "#" * int(40 * min(Tp, 1.0))
         print(f"  {x:>6.2f} {dos:>10.4f} {it:>7} {Tp:>17.3f}  {regime}  {bar}")
 
-    print(f"\n  In the BULK |T'|≪1 — the spectral map is a strong contraction, converges")
-    print(f"  in a few steps.  Approaching the support EDGE |T'|→1 — critical slowing,")
-    print(f"  iterations spike (peak near x≈{edge_x:.2f}, {max_it} iters).")
-    print(f"\n  The DEFECT (hard-to-compute spectral region) = the EDGE OF CHAOS of the")
-    print(f"  free-probability fixed point = the spectral phase boundary.  Computing the")
-    print(f"  response is easy where the system is 'free' (bulk), critically hard exactly")
-    print(f"  where freeness breaks (the edge).  defect = edge = phase boundary.")
+    print(f"\n  Inside the band, away from the edge, |T'| is small: a strong contraction")
+    print(f"  that converges in a few steps.  Approaching the edge of the support |T'|→1:")
+    print(f"  critical slowing, iterations spike (peak near x≈{edge_x:.2f}, {max_it} iters).")
+    print(f"  Outside the support (x ≥ 1.5) the map contracts again.")
+    print(f"\n  The region that is hard to compute (the spectral edge) is where the")
+    print(f"  free-probability fixed point loses contraction.")
     print("=" * 72)

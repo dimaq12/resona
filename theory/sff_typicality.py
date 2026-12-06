@@ -1,62 +1,65 @@
-"""sff_typicality.py — the SFF retry by FILTERED TYPICALITY: measured verdict.
+"""sff_typicality.py: the spectral form factor by filtered typicality.
 
-HISTORY.  EPIC1 tried the spectral form factor K(t) = |Tr e^{−iHt}|² from the
-SLQ quadrature measure and PARKED it honestly (corr 0.45 vs dense: the
-measure does not carry eigenvalue PAIR correlations).  The parking note named
-the honest path: filtered-typicality estimators.  EPIC3 ran that path
-(pre-registered: may fail again).  This file is the record.
+Background.  A first attempt read the spectral form factor
+K(t) = |Tr e^{-iHt}|^2 from the stochastic Lanczos quadrature measure.  It
+failed (correlation 0.45 with the dense result), because a quadrature measure
+does not carry the pair correlations of eigenvalues.  The note that recorded
+the failure named the next candidate: filtered-typicality estimators.  This
+script is the record of that second attempt, which was registered in advance
+as possibly failing again.
 
-THE ESTIMATOR (and why it is the right one).  Per Gaussian probe z_r:
-    e_r(t) = ⟨z_r| e^{−iHt} g(H) |z_r⟩ ,   E[e_r] = Tr(e^{−iHt} g(H)),
-with g a bulk filter (Gaussian in H here).  The naive |mean e_r|² carries a
-D²/p bias; the CROSS-PAIR estimator
-    K_est(t) = mean over r≠s of  Re( e_r(t) · conj(e_s(t)) )
-is UNBIASED for |Tr U g|² — independence kills the diagonal bias exactly.
-Evolution is incremental Lanczos stepping (`resona.apply`, ~t·‖H‖ matvecs
-total): fully matrix-free.
+Estimator.  For each Gaussian probe z_r,
 
-THE VERDICT (GOE, D = 512, p = 32 probes, dense-eigh ground truth; the
-79-minute run, numbers recorded here — the script below reruns a smaller
-instance):
+    e_r(t) = <z_r| e^{-iHt} g(H) |z_r>,     E[e_r] = Tr(e^{-iHt} g(H)),
 
-    slope   (t ≲ 2)        : tracks to ~1%                     — WORKS
-    plateau (t > 1.5·D)    : ratio est/true = 1.049            — WORKS
-    dip + ramp (t ~ 4…600) : SWAMPED — estimates fluctuate
-                             NEGATIVE (−15 where truth is 12);
-                             ramp median est/true 0.73,
-                             log-log corr 0.66 overall          — FAILS
+with g a bulk filter (a Gaussian in H here).  The naive |mean e_r|^2 carries a
+bias of order D^2/p.  The cross-pair estimator
 
-WHY, quantitatively (the new content of this second parking).  Var[e_r] ≈
-Tr(g²) = O(D) at every t, so the cross-pair average over p probes carries
-noise ~ Tr(g²)/p ~ D/p — INDEPENDENT of the signal.  The connected dip/ramp
-signal is K(t) = O(1…t/t_H·D).  Resolving it therefore needs
-    p ≳ D / K(t)
-probes — at the dip bottom (K ~ O(1)) that is p ~ D: no cheaper than exact
-diagonalization.  The bias was the SLQ attempt's disease and typicality cures
-it; the VARIANCE at the connected scale is the real wall, and it is a wall of
-statistics, not of estimator design.
+    K_est(t) = mean over r != s of Re( e_r(t) conj(e_s(t)) )
 
-STATUS: PARKED, SECOND CONFIRMATION — now with the price tag (p ≳ D/K).
-What survives matrix-free: the slope, the plateau, and everything
-`thermal_response.py` already reads (S(ω), correlators — one-point in the
-spectrum).  Two-point spectral statistics at fluctuation scale remain
-exact-spectrum territory.
+is unbiased for |Tr U g|^2, because independence removes the diagonal terms
+exactly.  Time evolution is incremental Lanczos stepping with
+`resona.operator.apply` (about t ||H|| matvecs in total), so the estimator is
+matrix-free.
 
-Run:  python3 theory/sff_typicality.py    (D=192 miniature, ~6 min; the same
-      three-regime verdict at small scale — measured: slope 1.14, dip+ramp
-      0.76 with 6/19 negative points, plateau 1.44; at p=24 pairs even the
-      plateau is noisy, which is itself the point)
+Verdict of the large run (GOE, D = 512, p = 32 probes, dense eigh as ground
+truth, 79 minutes; the numbers are recorded here, and the script below reruns
+a smaller instance):
+
+    slope    (t <~ 2)         tracks the truth to about 1 %         works
+    plateau  (t > 1.5 D)      est/true = 1.049                      works
+    dip and ramp (t ~ 4..600) estimates go negative (-15 where the
+                              truth is 12); median est/true on the
+                              ramp 0.73, log-log correlation 0.66    fails
+
+Why.  Var[e_r] is about Tr(g^2) = O(D) at every t, so the cross-pair mean over
+p probes carries noise of order Tr(g^2)/p ~ D/p, independent of the signal.
+The connected dip and ramp signal is K(t) = O(1) to O(t/t_H D).  Resolving it
+needs p >~ D/K(t) probes; at the bottom of the dip (K ~ 1) that is p ~ D, which
+is no cheaper than exact diagonalisation.  Typicality removes the bias of the
+quadrature attempt, but the variance at the connected scale remains, and it
+is a limit of statistics, not of estimator design.
+
+Status: parked a second time, now with the price p >~ D/K(t).  What remains
+matrix-free: the slope, the plateau, and the one-point spectral quantities
+(dynamic structure factor, correlators).  Two-point spectral statistics at the
+fluctuation scale need the exact spectrum.
+
+Run:  python3 theory/sff_typicality.py    (D = 192 miniature, 4 to 8 min on a
+      laptop; the same three-regime verdict at small scale: slope 1.138,
+      dip and ramp 0.760 with 6/19 negative points, plateau 1.444.  With
+      p = 24 probes even the plateau is noisy, which is the point.)
 """
 import sys, os, time
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import numpy as np
-import resona
+from resona import operator
 
 D, P, DT = 192, 24, 1.0
 
 if __name__ == "__main__":
     print("=" * 74)
-    print("SFF BY FILTERED TYPICALITY — the pre-registered retry, measured")
+    print("SFF BY FILTERED TYPICALITY: the pre-registered retry, measured")
     print("=" * 74)
     rng = np.random.default_rng(0)
     G = rng.standard_normal((D, D))
@@ -73,7 +76,7 @@ if __name__ == "__main__":
     t0 = time.perf_counter()
     for r in range(P):
         z = rng.standard_normal(D)
-        y = resona.apply(mv, g, z, k=64).astype(complex)
+        y = operator.apply(mv, g, z, k=64).astype(complex)
         t_cur, it = 0.0, 0
         while it < len(ts):
             if ts[it] <= t_cur + 1e-9:
@@ -81,7 +84,7 @@ if __name__ == "__main__":
                 it += 1
                 continue
             step = min(DT, ts[it] - t_cur)
-            y = resona.apply(mv, lambda l: np.exp(-1j * step * l), y, k=24)
+            y = operator.apply(mv, lambda l: np.exp(-1j * step * l), y, k=24)
             t_cur += step
     print(f"\n  evolution: {time.perf_counter()-t0:.0f}s "
           f"({P} probes, ~{int(ts[-1]/DT)} steps, matrix-free)")
@@ -102,10 +105,10 @@ if __name__ == "__main__":
     print(f"  {'plateau':>10} {np.mean(truth[plateau]):12.1f} "
           f"{np.mean(K_est[plateau])/np.mean(truth[plateau]):9.3f}")
     print(f"\n  noise floor ~ Tr(g²)/p = {np.sum(g(ew)**2)/P:.1f}  vs ramp signal "
-          f"{np.mean(truth[ramp]):.1f} — the wall is p ≳ D/K(t), statistics not bias.")
+          f"{np.mean(truth[ramp]):.1f}: the wall is p ≳ D/K(t), statistics not bias.")
     print("\n" + "=" * 74)
-    print("  VERDICT (second parking confirmation): slope and plateau read")
-    print("  matrix-free; the connected dip/ramp needs p ~ D/K(t) probes — at the")
-    print("  dip that is p ~ D, no cheaper than eigh.  Bias cured, variance is")
-    print("  the wall.  Two-point fluctuation statistics stay exact-spectrum.")
+    print("  Verdict (second attempt): slope and plateau are read matrix-free;")
+    print("  the connected dip and ramp need p ~ D/K(t) probes, which at the dip")
+    print("  is p ~ D, no cheaper than eigh.  The bias is removed; the variance is")
+    print("  the limit.  Two-point fluctuation statistics need the exact spectrum.")
     print("=" * 74)

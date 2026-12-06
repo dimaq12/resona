@@ -1,34 +1,28 @@
 """
-RMT UNIVERSALITY — naming the Dyson class of a spectrum from its rigidity.
+rmt_universality.py: naming the Dyson symmetry class of a spectrum from its rigidity.
 
-WHAT:  Build all FOUR Wigner-Dyson ensembles at the same dimension and let
-       resona name each one blind, from the spectrum alone:
+Build the four Wigner-Dyson ensembles at the same dimension and classify each
+one from its eigenvalues alone:
 
-         Poisson  (β=0) — sorted uniform levels, no repulsion (integrable)
-         GOE      (β=1) — real symmetric Gaussian        (time-reversal, no spin)
-         GUE      (β=2) — complex Hermitian Gaussian      (broken time-reversal)
-         GSE      (β=4) — quaternion / Kramers Gaussian   (time-reversal + spin-½)
+    Poisson  (β=0)  sorted uniform levels, no repulsion (integrable)
+    GOE      (β=1)  real symmetric Gaussian         (time reversal, no spin)
+    GUE      (β=2)  complex Hermitian Gaussian       (broken time reversal)
+    GSE      (β=4)  quaternion (Kramers) Gaussian    (time reversal with spin ½)
 
-       For each we print  ⟨r⟩  (level_spacing_ratio) and  R4  (the rigidity meter
-       inside cost.rmt_class), ENSEMBLE-AVERAGED over several draws, then read the
-       class off the averaged R4.  Both dials reproduce the textbook strict order
-         Poisson > GOE > GUE > GSE
-       and every class is named correctly.
+For each ensemble the script prints the mean spacing ratio ⟨r⟩
+(`rmt.level_spacing_ratio`) and the rigidity statistic R4 returned by
+`rmt.classify_ensemble`, averaged over several draws, and names the class from
+the averaged R4.  Both statistics reproduce the textbook order
+Poisson > GOE > GUE > GSE (decreasing R4, increasing ⟨r⟩).
 
-WHY:   The universality class is the coarsest invariant of a spectrum — it says
-       whether levels repel, and how hard (β).  It is the same dial that separates
-       "integrable / a lift exists" from "chaotic / no lift" in the quantum stand,
-       extended to resolve all four symmetry classes, not just Poisson-vs-chaos.
+`rmt.classify_ensemble(eigenvalues) -> (class, R4)`.  R4 is the tail rigidity of
+the unfolded spacings; unfolding removes the local density, so it also works on
+a window of interior levels.  ⟨r⟩ needs no unfolding.
 
-RESONA's role:  cost.rmt_class(eigenvalues) -> (class, R4).  R4 is the tail
-       rigidity of the UNFOLDED spacings (it flattens the local density itself,
-       so it works on a window of interior levels, not just a full spectrum).
-       cost.level_spacing_ratio(eigenvalues) -> ⟨r⟩ is the unfolding-free
-       companion.  HONEST CAVEAT, honored here: a SINGLE draw is noisy near the
-       GOE↔GUE boundary (they sit only ~2σ apart at this D) — so we average R4
-       over several realizations and classify the MEAN, exactly as the docstring
-       prescribes.  We also print the per-draw class votes so the noise is visible,
-       not hidden.  Every number is measured; nothing is asserted.
+Limitation, shown in the output: a single draw is noisy near the GOE/GUE
+boundary (the two references are only about 2σ apart at this size).  The
+script therefore classifies the mean R4 over several draws and prints the
+per-draw votes, so the spread is visible.
 
 Run:   PYTHONPATH=. python3 examples/spectral_phenomena/rmt_universality.py
 """
@@ -36,20 +30,20 @@ import sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 from collections import Counter
 import numpy as np
-from resona.cost import rmt_class, level_spacing_ratio
+from resona.rmt import classify_ensemble, level_spacing_ratio
 
-# textbook reference values (ensemble-averaged) that resona should reproduce
+# textbook reference values (ensemble averages)
 REF_R = {"Poisson": 0.386, "GOE": 0.531, "GUE": 0.600, "GSE": 0.676}   # ⟨r⟩
-REF_R4 = {"Poisson": 0.199, "GOE": 0.009, "GUE": -0.080, "GSE": -0.230}  # rmt_class refs
+REF_R4 = {"Poisson": 0.199, "GOE": 0.009, "GUE": -0.080, "GSE": -0.230}  # classify_ensemble references
 
 
 def classify_R4(R4):
-    """Name the class from a (possibly averaged) R4 — the same nearest-reference
-    rule cost.rmt_class uses internally, applied to the ENSEMBLE MEAN."""
+    """Name the class from a (possibly averaged) R4 by the nearest-reference rule
+    that rmt.classify_ensemble uses, applied to the ensemble mean."""
     return min(REF_R4, key=lambda c: abs(R4 - REF_R4[c]))
 
 
-# ── the four Dyson ensembles (all yield ~D interior levels) ──────────────────
+# the four Dyson ensembles (each yields about D levels)
 def make_ensembles(rng, D):
     def poisson():                       # β = 0: uncorrelated levels
         return np.sort(rng.uniform(-1.0, 1.0, D))
@@ -78,13 +72,13 @@ def make_ensembles(rng, D):
 
 if __name__ == "__main__":
     print("=" * 78)
-    print("RMT UNIVERSALITY — cost.rmt_class names the Dyson class from the spectrum")
+    print("RMT universality: rmt.classify_ensemble names the Dyson class from the spectrum")
     print("=" * 78)
 
     D, reps = 360, 8
     rng = np.random.default_rng(11)
     print(f"\n  Dimension D={D}, ensemble-averaged over {reps} independent draws.")
-    print(f"  References — ⟨r⟩: Poisson .386 / GOE .531 / GUE .600 / GSE .676")
+    print(f"  References. ⟨r⟩: Poisson .386 / GOE .531 / GUE .600 / GSE .676")
     print(f"              R4 : Poisson +.20 > GOE +.01 > GUE −.08 > GSE −.23\n")
     print(f"  {'ensemble':9s} {'⟨r⟩':>7s} {'(ref)':>7s} {'R4_avg':>8s} {'(ref)':>7s} "
           f"{'verdict':>9s}  {'per-draw votes'}")
@@ -95,12 +89,12 @@ if __name__ == "__main__":
         R4s, rs, votes = [], [], []
         for _ in range(reps):
             ev = fn()
-            cls, R4 = rmt_class(ev)          # the v3 dial: (class, rigidity)
+            cls, R4 = classify_ensemble(ev)  # (class, rigidity)
             R4s.append(R4)
             rs.append(level_spacing_ratio(ev))
             votes.append(cls)
         r_avg, R4_avg = float(np.mean(rs)), float(np.mean(R4s))
-        verdict = classify_R4(R4_avg)        # classify the ENSEMBLE MEAN (honest)
+        verdict = classify_R4(R4_avg)        # classify the ensemble mean
         ok = "OK" if verdict == name else "MISS"
         rows.append((name, r_avg, R4_avg, verdict, ok))
         vote_str = "  ".join(f"{c}:{n}" for c, n in Counter(votes).most_common())
@@ -118,12 +112,12 @@ if __name__ == "__main__":
     print(f"  R4  strictly decreasing  Poisson>GOE>GUE>GSE : {R4_ordered}")
     print(f"  all four classes named correctly             : {all_named}")
 
-    print(f"\n  WHY WE AVERAGE: a single GUE draw at this D often reads R4 between the")
-    print(f"  GOE and GUE references (the per-draw votes above show the spill) — the")
-    print(f"  documented GOE↔GUE noise.  Classifying the AVERAGED R4 resolves it; the")
-    print(f"  Poisson-vs-chaotic split is robust on every single draw.")
+    print(f"\n  Why average: a single GUE draw at this D often reads R4 between the")
+    print(f"  GOE and GUE references (the per-draw votes above show it).  Classifying")
+    print(f"  the averaged R4 resolves this; the Poisson versus chaotic split is")
+    print(f"  correct on every single draw.")
 
     print("\n" + "=" * 78)
-    print("  cost.rmt_class + level_spacing_ratio reproduce the Wigner-Dyson order")
-    print("  Poisson > GOE > GUE > GSE and name each class — from the spectrum alone.")
+    print("  rmt.classify_ensemble and level_spacing_ratio reproduce the Wigner-Dyson")
+    print("  order Poisson > GOE > GUE > GSE and name each class from the spectrum alone.")
     print("=" * 78)

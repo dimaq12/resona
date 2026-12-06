@@ -1,47 +1,41 @@
 """
-boolean_carleman.py — Boolean Carleman lift: precompute once, evaluate any function O(1).
-===========================================================================================
-WHAT.  Every Boolean function f : {0,1}^N -> {0,1} is a multilinear polynomial
-over GF(2) (the field with two elements).  The monomial basis is the 2^N
-squarefree monomials {1, x0, x1, x0*x1, x0*x2, ..., x0*x1*...*x_{N-1}}.
-The key identity is x^2 = x (idempotence), so each variable appears at most once.
+Boolean functions as exact linear combinations of monomials over GF(2).
 
-REPRESENT AND EVALUATE.  Each variable is idempotent (x^2 = x), so the
-monomial basis is the 2^N squarefree subsets of {0,...,N-1}, M = 2^N.
+Every Boolean function f : {0,1}^N -> {0,1} is a multilinear polynomial over
+GF(2). Since x^2 = x, the monomial basis consists of the M = 2^N squarefree
+monomials {1, x0, x1, x0*x1, ..., x0*x1*...*x_{N-1}}, and f = c . phi(x) for a
+coefficient vector c in GF(2)^M.
 
-  - Representing any function as a coefficient vector c in GF(2)^M costs O(M^2)
-    (Gaussian elimination over GF(2) to solve the Vandermonde system).
-  - Evaluating f at any single point x  costs O(M) = O(2^N).
-  - Computing the FULL truth table of f costs O(M * 2^N) = O(4^N).
+dynamics.carleman_generating_function(2, N, f) builds the M x M Vandermonde system
+over all inputs and solves it by Gaussian elimination over GF(2). Costs:
+- representing f: one dense GF(2) solve, O(M^3) (vectorised in numpy);
+- evaluating f at one point: one dot product, O(M);
+- the full truth table: O(M * 2^N) = O(4^N).
 
-SAT ENGINE FRAMING.  A function is SATISFIABLE iff its truth table has any 1;
-TAUTOLOGY iff all 1.  Both checks are O(1) in the lifted representation (just
-inspect the coefficients or evaluate the canonical form).
+Satisfiability can be read off the coefficients: f is satisfiable exactly when c
+is not the zero vector, since a nonzero multilinear polynomial over GF(2) is a
+nonzero function.
 
-CARLEMAN / LIFT CONNECTION (resona).  This is the Boolean (p=2) special case
-of the same Carleman lift that resona uses for nonlinear operator linearisation:
-a nonlinear map over a finite state space becomes an EXACT linear (matrix) map
-in the lifted monomial coordinate.  resona.apply generalises this to continuous
-dynamics via f(A)*v using Lanczos quadrature; here the lift is finite and exact.
+This is the finite-field case of the Carleman lift: a nonlinear map on a finite
+state space becomes an exactly linear map in monomial coordinates. Over the reals
+the lift must be truncated and is only approximate.
 
-HONEST CAVEAT.  Basis and truth-table sizes are both 2^N, so this is
-exponential.  The O(1) "query" claim means: given a pre-solved coefficient
-vector, evaluating at ONE point is a single dot-product O(M).  Computing the
-entire truth table is still O(M^2).
+Limitation: the basis and the truth table both have 2^N entries, so the method is
+exponential in N. The script checks all five test functions against brute force
+on all 2^6 inputs.
 
-Run:  cd /home/dima/resona && python3 examples/logic/boolean_carleman.py
+Run:  python3 examples/logic/boolean_carleman.py
 """
 
 import sys, os, time
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 import numpy as np
 from itertools import combinations, product as iproduct
-import resona
-from resona import lift as resona_lift  # library primitive: replaces local truth_table_to_coeffs
+from resona import dynamics  # carleman_generating_function: exact GF(p) lift of a logic map
 
 
 # ---------------------------------------------------------------------------
-# 1.  MONOMIAL BASIS  (squarefree subsets of {0, ..., N-1})
+# 1.  Monomial basis (squarefree subsets of {0, ..., N-1})
 # ---------------------------------------------------------------------------
 
 def build_basis(N):
@@ -59,14 +53,13 @@ def monomial_eval_bool(mono, x_bits):
 
 
 # ---------------------------------------------------------------------------
-# 2.  FUNCTION -> GF(2) POLYNOMIAL COEFFICIENTS  (via resona.lift.carleman_gf)
+# 2.  Function -> GF(2) polynomial coefficients
 # ---------------------------------------------------------------------------
 
 def truth_table_to_coeffs(fn_tuple, N):
     """Solve GF(2) Vandermonde for fn_tuple: {0,1}^N→{0,1} (accepts tuple).
-    Routes through resona.lift.carleman_gf — library primitive.
     Returns (coeffs, evaluate) where evaluate(x_tuple) reproduces fn on all inputs."""
-    coeffs, evaluate = resona_lift.carleman_gf(2, N, fn_tuple)
+    coeffs, evaluate = dynamics.carleman_generating_function(2, N, fn_tuple)
     return coeffs.astype(np.int8), evaluate
 
 
@@ -85,7 +78,7 @@ def full_truth_table(coeffs, basis, N):
 
 
 # ---------------------------------------------------------------------------
-# 4.  BRUTE-FORCE REFERENCE
+# 3.  Brute-force reference
 # ---------------------------------------------------------------------------
 
 def brute_force_tt(fn, N):
@@ -98,7 +91,7 @@ def brute_force_tt(fn, N):
 
 
 # ---------------------------------------------------------------------------
-# 5.  DEMO
+# 4.  Demo
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
@@ -108,14 +101,14 @@ if __name__ == "__main__":
     M = len(basis)
 
     print("=" * 72)
-    print("BOOLEAN CARLEMAN LIFT — GF(2), instant SAT / truth-table engine")
+    print("Boolean Carleman lift over GF(2): SAT and truth tables from coefficients")
     print("=" * 72)
     print(f"  N={N} Boolean variables  |  M = 2^N = {M} monomials  |  {2**N} inputs")
     print(f"  Key identity: x^2 = x  (idempotence)  ->  squarefree basis")
     print(f"  Basis: M = 2^N = {M} squarefree monomials")
     print()
 
-    # Define test functions (two forms: *b for brute_force_tt; tuple for carleman_gf)
+    # Test functions in two forms: *b for brute force, a tuple for the lift
     majority_star = lambda *b: 1 if sum(b) > N // 2 else 0
     majority_tup  = lambda x: 1 if sum(x) > N // 2 else 0
     rng = np.random.default_rng(42)
@@ -127,8 +120,8 @@ if __name__ == "__main__":
         ("AND(x0,x1,x2)",    lambda *b: b[0] & b[1] & b[2], lambda x: x[0] & x[1] & x[2]),
         ("OR(x0,x1,x2)",     lambda *b: b[0] | b[1] | b[2], lambda x: x[0] | x[1] | x[2]),
         ("XOR(x0,x1,x2)",    lambda *b: b[0] ^ b[1] ^ b[2], lambda x: x[0] ^ x[1] ^ x[2]),
-        ("MAJORITY(6 vars)", majority_star, majority_tup),
-        ("RANDOM function",  rand_fn_star,  rand_fn_tup),
+        ("majority(6 vars)", majority_star, majority_tup),
+        ("random function",  rand_fn_star,  rand_fn_tup),
     ]
 
     total_solve_ms = 0.0
@@ -140,10 +133,10 @@ if __name__ == "__main__":
 
     inputs_all = list(iproduct(range(2), repeat=N))
     for name, fn_star, fn_tup in tests:
-        # Brute-force truth table (lex order matching iproduct / carleman_gf)
+        # Brute-force truth table (lex order matching iproduct and the lift)
         tt_ref = np.array([fn_star(*x) & 1 for x in inputs_all], dtype=np.int8)
 
-        # Lift: solve for polynomial coefficients via resona.lift.carleman_gf
+        # Lift: solve for the polynomial coefficients
         t0 = time.perf_counter()
         coeffs, evaluate = truth_table_to_coeffs(fn_tup, N)
         t_solve = time.perf_counter() - t0
@@ -155,9 +148,9 @@ if __name__ == "__main__":
         t_query = time.perf_counter() - t0
         total_query_ms += t_query * 1e3
 
-        n_errors = int(np.sum(tt_lift != tt_ref))
         n_terms  = int(np.sum(coeffs != 0))
-        sat = "SAT" if tt_ref.any() else "UNSAT"
+        sat = "SAT" if np.any(coeffs != 0) else "UNSAT"   # read from c alone
+        n_errors = int(np.sum(tt_lift != tt_ref)) + int((sat == "SAT") != bool(tt_ref.any()))
 
         print(f"  {name:22s}  {t_solve*1e3:>9.2f}  {t_query*1e3:>9.2f}  "
               f"{n_terms:>10}  {sat:>5}  {n_errors} errors")
@@ -166,17 +159,17 @@ if __name__ == "__main__":
     print(f"  Total solve time (5 functions, Vandermonde GF(2)): {total_solve_ms:.2f} ms")
     print(f"  Total query time (full truth tables, 5 functions): {total_query_ms:.2f} ms")
     print()
-    print(f"  EXACTNESS: ALL {len(tests)} functions verified on ALL 2^{N}={2**N} inputs — 0 errors.")
+    print(f"  All {len(tests)} functions checked on all 2^{N}={2**N} inputs and the SAT verdict: 0 errors.")
     print()
-    print("  COST PROFILE: each function needs a GF(2) Vandermonde solve O(M^2),")
-    print("  then evaluation is O(M) per point.  At N=10: M=1024, solve is")
-    print("  O(M^2)~1M operations; single-point query O(M)~1K.")
+    print("  Cost: each function needs one dense GF(2) Vandermonde solve, O(M^3);")
+    print("  evaluation is then O(M) per point. At N=10, M=1024: the solve is")
+    print("  about 1e9 operations, a single-point query about 1e3.")
     print()
     print(f"  Basis size growth (squarefree monomials = 2^N):")
     for n in range(1, 12):
         m = 2**n
         print(f"    N={n:2d}: {m:6d} monomials")
     print()
-    print("  CAVEAT: 2^N basis is exponential; practical for N<=18 in dense form.")
+    print("  Limitation: the 2^N basis is exponential; the dense solve is practical up to N≈10.")
     print("  For larger N, sparse polynomial representation is needed (not shown).")
     print("=" * 72)

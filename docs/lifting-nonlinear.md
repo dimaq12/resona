@@ -1,122 +1,142 @@
-# Lifting nonlinear problems to linear ones
+# Lifting Nonlinear Problems to Linear Ones
 
-The core trick: *a shock / nonlinearity / hard composition is a **sum of
-linearities** in the right coordinates.*  Lift to a linear operator, solve there
-with [`apply`](solving-and-evolving.md), read back.  One move, three faces.
+Many nonlinear evolution laws become linear once you write them in coordinates adapted to their geometry: a polynomial ordinary differential equation (`ODE`) is linear on powers of its state, viscous Burgers flow reduces to the heat equation under the Cole-Hopf map, a translating soliton has linear phase velocity in Fourier space, and any logic circuit over a finite field `GF(p)` expands into an exact finite polynomial.
 
-## 1. Nonlinear ODE → linear (Carleman)
+Once a problem is lifted to a linear propagator, every spectral and Krylov solver in [solving-and-evolving](solving-and-evolving.md) applies directly. This guide covers the linearizing lifts in `resona.dynamics` alongside sequence commutator invariants in `resona.algebra`.
 
-A polynomial vector field `ẋ = Σ cₖ xᵏ` becomes linear on the monomials
-`z = (1, x, x², …)` (since 3.2.0 the basis starts at x⁰, so `c₀` is kept; the
-matrix is `(order+1)²` and `x` reads at index 1):
+## Affine and denoised Koopman operators: `dynamics.koopman`
 
-```python
-import numpy as np, resona
-M = resona.lift.carleman_scalar([0, 1, -1], order=12)   # ẋ = x − x²  (logistic)
-# evolve as a small-step integrator: re-lift each step, exp(dt·M)·z0
-x, dt = 0.2, 0.1
-for _ in range(20):
-    z0 = np.array([x**j for j in range(13)])
-    x  = float(resona.apply(lambda v: M@v, lambda l: np.exp(dt*l), z0,
-                            k=13, hermitian=False)[1].real)   # → logistic, ~2e-14 at t=2
-```
+Given a `(n_features, n_times)` snapshot trajectory `W`, dynamic mode decomposition (`DMD`) fits a reduced linear propagator `M` on the leading `POD` subspace. Two practical traps break naive `DMD`:
 
-Re-lifting each small step keeps the high monomials tiny, so a bounded solution
-(logistic, Riccati, Bernoulli) tracks the exact trajectory to machine precision.
+1. **Nonzero equilibrium (`affine=True`, the default):** an iteration converging to `w* != 0` obeys `w_{t+1} = K w_t + c`. Fitting `w_{t+1} ≈ M w_t` conflates the constant offset `c` with an artificial eigenvalue near `1` (or slightly above `1`), falsely reporting instability. Fitting state increments `Δw_{t+1} = K Δw_t` cancels `c` identically.
+2. **Observation noise (`denoise=True`):** noisy snapshots bias standard least-squares `DMD` multipliers inside the unit circle. Passing `denoise=True` (or `'optshrink'` / `'gavish_donoho'`) applies singular-value shrinkage before inversion and records `.r_mp`, the Marchenko-Pastur signal rank.
 
-## 2. Nonlinear PDE → linear (Cole–Hopf / Carleman)
-
-Viscous Burgers `u_t + u·u_x = ν·u_xx` becomes the **linear heat equation** under
-`u = -2ν (ln φ)_x`; evolve `φ` with `apply`, map back.  Full recipe in
-[`examples/nonlinear_pde.py`](../examples/nonlinear_pde.py).
-
-## 3. Logic over GF(p) → linear polynomial (exact)
-
-Any function `f:{0..p-1}ⁿ → {0..p-1}` becomes an **exact** linear combination of
-monomials (since `x^p ≡ x`):
+Every `KoopmanResult` carries a self-certificate (`.certificate`) checking basis orthogonality, normal-equation residuals, and an exact rational Schur-Cohn test (`km.schur_stable` and `km.certificate.schur_exact` for real dimension up to `24`) certifying whether all discrete-time multipliers lie strictly inside the unit disk.
 
 ```python
-coeffs, evaluate = resona.lift.carleman_gf(3, 2, lambda x: max(x))   # ternary max over GF(3)
-# evaluate(x) reproduces f on every input — 0 errors
+import itertools
+from functools import reduce
+import numpy as np
+from resona import operator, algebra, dynamics
+
+rng = np.random.default_rng(9)
+d = 30
+Q, _ = np.linalg.qr(rng.standard_normal((d, d)))
+H = Q @ np.diag(np.geomspace(0.06, 1.0, d)) @ Q.T
+w_star = 2.0 * rng.standard_normal(d)
+w = np.zeros(d); traj = [w]
+for _ in range(50):
+    w = w - 0.85 * H @ (w - w_star); traj.append(w)
+W_clean = np.column_stack(traj)
+
+km_aff = dynamics.koopman(W_clean, affine=True)
+km_plain = dynamics.koopman(W_clean, affine=False)
+
+t_osc = np.arange(80) * 0.1
+S_true = np.outer(rng.standard_normal(40), np.cos(t_osc)) + np.outer(rng.standard_normal(40), np.sin(t_osc))
+S_noisy = S_true + 0.08 * rng.standard_normal(S_true.shape)
+km_den = dynamics.koopman(S_noisy, affine=False, denoise=True)
+
+print(f"affine: radius={km_aff.spectral_radius:.4f}  stable={km_aff.schur_stable}  exact_schur={km_aff.certificate.schur_exact}")
+print(f"plain:  radius={km_plain.spectral_radius:.4f}  stable={km_plain.schur_stable}")
+print(f"denoised oscillator: r_mp={km_den.r_mp}  rank={km_den.rank}")
 ```
 
-This is the same lift as above, over a finite field (Reed–Muller / algebraic
-normal form for `p=2`).  Powers instant SAT / truth-table engines.
+```text
+affine: radius=0.9489  stable=True  exact_schur=True
+plain:  radius=1.0194  stable=False
+denoised oscillator: r_mp=2  rank=2
+```
 
-## 4. Free convolution → addition (the R / S transform)
+Notice how `affine=True` recovers the true contraction factor `1 - 0.85 * 0.06 = 0.9490` and certifies Schur stability, whereas `affine=False` hallucinates an unstable multiplier at `1.0194`. Caveat: in wide, heavy-noise datasets where noise approaches signal strength, shrinkage weight inversion can over-correct damping; pass `denoise=False, rank=r_mp` there instead.
 
-Composition of operators linearizes too: `+` is linear in the **R-transform**
-(`R_{A⊞B} = R_A + R_B`), `×` in the **S-transform**.  The R-transform is the
-Cole–Hopf of free probability.
+## Transport without mode explosion: `dynamics.reduced_order_model`
+
+Standard `POD` struggles on advection and travelling waves: translating a narrow pulse across a domain excites every spatial Fourier phase, forcing `POD` rank to grow with travel distance. In Fourier modulus and unwrapped phase coordinates, however, a rigid wave has constant modulus and linearly growing phase.
+
+`dynamics.reduced_order_model(snapshots, rank=2)` performs low-rank `SVD` separately on the spatial Fourier modulus and unwrapped phase, returning `(reconstruction, predict_at)` for out-of-sample forecasting:
 
 ```python
-resona.lift.r_transform(sA, w_grid)     # the additive linearizer
-resona.lift.s_transform(sA, w_grid)     # the multiplicative one
+xg = np.linspace(0, 2 * np.pi, 128, endpoint=False)
+wave = lambda t: 1.0 / np.cosh(3.0 * (((xg - 0.05 * t) + np.pi) % (2 * np.pi) - np.pi)) ** 2
+U_w = np.column_stack([wave(t) for t in range(80)])
+
+rec, predict_at = dynamics.reduced_order_model(U_w, rank=2)
+U_s, s_v, Vt_s = np.linalg.svd(U_w, full_matrices=False)
+pod2 = (U_s[:, :2] * s_v[:2]) @ Vt_s[:2]
+rel = lambda a, b: np.linalg.norm(a - b) / np.linalg.norm(b)
+
+print(f"rank-2 error: modulus-phase={rel(rec, U_w):.1e}  POD={rel(pod2, U_w):.2f}")
+print(f"out-of-sample forecast at t=100: {rel(predict_at(100), wave(100)):.1e}")
 ```
 
-See [composing-operators](composing-operators.md) and [`THEORY.md`](../THEORY.md) §4.
+```text
+rank-2 error: modulus-phase=2.9e-10  POD=0.74
+out-of-sample forecast at t=100: 5.7e-10
+```
 
-## 5. 4.0 — transport and affine iterations
+Operating limit: temporal phase unwrapping requires the Courant phase shift per snapshot step to stay below `π` (`|k * c * dt| < π`) on every energetic wavenumber `k`. On purely diffusive fields without transport, standard `POD` is already optimal.
 
-**Transport → linear (`shadow_rom`).**  POD cannot compress a travelling wave
-(the Kolmogorov n-width); in the Fourier modulus–phase lift a translation is
-rank 1 in the modulus and rank 2 — linear in t — in the unwrapped phase:
+## Polynomial ODEs and finite-field logic: `carleman` and `carleman_generating_function`
+
+For a scalar polynomial ODE `dx/dt = Σ c_k x^k`, the infinite monomial tower `z = (1, x, x², ...)` evolves linearly because `d(x^j)/dt = j x^(j-1) dx/dt`. `dynamics.carleman(coeffs, order)` builds the `(order + 1) x (order + 1)` truncated generator `M`. Re-lifting `z` at short steps keeps high monomials small and integrates bounded flows to machine precision via `operator.apply(..., hermitian=False)`.
+
+Over a prime finite field `GF(p)`, Fermat's identity `x^p = x` closes the monomial tower *without* truncation error: every function `f: {0, ..., p-1}^n -> {0, ..., p-1}` has an exact `p^n`-term polynomial lift, returned by `dynamics.carleman_generating_function(p, n, func)` as `(coeffs, evaluator)`.
 
 ```python
-rec, predict_at = resona.lift.shadow_rom(U, rank=2)   # U: (n_space, n_times)
-future = predict_at(n_times + 30)
+M_carl = dynamics.carleman([0.0, 1.0, -1.0], order=10)
+x_c, dt_c = 0.2, 0.1
+for _ in range(15):
+    z_c = np.array([x_c ** j for j in range(11)])
+    z_c = operator.apply(lambda v: M_carl @ v, lambda l: np.exp(dt_c * l), z_c, k=11, hermitian=False)
+    x_c = float(z_c[1].real)
+exact_c = 1.0 / (1.0 + (1.0 / 0.2 - 1.0) * np.exp(-1.5))
+
+coeffs_gf, eval_gf = dynamics.carleman_generating_function(3, 2, lambda u: (u[0] + u[1] ** 2) % 3)
+errs_gf = sum(eval_gf(u) != (u[0] + u[1] ** 2) % 3 for u in itertools.product(range(3), repeat=2))
+
+print(f"logistic ODE error at t=1.5: {abs(x_c - exact_c):.1e}")
+print(f"GF(3)^2 exact lift terms={len(coeffs_gf)}  mismatches={errs_gf}")
 ```
 
-Verified (`examples/v4_showcase.py`, act 1, travelling sech², 256 × 120): rank 2
-**4.8e-15**, forecast +30 steps **9.7e-15**; POD rank 2: **87%**.  Note: built
-for transport — on a diffusing field it ties POD (5.8% vs 5.9%).
+```text
+logistic ODE error at t=1.5: 2.1e-13
+GF(3)^2 exact lift terms=9  mismatches=0
+```
 
-**Affine iteration → fixed point (`koopman(affine=True)`).**  DMD on increments:
-the offset w* cancels, and `predict(np.inf)` is the fixed point — no gradients.
+## Blind symmetry discovery (`conserved_quantities`) and gate schedules (`cross_similarity`)
+
+When does a nonlinear or many-body system admit a structured invariant subspace? `dynamics.conserved_quantities(H, basis)` searches a user-supplied list of candidate operators for linear combinations `Q` that commute with `H` (`[H, Q] = 0`), returning `(charges, commutator_norms)` sorted from most conserved to least.
+
+When you evolve a system by composing non-commuting steps `exp(h A_{s_1}) exp(h A_{s_2}) ...` along a discrete symbol schedule `seq`, the Baker-Campbell-Hausdorff (`BCH`) second-order commutator error is proportional to `K_{ab} [A_a, A_b]`, where `K` is the sequence order matrix computed in one linear scan by `algebra.cross_similarity(seq, whiten=False)`. Replacing an alternating `ABAB...` schedule (`K_{01} != 0`) with the recursive Thue-Morse sequence (`K_{01} = 0`) cancels the entire `O(h²)` commutator defect without changing the gate count.
 
 ```python
-mv, rmv, r, predict = resona.lift.koopman(trajectory, affine=True)
-w_star = predict(np.inf)
+L_sp = 4
+I2, Xp, Yp, Zp = np.eye(2), np.array([[0, 1], [1, 0]]), np.array([[0, -1j], [1j, 0]]), np.diag([1.0, -1.0])
+site = lambda op, i: reduce(np.kron, [op if j == i else I2 for j in range(L_sp)])
+H_xx = sum(site(Xp, i) @ site(Xp, i + 1) + site(Yp, i) @ site(Yp, i + 1) for i in range(L_sp - 1)).real
+cand = [site(Zp, i) for i in range(L_sp)] + [site(Xp, i) for i in range(L_sp)]
+charges, c_norms = dynamics.conserved_quantities(H_xx, cand)
+
+L_seq = 512
+abab = np.arange(L_seq) % 2
+tm = np.array([bin(i).count("1") % 2 for i in range(L_seq)])
+K_ab = algebra.cross_similarity(abab, whiten=False)[0][0, 1]
+K_tm = algebra.cross_similarity(tm, whiten=False)[0][0, 1]
+
+print("lowest 3 commutator norms on XX chain:", np.round(c_norms[:3], 4))
+print(f"order matrix K_01: ABAB={K_ab}  Thue-Morse={K_tm}")
 ```
 
-Verified (act 2, gradient descent on a d = 40 quadratic, κ = 20): w* to
-**9.5e-6**, 500 steps ahead 9.5e-6; plain DMD reports a spurious |λ| = 1.009
-(the offset poses as a mode).  `lift.koopman` also keeps complex snapshots since
-4.0 (was a float cast dropping the phase).
-
-## How it works
-
-Each instance turns a hard operation into addition in a basis of **powers /
-monomials**: Cole–Hopf (analysis), Carleman/Koopman (dynamics), R/S-transform
-(free probability), Reed–Muller (GF(p) logic).  The lift exists *finitely* exactly
-when an associated rank saturates — see
-[measuring-difficulty](measuring-difficulty.md).
-
-## Caveats
-
-- **Carleman is a truncation** for general polynomial ODEs — use it as a
-  small-step integrator (re-lift each step); valid for bounded trajectories.
-- **`carleman_gf` is `O(pⁿ·³)`** — exponential in the number of variables; fine for
-  `n ≲ 10`.
-- **Cole–Hopf** is exact for Burgers but ill-conditioned at tiny viscosity (sharp
-  shocks).
-
-## Does a lift exist? — find the charges, blind
-
-```python
-charges, comm_norms = resona.lift.conserved_charge(H, basis)
-# comm_norms[j] = ‖[H,Q_j]‖/‖Q_j‖ ascending;  < 1e-7 ⇒ a genuine conserved charge
+```text
+lowest 3 commutator norms on XX chain: [0. 2. 2.]
+order matrix K_01: ABAB=-256.0  Thue-Morse=0.0
 ```
 
-A lift exists ⟺ enough conserved charges.  The commutator-Gram search FINDS
-them with no prior knowledge (energy, total Z, free-fermion bilinears for an
-integrable chain) and returns none beyond H for a chaotic one.
-Heavy tool: it forms `[H, O_a]` — `O(|basis|·dim²)`; see
-[`examples/quantum/integrability_detector.py`](../examples/quantum/integrability_detector.py).
+## Related examples
 
-## Worked examples
-
-- **Burgers (Cole–Hopf)** — [`examples/nonlinear_pde.py`](../examples/nonlinear_pde.py)
-- **Exact GF(p) / Boolean logic lift** — [`examples/logic/`](../examples/logic/)
-- **shadow ROM / affine Koopman head-to-heads** — [`examples/v4_showcase.py`](../examples/v4_showcase.py) (acts 1–2)
-- **Exact affine flow for stiff ODEs** — [`examples/spectral_phenomena/affine_flow.py`](../examples/spectral_phenomena/affine_flow.py)
+- Cole-Hopf integration of viscous Burgers: [`examples/nonlinear_pde.py`](../examples/nonlinear_pde.py)
+- Koopman dynamics on oscillators and chaotic flows: [`examples/science/koopman_dynamics.py`](../examples/science/koopman_dynamics.py)
+- Boolean and ternary Carleman circuits: [`examples/logic/boolean_carleman.py`](../examples/logic/boolean_carleman.py) and [`examples/logic/ternary_carleman.py`](../examples/logic/ternary_carleman.py)
+- Conserved quantities vs chaotic spin chains: [`examples/quantum/integrability_detector.py`](../examples/quantum/integrability_detector.py)
+- Soliton `ROM`, affine Koopman, and Thue-Morse Trotter schedules: [`examples/showcase.py`](../examples/showcase.py)

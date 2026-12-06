@@ -1,27 +1,22 @@
-"""
-free_probability/free_prob_bridge.py
-=============================================================================
-THE ANALYTICAL HEART — both branches collapse into FREE PROBABILITY.
+"""free_prob_bridge.py: moments, free cumulants and free additivity.
 
-Response branch  (moments Tr(A^p))      = the *-distribution of A.
-Resolvent branch (G(z)=Tr((z-A)^{-1}))  = the Cauchy transform of that distribution.
-Bridge:  G(z) = Σ_p m_p / z^{p+1}   (resolvent = generating function of moments).
+The moments m_p = tau(A^p) are the distribution of A; the Cauchy transform
+G(z) = tau((z - A)^{-1}) = sum_p m_p / z^{p+1} is their generating function.
+The coordinates in which free addition is linear are the free cumulants
+kappa_n (Voiculescu, Speicher):
 
-The canonical coordinates of the response algebra are NOT the raw moments but the
-FREE CUMULANTS κ_n (Voiculescu / Speicher).  In them, operator addition of FREE
-elements is LITERALLY addition:
+        kappa_n(A boxplus B) = kappa_n(A) + kappa_n(B)      (A, B free).
 
-        κ_n(A ⊞ B) = κ_n(A) + κ_n(B)            (free additivity)
+Their generating function is the R-transform, R(z) = G^{-1}(z) - 1/z.  For
+a pair that is not free the mixed moments carry eigenbasis information that
+the two spectra do not determine, and additivity fails.
 
-and the generating function of the κ_n is the R-TRANSFORM, R(z)=G^{-1}(z)-1/z,
-which lives in the resolvent picture.  So: response gives moments, resolvent
-inverts G to R, R linearizes composition.  Closure = free additivity.  The
-non-closable residue = the FREENESS DEFECT (eigenbasis correlation), measured by
-the cross-moments.
+The script: (1) inverts moments to free cumulants through M(z) = C(z M(z)) and
+checks the semicircle (kappa = (0, 1, 0, 0, 0)); (2) checks additivity for a
+Haar-rotated pair, where it holds up to finite-N corrections (2.8e-2 at
+N = 2500 for n <= 5); (3) shows it fail for B = A, where kappa_n(2A) = 2^n kappa_n(A).
 
-This script: (1) moment->free-cumulant inversion via M(z)=C(zM(z));
-             (2) verify κ_n(A+B)=κ_n(A)+κ_n(B) for a FREE pair (Haar-rotated);
-             (3) show it FAILS for a NON-free pair (shared basis) — the defect.
+Run:  python3 theory/free_prob_bridge.py      (about 1 to 2 min)
 """
 import numpy as np
 
@@ -64,13 +59,13 @@ def haar_orthogonal(N):
 if __name__ == "__main__":
     K = 5
     print("=" * 75)
-    print("SANITY — free cumulants of the semicircle (Wigner): expect (0,1,0,0,0)")
+    print("SANITY: free cumulants of the semicircle (Wigner): expect (0,1,0,0,0)")
     print("=" * 75)
     N = 3000
     G = rng.standard_normal((N, N)); W = (G + G.T) / np.sqrt(2 * N)   # semicircle, var 1
     ks = free_cumulants(moments(W, K))
     print("  κ =", np.array2string(ks, precision=3, suppress_small=True),
-          "  (κ_2≈1, rest≈0 — free cumulants of a semicircle)\n")
+          "  (κ_2≈1, rest≈0: free cumulants of a semicircle)\n")
 
     # A with NON-trivial higher cumulants: 3-point spectrum
     N = 2500
@@ -104,15 +99,14 @@ if __name__ == "__main__":
         print(f"  {n+1:>2} {2*kA[n]:>18.4f} {(2**(n+1))*kA[n]:>16.4f} {kSn[n]:>16.4f}")
     defect = max(abs(2 * kA[n] - kSn[n]) for n in range(1, K))
     print(f"\n  free additivity FAILS: κ_n(2A)=2^n κ_n(A) ≠ 2 κ_n(A).  defect = {defect:.2f}")
-    print(f"  the FREENESS DEFECT = the non-closable residue = eigenbasis correlation,")
-    print(f"  measured by the cross-moments the spectrum discards.\n")
+    print(f"  the freeness defect: the eigenbasis correlation, carried by the")
+    print(f"  cross-moments that the two spectra do not determine.\n")
 
     print("=" * 75)
     print("VERDICT")
     print("=" * 75)
-    print(f"  response algebra = free probability.  canonical coords = free cumulants.")
-    print(f"  composition = free additivity (exact for free pairs: err {err_free:.1e}).")
-    print(f"  R-transform (resolvent picture) = generating function of the cumulants.")
-    print(f"  non-closable residue = freeness defect ({defect:.1f}) = the orientation")
-    print(f"  the spectrum throws away.  Two branches, one theory: Voiculescu.")
+    print(f"  free cumulants linearise addition of free pairs (finite-N error {err_free:.1e}).")
+    print(f"  the R-transform (resolvent side) is the generating function of the cumulants.")
+    print(f"  for a non-free pair the residue is the freeness defect ({defect:.1f}): the")
+    print(f"  relative orientation of the eigenbases, which the spectra do not record.")
     print("=" * 75)

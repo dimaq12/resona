@@ -1,45 +1,46 @@
 """
 quantum/hubbard_mott.py
 ==============================================================================
-HUBBARD MODEL MOTT METAL-INSULATOR TRANSITION — DOS depletion via resona,
-no diagonalization, no sign problem.
+The Mott crossover in the Hubbard model: depletion of the density of states,
+computed matrix-free, with no diagonalization and no sign problem.
 
-THE MODEL.  The 1D Hubbard model
+The model.  The 1D Hubbard model
 
     H = −t Σ_{i,σ} (c†_{i,σ} c_{i+1,σ} + h.c.)  +  U Σ_i n_{i↑} n_{i↓}
 
 describes electrons with hopping t competing with on-site Coulomb repulsion U.
-At half-filling (one electron per site), small U gives a metallic phase with a
-continuous DOS through the Fermi level; large U forces localization and opens
-a Mott gap.  The spectral weight at the spectral midpoint—the DOS in the
-gap region—decreases monotonically with U as the lower and upper Hubbard bands
-separate: ρ(E_mid) ≈ 1 at U=0 (metal), ρ(E_mid) → 0 as U/t → ∞ (insulator).
+At half filling (one electron per site), small U gives a metal with a
+continuous density of states (DOS) through the Fermi level; large U localizes
+the electrons and opens a Mott gap.  The spectral weight at the midpoint of the
+spectrum (the DOS in the gap region) decreases as the lower and upper Hubbard
+bands separate: ρ(E_mid) is largest at U=0 (metal) and tends to 0 as U/t → ∞
+(insulator).
 
-THE TRICK (NO SIGN PROBLEM).  Quantum Monte Carlo sign problem plagues
-fermionic systems at general filling.  Here we bypass it entirely: the full
-Hilbert-space Hamiltonian is applied as a matrix-free matvec, and resona
-computes the DOS via the Lanczos-quadrature representation of the spectral
-density.  No fermion determinants, no sign cancellations.
+No sign problem.  Quantum Monte Carlo suffers from the fermion sign problem at
+general filling.  Here the Hamiltonian on the full Hilbert space is applied as
+a matrix-free matvec, and resona reads the DOS from the Lanczos quadrature of
+the spectral measure.  There are no fermion determinants and no sign
+cancellations.
 
-resona's ROLE.
-  s = resona.of(matvec, N, k=64, probes=12)    — SLQ, matrix-free
-  E0, Emax = s.extreme()                        — spectral support
-  ρ(E_mid) = s.density([E_mid], eta=0.5)        — DOS at the Hubbard midgap
-  Tr(H²)/D = s.moment(2)/D                      — bandwidth^2
+What resona computes:
+  s = resona.probe(matvec, N, krylov_dim=64, probes=12)   SLQ, matrix-free
+  E0, Emax = s.extreme()                                   spectral support
+  ρ(E_mid) = s.density([E_mid], eta=0.5)                   DOS at the Hubbard midgap
+  Tr(H²)/D = s.moment(2)/D                                 squared bandwidth
 
-ρ(E_mid) is the Mott gap OPENING SIGNAL: monotone decreasing from metallic to
-insulating as U/t grows.  It is computed from ~probes×k Lanczos steps —
-O(D·L) per step, O(D) memory, never the O(D²) or O(D³) of diagonalization.
+ρ(E_mid) signals the opening of the Mott gap: it decreases as U/t grows.  It
+costs about probes×k Lanczos steps, each O(D·L) with O(D) memory, instead of
+the O(D²) memory and O(D³) work of diagonalization.
 
-ENCODING.  Jordan-Wigner: spin-up electrons on orbitals 2i, spin-down on 2i+1,
-for i=0..L-1.  Hilbert space D = 4^L.  For L=6: D=4096; for L=8: D=65536.
-No dense matrix is formed.
+Encoding.  Jordan-Wigner: spin-up electrons on orbitals 2i, spin-down on 2i+1,
+for i=0..L-1.  The Hilbert space has D = 4^L states (L=6: D=4096; L=8:
+D=65536).  No dense matrix is formed.
 
-HONESTY CAVEAT.  The Mott "transition" in 1D at half-filling is not a true
-sharp phase transition (it is a crossover); ρ(E_mid) decreases smoothly with U.
-The DOS signal with Lorentzian broadening η=0.5 measures spectral density on
-the scale η, not individual eigenvalues.  The crossover is clear and
-monotone.  Exact eigvalsh comparison at L=6 confirms resona accuracy ~1-6%.
+Caveat.  In 1D at half filling the Mott "transition" is a crossover, not a
+sharp phase transition; ρ(E_mid) decreases smoothly with U.  With Lorentzian
+broadening η=0.5 the DOS measures spectral density on the scale η, not
+individual eigenvalues.  Comparison with exact eigvalsh at L=5 puts the resona
+error at a few percent.
 
 Run:  python3 examples/quantum/hubbard_mott.py
 """
@@ -107,7 +108,7 @@ if __name__ == "__main__":
     eta = 0.5   # Lorentzian broadening for DOS
 
     print("=" * 70)
-    print(f"HUBBARD MOTT TRANSITION — DOS depletion via resona.density()")
+    print(f"Hubbard Mott crossover: DOS depletion from HermitianSpectrum.density()")
     print(f"  1D Hubbard L={L}, D=4^L={D}  (periodic boundaries)")
     print(f"  No diagonalization.  No sign problem.  O(D·L·k) matvecs.")
     print("=" * 70)
@@ -128,7 +129,7 @@ if __name__ == "__main__":
         mid_ex = (E0_ex + Emax_ex) / 2
         dos_ex = np.sum(eta**2 / ((evals - mid_ex)**2 + eta**2)) / (np.pi * eta * D_check)
 
-        s = resona.of(lambda v, H=H: H @ v, D_check, k=64, probes=12)
+        s = resona.probe(lambda v, H=H: H @ v, D_check, krylov_dim=64, probes=12)
         E0_res, Emax_res = s.extreme()
         mid_res = (E0_res + Emax_res) / 2
         dos_res = s.density(np.array([mid_res]), eta=eta)[0]
@@ -150,7 +151,7 @@ if __name__ == "__main__":
         H = build_hubbard(L, t=1.0, U=U)
         matvec = lambda v, H=H: H @ v
 
-        s = resona.of(matvec, D, k=64, probes=12, seed=42 + idx)
+        s = resona.probe(matvec, D, krylov_dim=64, probes=12, seed=42 + idx)
         E0, Emax = s.extreme()
         m2 = s.moment(2) / D
         mid = (E0 + Emax) / 2
@@ -173,9 +174,9 @@ if __name__ == "__main__":
     mono = np.all(np.diff(dos_arr) <= 0.01)   # monotone down (allow small noise)
     print(f"  Monotone decrease: {mono}")
     print()
-    print("  PHYSICS: as U/t grows, the spectrum splits into lower and upper")
+    print("  Physics: as U/t grows, the spectrum splits into lower and upper")
     print("  Hubbard bands separated by ~U.  Spectral weight drains from the")
-    print("  midgap region — ρ(E_mid) is the Mott depletion signal.")
-    print("  No fermion determinants, no sign cancellations — resona.density()")
+    print("  midgap region; ρ(E_mid) is the Mott depletion signal.")
+    print("  No fermion determinants and no sign cancellations: s.density()")
     print("  reads this directly from Lanczos quadrature nodes and weights.")
     print("=" * 70)

@@ -1,32 +1,27 @@
 """
-DEFECT SORT — The defect IS the sorting operator.
+defect_sort.py: the rank-flow (defect) field of bubble sort, and its spectral fingerprint.
 
-WHAT:  Sort an array in one pass by computing a rank-flow (defect) field.
-       Each element's "velocity" under repeated pairwise comparisons is the
-       defect signal: v[i] = (position at step 2n − position at step n) / n.
-       Frozen elements (v≈0, located near the tail) are already correctly placed;
-       flowing elements (v>0) are collapsed by value rank onto the remaining slots.
-       Result matches np.sort exactly — zero mismatches.
+Run a few bubble-sort passes and record each element's velocity
+v[i] = (position after 2n passes − position after n passes) / n.  This is the
+convergence defect D_n = P_n − P_{2n} of the sorting trajectory.  A suffix whose
+elements have stopped moving is already in its final place; the remaining
+prefix is placed by value rank.  The result matches np.sort exactly.  The head
+is still sorted with np.sort, so this is an illustration of the defect idea,
+not a faster sorting algorithm.
 
-WHY:   In the FA spectral program a "defect" D_n = P_n − P_{2n} is the
-       response operator that measures how far a sorting trajectory has yet
-       to travel.  When the defect vanishes for a suffix, that suffix is
-       spectrally frozen — its positions are already the eigenvalues of the
-       sorted permutation.  The un-frozen prefix still carries momentum; its
-       values ARE their own sorted rank, so one placement collapses them.
+The second part looks at the comparison-count matrix C (C[i, j] = how often
+element i displaced element j).  C is strictly triangular in value order, so
+Tr C = 0 and C is non-normal; a trace-moment participation ratio of C itself
+would divide by a vanishing trace.  The script therefore probes the positive
+semidefinite Gram operator CᵀC with `resona.probe` and reads
+`effective_rank()` = (Σσ²)²/Σσ⁴, the participation ratio of the singular values
+of C.  It comes out near 2 while the numerical rank of C is a large fraction of
+N: the response is concentrated in a few singular modes without being low rank.
 
-RESONA's role:  We use resona.of to compute the effective_rank (participation
-       ratio of the singular spectrum) of the comparison-count matrix C
-       (C[i,j] = how often element i displaced element j across passes).  C is
-       NON-NORMAL and strictly off-diagonal (Tr C = 0), so the PSD trace-moment
-       proxy Tr(A)²/Tr(A²) cannot be applied to C itself — it would divide a
-       meaningless zero trace and report noise.  We instead apply it to the
-       genuinely PSD Gram operator CᵀC, whose effective_rank = (Σσ²)²/Σσ⁴ is a
-       valid count of how many SINGULAR modes carry the sort's response.  C has
-       near-full numerical rank (≈N nonzero singular values), yet its
-       participation ratio is tiny (~2): the response is concentrated in a
-       couple of dominant modes, not low-rank — a spectral fingerprint of the
-       permutation's defect structure.
+The third part reads the ε-pseudospectrum of C with
+`defect.pseudospectral_radius`.  C is nilpotent (its spectrum is {0}), yet its
+pseudospectrum has a sizeable radius, as the ε^{1/q} law for a Jordan block
+of order q predicts.
 
 Run:   python3 examples/spectral_phenomena/defect_sort.py
 """
@@ -34,6 +29,7 @@ import sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../.."))
 import numpy as np
 import resona
+from resona.defect import pseudospectral_radius
 
 rng = np.random.default_rng(42)
 
@@ -111,9 +107,8 @@ def defect_sort(arr, n0=4):
 def comparison_operator(arr, n_passes):
     """
     Build comparison-count matrix C[i,j]: number of times element i
-    displaced element j during bubble passes.  This IS the 'response operator'
-    of the sort process — its spectral effective_rank tells us how many
-    independent modes the sort needed.
+    displaced element j during bubble passes.  Its singular-value participation
+    ratio counts how many modes carry the response of the sort.
     """
     N = len(arr)
     a = arr.copy().astype(float)
@@ -134,7 +129,7 @@ def comparison_operator(arr, n_passes):
 
 if __name__ == "__main__":
     print("=" * 70)
-    print("DEFECT SORT — the defect IS the sorting operator")
+    print("Defect sort: the rank-flow field of bubble sort")
     print("=" * 70)
 
     sizes = [20, 50, 100, 200]
@@ -155,19 +150,11 @@ if __name__ == "__main__":
 
     print(f"\n  Total mismatches across all sizes: {total_mismatches}")
 
-    # Spectral fingerprint via resona.
-    #
-    # HONESTY NOTE: C is strictly off-diagonal in value order, so Tr C = 0 and C
-    # is NON-NORMAL (and near-full numerical rank).  The effective_rank proxy
-    # Tr(A)²/Tr(A²) is only meaningful for a POSITIVE-SEMIDEFINITE operator;
-    # applied to C (or to C+Cᵀ, also trace-0) it divides a vanishing trace and
-    # reports noise.  We therefore apply resona to the genuinely PSD Gram
-    # operator CᵀC — its effective_rank = (Σσ²)²/Σσ⁴ is a valid participation
-    # ratio of C's SINGULAR spectrum (how many singular modes carry the sort's
-    # response).  The SLQ read is stochastic, so we print it with its error bar
-    # and check it against the dense singular values.
+    # Spectral fingerprint.  C is trace-free and non-normal, so the participation
+    # ratio is read on the PSD Gram operator CᵀC (eigenvalues σ(C)²).  The SLQ
+    # read is stochastic: it is printed with its error bar next to the dense rank.
     print(f"\n  Singular-mode participation ratio of the comparison operator C")
-    print(f"  (resona effective_rank of the PSD Gram operator CᵀC):\n")
+    print(f"  (effective_rank of the PSD Gram operator CᵀC, read by resona.probe):\n")
     print(f"  {'N':>5s}  {'eff_rank(CᵀC)':>16s}  {'numerical rank(C)':>17s}")
     print(f"  {'-'*5}  {'-'*16}  {'-'*17}")
 
@@ -175,43 +162,38 @@ if __name__ == "__main__":
         arr = rng.permutation(N).astype(float)
         C = comparison_operator(arr, n_passes=N)
         matvec = lambda v, M=C: M.T @ (M @ v)          # PSD: eigenvalues = σ(C)²
-        s = resona.of(matvec, N, k=min(60, N - 1), probes=16, seed=0)
+        s = resona.probe(matvec, N, krylov_dim=min(60, N - 1), probes=16, seed=0)
         er, err = s.effective_rank(with_err=True)
-        nrank = int(np.linalg.matrix_rank(C))          # honest dense rank
+        nrank = int(np.linalg.matrix_rank(C))          # dense reference
         print(f"  {N:>5d}  {er:>9.2f} ± {err:<4.2f}  {nrank:>17d}")
 
-    print(f"\n  participation ratio ≈ 2  ≪  numerical rank ≈ N  → the sort's response")
-    print(f"  is CONCENTRATED in ~2 dominant singular modes, NOT low-rank.")
-    print(f"  This is the defect's spectral signature: concentrated, not diffuse,")
-    print(f"  even though C is non-normal (Tr C = 0) and nearly full rank.")
-
-    # ── the pseudospectrum: where the sort's NON-NORMAL defect actually lives ──
-    # The raw comparison operator C is strictly triangular in value order =
-    # NILPOTENT: its spectrum is the single point {0} — yet it sorts.  The
-    # ε-pseudospectrum blooms that point into a disk of radius ε^{1/q} (the
-    # bloom law of resona.defect): the spectrum lies, the pseudospectrum is
-    # the truth about a defective operator.
-    from resona.defect import pseudospectrum_radius
+    print(f"\n  participation ratio ≈ 2, far below the numerical rank of C: the response")
+    print(f"  is concentrated in about 2 dominant singular modes, although C is not low rank.")
+    
+    # The pseudospectrum.  C is strictly triangular in value order, hence
+    # nilpotent: its spectrum is {0}.  For a Jordan block of order q the
+    # ε-pseudospectrum is a disk of radius ε^{1/q}; the same read on C shows
+    # how far its non-normality reaches.
     eps = 1e-6
     print(f"\n  Pseudospectrum of the (nilpotent) comparison operator, ε={eps:.0e}:")
-    print(f"  {'q (Jordan)':>11s}  {'radius':>8s}  {'ε^(1/q)':>8s}     ← the bloom law, exact")
+    print(f"  {'q (Jordan)':>11s}  {'radius':>8s}  {'ε^(1/q)':>8s}     (radius matches ε^(1/q))")
     for q in (2, 3, 5):
         J = np.zeros((q, q)); J[np.arange(q - 1), np.arange(1, q)] = 1.0
-        print(f"  {q:>11d}  {pseudospectrum_radius(J, eps):>8.4f}  {eps ** (1.0/q):>8.4f}")
+        print(f"  {q:>11d}  {pseudospectral_radius(J, eps):>8.4f}  {eps ** (1.0/q):>8.4f}")
     arr = rng.permutation(50).astype(float)
     C = comparison_operator(arr, n_passes=50)
     Cn = C / np.linalg.norm(C, 2)
     spec_rad = float(np.max(np.abs(np.linalg.eigvals(C))))
-    rad = pseudospectrum_radius(Cn, eps, z0=0.0, r_max=2.0)
+    rad = pseudospectral_radius(Cn, eps, z0=0.0, r_max=2.0)
     q_eff = np.log(eps) / np.log(rad)
     print(f"\n  sort operator C (N=50): spectrum radius = {spec_rad:.1f}  (exactly nilpotent)")
-    print(f"  but ε-pseudospectrum radius of C/‖C‖ = {rad:.4f}  → effective defect order q ≈ {q_eff:.1f}")
-    print(f"  the spectrum says 'nothing there'; the pseudospectrum is where sorting LIVES.")
+    print(f"  but ε-pseudospectrum radius of C/‖C‖ = {rad:.4f}  (effective order q ≈ {q_eff:.1f})")
+    print(f"  The spectrum is a single point; the pseudospectrum shows the non-normal structure.")
 
     print("\n" + "=" * 70)
-    print("  RESULT: zero mismatches.  The defect velocity field partitions")
-    print("  frozen-tail (correctly placed) from flowing-head (placed by value rank).")
-    print("  One np.sort on the head values → exact match with np.sort on full array.")
-    print("  resona.effective_rank(CᵀC) ≈ 2 ≪ rank(C) ≈ N confirms the sort's")
-    print("  response is concentrated in a few singular modes (not low-rank).")
+    print("  Zero mismatches.  The velocity field separates the frozen tail (already")
+    print("  in place) from the moving head (placed by value rank).")
+    print("  Sorting the head values gives exactly np.sort of the full array.")
+    print("  effective_rank(CᵀC) ≈ 2, far below rank(C): the response of the sort")
+    print("  is concentrated in a few singular modes.")
     print("=" * 70)

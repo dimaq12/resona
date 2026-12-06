@@ -1,33 +1,29 @@
 """
-dark_matter_rotation.py — NGC 3198 galaxy rotation curve: Newton vs MOND vs dark matter.
-==========================================================================================
-THE QUESTION.  The outer stars of NGC 3198 orbit at ~150 km/s flat to 30 kpc, but
-Newtonian gravity from the visible disk predicts a falling curve (Keplerian decline).
-The gap is the "missing mass problem".  Three standard models compete:
-  (A) Newtonian: visible mass only — UNDERPREDICTS the outer rotation.
-  (B) MOND (Milgrom 1983): modify gravity below a₀ ≈ 1.2e-10 m/s² — flat curve
-      emerges from the interpolation function ν(x) where x = gN/a₀.
-  (C) Dark matter halo: add an invisible mass component (NFW profile) via a
-      W-kernel pseudo-inverse that finds the density profile ρ_DM(r) matching
-      the observed residual acceleration.
+dark_matter_rotation.py: the rotation curve of NGC 3198 under Newton, MOND and a dark halo.
 
-resona's ROLE.  The W-kernel pseudo-inverse is a regularised linear inverse problem:
-  W · ρ_DM = Δv²    (W_ij = 4π r_j² Δr / r_i, the "mass-to-rotation" kernel)
-We pass the MOND-fit residual as a linear operator matvec and let resona.of(...)
-inspect its spectral response.  The kernel is RANK-DEFICIENT (a zero column makes
-W singular, true cond = +inf), so we report the rank and the PSEUDO-condition over
-the nonzero spectrum (λmax/λmin⁺) — never a fake finite cond on a singular operator.
-The inversion itself is also run as a resona
-matrix function: resona.apply with f(λ)=1/λ on the regularised normal operator
-reproduces the dense Tikhonov solve, matrix-free.  The a₀ recovery uses a
-gradient descent on the MOND interpolation equation, a 1-D fixed-point problem.
+The outer stars of NGC 3198 orbit at roughly constant speed out to 30 kpc, while
+Newtonian gravity from the visible disk predicts a falling (Keplerian) curve.
+Three standard models are fitted:
 
-HONESTY CAVEAT.  This is a CURVE-FIT DEMONSTRATION, not a cosmology proof.  The
-data (van Albada et al. 1985) are embedded inline; the models have one free parameter
-each; the "recovered a₀" is a least-squares number, not an independent measurement.
-Both MOND and DM halo fit NGC 3198 — the fit alone cannot distinguish them.  The
-operator / W-kernel serves as a pedagogical illustration of how a linear pseudoinverse
-maps observed accelerations to a candidate density profile.
+  (A) Newtonian: visible mass only.  It underpredicts the outer rotation.
+  (B) MOND (Milgrom 1983): gravity is modified below a0 ~ 1.2e-10 m/s^2 through
+      the interpolation function nu(x), x = gN/a0.  The single parameter a0 is
+      fitted by gradient descent on chi^2.
+  (C) Dark-matter halo: an extra density profile rho_DM(r) is recovered from the
+      residual acceleration by a regularised linear inverse problem.
+
+The inverse problem is W rho_DM = dv^2 with the discretised mass-to-rotation
+kernel W_ij = 4 pi r_j^2 dr_j / r_i.  This kernel is singular: dr_0 = 0 makes its
+first column zero, so cond(W) is infinite.  The script reports the rank and the
+pseudo-condition number over the nonzero spectrum, lambda_max / lambda_min+, read
+by resona.probe on the column space.  The Tikhonov solve is then repeated as a
+matrix function, resona.apply with f(lambda) = 1/lambda on W^T W + alpha I, and
+compared with the dense solve.
+
+Limitation.  This is a curve fit, not a cosmological argument.  The data (van
+Albada et al. 1985) are embedded inline, each model has one free parameter, and
+the fitted a0 is a least-squares number for one galaxy.  MOND and the dark halo
+both fit NGC 3198; the fit alone cannot tell them apart.
 
 Run:  python3 examples/science/dark_matter_rotation.py
 """
@@ -36,7 +32,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../.."))
 import numpy as np
 import resona
 
-# ── 1.  Embedded NGC 3198 data (van Albada et al. 1985, Table 1) ────────────
+# 1.  NGC 3198 data (van Albada et al. 1985, Table 1)
 # radii in kpc, observed velocity and disk velocity in km/s
 # standard published points; velocity errors ~ 5 km/s throughout
 RADIUS_KPC = np.array([
@@ -66,10 +62,10 @@ N   = len(r)
 gN  = V_DISK**2 / r         # Newtonian centripetal ∝ g  (km²/s²/kpc, arbitrary units)
 gO  = V_OBS**2  / r         # observed centripetal
 
-# ── 2.  Model A — Newtonian ─────────────────────────────────────────────────
+# 2.  Model A: Newtonian
 chi2_newton = float(np.sum((V_DISK - V_OBS)**2))
 
-# ── 3.  Model B — MOND (Milgrom, "simple" interpolation function) ───────────
+# 3.  Model B: MOND (Milgrom, "simple" interpolation function)
 # ν(x) = 1/2 + 1/2·√(1 + 4/x)  with  x = gN/a₀
 # g_MOND = gN · ν(gN/a₀),   v_MOND = √(g_MOND · r)
 #
@@ -105,7 +101,7 @@ chi2_mond = float(np.sum((vM_final - V_OBS)**2))
 # 1 km²/s²/kpc = (1e3 m/s)² / (3.086e19 m) = 1e6 / 3.086e19 m/s²
 a0_SI = a0 * 1e6 / KPC_TO_M
 
-# ── 4.  Model C — Dark-matter halo via W-kernel pseudo-inverse ───────────────
+# 4.  Model C: dark-matter halo via W-kernel pseudo-inverse
 # W · ρ_DM = Δv²  where  W_ij = 4π r_j² Δr / r_i   (discretised integral kernel)
 dr = np.diff(r, prepend=r[0])
 W_dm = np.zeros((N, N))
@@ -125,20 +121,20 @@ v_dm2 = W_dm @ rho_dm
 v_total = np.sqrt(np.maximum(V_DISK**2 + v_dm2, 0.0))
 chi2_dm = float(np.sum((v_total - V_OBS)**2))
 
-# ── 5.  resona: probe the W^T W normal operator's spectral condition ─────────
-# W^T·W is symmetric PSD; its NONZERO eigenvalues give the condition number
-# of the DM recovery — how ill-posed the inversion is.
+# 5.  resona: probe the W^T W normal operator's spectral condition
+# W^T·W is symmetric positive semidefinite; its nonzero eigenvalues measure how
+# ill-posed the recovery of the halo density is.
 #
-# RANK-DEFICIENCY.  The discretised kernel W is SINGULAR: dr = diff(r, prepend=r[0])
-# sets dr[0] = 0, so column 0 of W is identically zero and W has a 1-D null space.
-# Therefore W^T·W has an EXACT zero eigenvalue and its true condition number is +∞.
-# A naive Lanczos read of λ_min on the full operator returns a spurious nonzero
-# "ghost" (a Ritz value inside the spectral gap, not a true eigenvalue) and hence
-# a finite-but-fake condition number.  The honest quantity is the PSEUDO-condition
-# over the nonzero spectrum, κ⁺ = λ_max / λ_min⁺, reported alongside the rank.
+# Rank deficiency.  dr = diff(r, prepend=r[0]) sets dr[0] = 0, so column 0 of W is
+# zero and W has a one-dimensional null space.  W^T·W therefore has an exact zero
+# eigenvalue and an infinite condition number.  A Lanczos read of lambda_min on the
+# full operator would return a Ritz value inside the spectral gap and hence a
+# finite but meaningless condition number.  The meaningful quantity is the
+# pseudo-condition number over the nonzero spectrum, lambda_max / lambda_min+,
+# reported together with the rank.
 #
-# We detect the null space directly (zero-norm columns of W), restrict the probe
-# to the genuine column space, and let resona read the true nonzero extremes there.
+# The null space is detected directly (zero-norm columns of W); the probe is then
+# restricted to the column space, where its extremes are the nonzero spectrum.
 col_norm = np.linalg.norm(W_dm, axis=0)
 keep = col_norm > 1e-10 * col_norm.max()           # non-null coordinate directions
 rank = int(keep.sum())
@@ -152,23 +148,23 @@ def WtW_matvec(x):
 def WtWr_matvec(x):
     return Wr.T @ (Wr @ x)                           # restricted to column space (SPD)
 
-# Probe the restricted (full-rank) operator: its extremes ARE the nonzero spectrum.
-s = resona.of(WtWr_matvec, Nr, k=Nr, probes=8, seed=0)
+# Probe the restricted (full-rank) operator: its extremes are the nonzero spectrum.
+s = resona.probe(WtWr_matvec, Nr, krylov_dim=Nr, probes=8, seed=0)
 lam_lo, lam_hi = s.extreme()                         # λ_min⁺, λ_max of W^T·W
 pseudo_cond_WtW = lam_hi / lam_lo                    # κ⁺(W^T·W) over nonzero spectrum
 spectral_condition = np.sqrt(pseudo_cond_WtW)        # κ⁺(W) = √κ⁺(W^T·W)
 eff_rank = s.effective_rank()
 
-# resona.apply: the SAME Tikhonov inversion, matrix-free.  f(λ)=1/λ applied to
-# the regularised normal operator (WᵀW + αI) reproduces the dense solve — the
-# inverse problem is one matrix-function call, no factorisation formed.
+# resona.apply: the same Tikhonov inversion, matrix-free.  f(λ) = 1/λ applied to
+# the regularised normal operator (WᵀW + αI) reproduces the dense solve with one
+# matrix-function call and no factorisation.
 x_resona = resona.apply(lambda x: WtW_matvec(x) + alpha * x,
                         lambda lam: 1.0 / lam, rhs, k=N)
 solve_rel_err = float(np.linalg.norm(x_resona - x_ls) / np.linalg.norm(x_ls))
 
-# ── 6.  Report ───────────────────────────────────────────────────────────────
+# 6.  Report
 print("=" * 72)
-print("NGC 3198 ROTATION CURVE — Newton vs MOND vs Dark-Matter halo")
+print("NGC 3198 rotation curve: Newton, MOND and a dark-matter halo")
 print("=" * 72)
 print(f"  Data: van Albada et al. 1985, {N} points, r = {r[0]:.1f}–{r[-1]:.0f} kpc")
 print(f"  Flat outer velocity: {V_OBS[10:].mean():.0f} ± {V_OBS[10:].std():.0f} km/s\n")
@@ -183,23 +179,22 @@ print(f"  MOND a₀ recovered  = {a0_SI:.3e} m/s²")
 print(f"  Milgrom canonical  = {MILGROM_A0:.3e} m/s²")
 print(f"  Ratio (recovered/Milgrom) = {a0_SI/MILGROM_A0:.2f}  (1.00 = perfect)\n")
 
-print(f"  W^T·W spectral probe (resona.of, matrix-free):")
-print(f"    RANK-DEFICIENT: rank(W) = {rank} / {N}  (null dim = {null_dim}); "
+print(f"  W^T·W spectral probe (resona.probe, matrix-free):")
+print(f"    rank-deficient: rank(W) = {rank} / {N}  (null dim = {null_dim}); "
       f"true cond(W) = +inf")
-print(f"    λ_min⁺(W^T·W) = {lam_lo:.3f} (smallest NONZERO),  "
+print(f"    λ_min⁺(W^T·W) = {lam_lo:.3f} (smallest nonzero),  "
       f"λ_max(W^T·W) = {lam_hi:.3f}")
 print(f"    pseudo-cond⁺(W) = sqrt(λ_max/λ_min⁺) = {spectral_condition:.1f}  "
       f"(over nonzero spectrum)")
-print(f"    effective_rank   = {eff_rank:.1f} / {Nr}  (low → few modes dominate inversion)")
+print(f"    effective_rank   = {eff_rank:.1f} / {Nr}  (low: few modes dominate the inversion)")
 print(f"    matrix-free Tikhonov solve (resona.apply, f=1/λ): rel. deviation from")
 print(f"    the dense solve = {solve_rel_err:.1e}  (same ρ_DM, no factorisation)\n")
 
 print("=" * 72)
-print("  HONESTY NOTE: This is a curve-fit demonstration, not a cosmology proof.")
-print("  Both MOND and DM halo reproduce NGC 3198 with one free parameter each.")
-print("  The W-kernel is RANK-DEFICIENT (true cond = +inf); the resona probe reads")
-print("  the nonzero spectrum honestly — the density profile is NOT uniquely pinned")
-print("  by rotation-curve data alone.  The 'recovered a₀' is a")
-print("  least-squares number from a single galaxy; Milgrom's value is the median")
-print("  over ~100 galaxies.  Agreement here is expected for NGC 3198 specifically.")
+print("  Limitation: this is a curve fit, not a cosmological argument.")
+print("  MOND and the dark halo both reproduce NGC 3198 with one free parameter")
+print("  each.  The kernel W is rank-deficient (cond = +inf); the probe reads its")
+print("  nonzero spectrum, and the density profile is not uniquely determined by")
+print("  rotation-curve data alone.  The fitted a₀ is a least-squares number from")
+print("  one galaxy; Milgrom's value is a median over about 100 galaxies.")
 print("=" * 72)

@@ -1,39 +1,32 @@
 """
-EXPERIMENT 5  —  "Two numbers, ten million eigenvalues."   (Professors' Wall epic)
+two_numbers_whole_spectrum.py: all N eigenvalues of a smooth-band operator from
+its support and two moments, plus a certified matrix-free log-determinant.
 
-THE FLEX
-========
-Hand resona a large structured SPD operator it can only TOUCH (matrix-free
-matvec, never stored).  From its SUPPORT (two extreme eigenvalues, Lanczos) plus
-exactly TWO scalar moments
+Reconstruction.  resona is given a large structured SPD operator only through a
+matvec; the matrix is never stored.  From its support (two extreme eigenvalues,
+from Lanczos) and two scalar moments
 
         μ1 = Tr(A)/N           μ2 = Tr(A²)/N
 
-read by a robust Rademacher–Hutchinson trace, the MAXIMUM-ENTROPY closure on a
-bounded support (a Beta law — the central-limit shape of a smooth spectral band)
-reconstructs the ENTIRE spectrum of N eigenvalues to < 2 % of the spectral span.
-Two numbers in, ten-million eigenvalues out.
+read by a Rademacher–Hutchinson trace, the maximum-entropy closure on a bounded
+support (a Beta law, the generic shape of a smooth spectral band) rebuilds all
+N eigenvalues to within 2% of the spectral span (rmt.fit_beta_levels).
 
-Then, separately, a RIGOROUS matrix-free determinant: Tr log(A) (= log-det) and
-Tr(A) bracketed by Gauss–Radau (Golub–Meurant) certificates whose k-truncation
-error is a THEOREM, with the Monte-Carlo probe scatter reported apart and the
-combined honest interval verified to contain the dense-exact value.
+Determinant.  Tr log(A) (the log-determinant) is bracketed by Gauss–Radau
+quadrature (Golub–Meurant): the bracket on the Krylov truncation error is a
+theorem.  The Monte Carlo probe scatter is a separate error source and is
+reported separately; the claim that the interval contains the dense value is
+made for the bracket widened by 3 standard errors.
 
-HONESTY (hard rules, stated up front)
-=====================================
-* Beta-law needs a SINGLE smooth band.  We pick such an operator on purpose and
-  SHOW the documented limit: on a spiked / multi-band spectrum the same closure
-  fails (ACT 4) — reported, not hidden.
-* `trace_certified` is HONEST: the Gauss–Radau bracket certifies ONLY the
-  k-truncation of these probes; it does NOT certify the stochastic probe
-  scatter.  We therefore report the certified bracket AND the ±MC scatter, and
-  the "contains truth" claim is made against the combined honest interval
-  (bracket widened by 3·stderr).  A stochastic bracket is not called "exact".
-* Ground truth is dense numpy (eigvalsh / slogdet) at N ≤ 4000 ONLY.  The big-N
-  run (ACT 5) is pure matrix-free — no dense check is even possible there, which
-  is the whole point.
+Limits, stated up front:
+  - the Beta closure needs a single smooth band.  The operator is chosen to have
+    one, and a spiked two-band spectrum is shown failing the same test;
+  - s.trace(f, certified=True) certifies only the Krylov truncation of the given
+    probes, not the probe scatter;
+  - dense numpy ground truth (eigvalsh, slogdet) is used only at N ≤ 4000.  The
+    large-N runs are matrix-free and cannot be checked densely.
 
-Run:  PYTHONPATH=/home/dima/resona python3 experiments/exp5_two_numbers_whole_spectrum.py
+Run:  python3 examples/wild/two_numbers_whole_spectrum.py
 """
 import time
 import numpy as np
@@ -43,18 +36,18 @@ from scipy.sparse.linalg import LinearOperator
 import sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 import resona
-import resona.beta as rbeta
+from resona import rmt
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# A large structured SPD operator with a SINGLE *smooth* spectral band.
+# A large structured SPD operator with a single smooth spectral band.
 #
 # Banded symmetric Toeplitz with Gaussian-decay coefficients c_k = exp(-(k/3)²),
-# plus a positive SHIFT.  Its eigenvalues sample the SYMBOL
+# plus a positive SHIFT.  Its eigenvalues sample the symbol
 #       g(θ) = SHIFT + c_0 + 2 Σ_{k≥1} c_k cos(kθ),   θ ∈ [0, π],
-# which is a SMOOTH, strictly-positive curve — no van Hove / hard-edge
-# singularity — so its eigenvalue density is a single smooth band, exactly the
-# maximum-entropy (Beta) regime.  SHIFT > 0 is a known structural lower bound on
+# a smooth, strictly positive curve with no van Hove or hard-edge singularity,
+# so its eigenvalue density is a single smooth band: the maximum-entropy (Beta)
+# regime.  SHIFT > 0 is a known structural lower bound on
 # λ_min (g(θ) ≥ SHIFT), required for the log/inv Gauss–Radau certificates.
 # Matrix-free: the matvec is a B-banded shift-and-add; the matrix is never formed.
 # ──────────────────────────────────────────────────────────────────────────────
@@ -101,7 +94,7 @@ def grid_for_N(N_target):
 def reconstruct_and_score(N, dense_truth=True, seed=0):
     """Beta reconstruction from support + 2 moments.  Returns a result dict."""
     matvec, N, a_lb = banded_matvec(N)
-    s = resona.of(matvec, N, k=48, probes=16, seed=seed)
+    s = resona.probe(matvec, N, krylov_dim=48, probes=16, seed=seed)
 
     E0, Emax = s.extreme()
     # the literal two numbers (robust Rademacher–Hutchinson), per-dimension moments
@@ -116,7 +109,7 @@ def reconstruct_and_score(N, dense_truth=True, seed=0):
     mu1 = t1.mean() / N
     mu2 = t2.mean() / N
 
-    rec = rbeta.beta_from(s, N, robust=True, probes=P, seed=seed + 1)
+    rec = rmt.fit_beta_levels(s, N, robust=True, probes=P, seed=seed + 1)
     rec = np.sort(rec)
 
     out = dict(N=N, mu1=mu1, mu2=mu2, E0=E0, Emax=Emax, a_lb=a_lb, rec=rec)
@@ -133,13 +126,13 @@ def reconstruct_and_score(N, dense_truth=True, seed=0):
 
 
 def certified_trace(N, fam, support, seed=0, k=40, probes=24):
-    """Certified bracket on Tr f(A) + MC scatter; combined honest interval."""
+    """Certified bracket on Tr f(A), the Monte Carlo scatter, and the combined interval."""
     matvec, N, _ = banded_matvec(N)
-    s = resona.of(matvec, N, k=k, probes=probes, seed=seed)
-    lo, hi = s.trace_certified(fam, support=support)
+    s = resona.probe(matvec, N, krylov_dim=k, probes=probes, seed=seed)
+    lo, hi = s.trace(fam, certified=True, support=support)
     func = {"log": np.log, "inv": lambda x: 1.0 / x}.get(fam, None)
     val, se = s.trace(func, with_err=True)
-    # honest combined interval: k-truncation bracket WIDENED by the 3σ MC band.
+    # combined interval: the truncation bracket widened by the 3σ Monte Carlo band.
     return dict(N=N, lo=lo, hi=hi, val=val, se=se,
                 hon_lo=lo - 3 * se, hon_hi=hi + 3 * se)
 
@@ -148,7 +141,7 @@ def certified_trace(N, fam, support, seed=0, k=40, probes=24):
 if __name__ == "__main__":
     np.set_printoptions(precision=6, suppress=True)
     print("=" * 78)
-    print("EXP 5 — TWO NUMBERS, THE WHOLE SPECTRUM   (Beta-law max-entropy closure)")
+    print("Two numbers, the whole spectrum   (maximum-entropy Beta closure)")
     print("=" * 78)
     print("Operator: shifted banded SPD Toeplitz, Gaussian-decay symbol (single")
     print(f"          smooth band).  Matrix-free band matvec, never stored.")
@@ -156,9 +149,9 @@ if __name__ == "__main__":
 
     verdict_flags = []
 
-    # ── ACT 1–3: reconstruct at growing N, score vs dense truth (< 2% target) ──
+    # ── Part 1: reconstruct at growing N, score against dense truth (< 2% target)
     print("\n" + "-" * 78)
-    print("ACT 1-3  RECONSTRUCT the full spectrum from support + 2 moments")
+    print("Part 1  Reconstruct the full spectrum from the support and 2 moments")
     print("-" * 78)
     print(f"{'N':>6} {'mu1=Tr(A)/N':>13} {'mu2=Tr(A2)/N':>13} "
           f"{'MAE %span':>10} {'max %span':>10} {'<2%?':>6}")
@@ -169,60 +162,59 @@ if __name__ == "__main__":
         ok = r["maxerr_pct"] < 2.0
         recon_ok &= ok
         print(f"{r['N']:>6} {r['mu1']:>13.6f} {r['mu2']:>13.6f} "
-              f"{r['mae_pct']:>10.4f} {r['maxerr_pct']:>10.4f} {'YES' if ok else 'NO':>6}")
-    print(f"\n  THE TWO NUMBERS (N={r['N']}): mu1 = {r['mu1']:.6f}, mu2 = {r['mu2']:.6f}")
+              f"{r['mae_pct']:>10.4f} {r['maxerr_pct']:>10.4f} {'yes' if ok else 'no':>6}")
+    print(f"\n  The two numbers (N={r['N']}): mu1 = {r['mu1']:.6f}, mu2 = {r['mu2']:.6f}")
     print(f"  support [E0, Emax] = [{r['E0']:.4f}, {r['Emax']:.4f}] (Lanczos extreme)")
     print("  -> from {E0,Emax,mu1,mu2} the Beta inverse-CDF unfolds all N levels.")
     verdict_flags.append(("reconstruction <2%", recon_ok))
 
-    # ── ACT 4: CERTIFIED log-det and trace, honest about both error sources ────
+    # ── Part 2: certified log-det and trace, with both error sources reported ──
     print("\n" + "-" * 78)
-    print("ACT 4  CERTIFIED matrix-free determinant  (Gauss-Radau bracket)")
+    print("Part 2  Certified matrix-free determinant  (Gauss-Radau bracket)")
     print("-" * 78)
     N = grid_for_N(4000)
     A = dense_banded(N)
     true_logdet = float(np.linalg.slogdet(A)[1])
     true_trace = float(np.trace(A))
 
-    # 200 probes: the Gauss-Radau k-truncation bracket is already razor-tight
-    # (width ~1e-12), so the ONLY material error here is Monte-Carlo scatter — and
-    # the honest claim "interval contains truth" demands enough probes that the
-    # ±3σ band is trustworthy.  24 probes is NOT enough (the band misses); 200 is.
-    # That is the honest lesson, not a number to tune until green.
+    # 200 probes: the Gauss-Radau truncation bracket is already very tight
+    # (width ~1e-12), so the only material error is the Monte Carlo scatter, and
+    # the claim "the interval contains the truth" needs enough probes for the ±3σ
+    # band to be reliable.  With 24 probes the band misses; with 200 it does not.
     CERT_PROBES = 200
     cert_ld = certified_trace(N, "log", support=(SHIFT, None), seed=1,
                               k=40, probes=CERT_PROBES)
-    # Tr(A) is a polynomial moment (no k-truncation bias, probe-scatter only): we
-    # certify the log-det rigorously (the headline) and give Tr A with its scatter.
+    # Tr(A) is a polynomial moment (no truncation bias, probe scatter only): the
+    # log-det is certified, and Tr A is given with its scatter.
     matvec, _, _ = banded_matvec(N)
-    s_tr = resona.of(matvec, N, k=40, probes=CERT_PROBES, seed=1)
+    s_tr = resona.probe(matvec, N, krylov_dim=40, probes=CERT_PROBES, seed=1)
     tra, tra_se = s_tr.trace(lambda x: x, with_err=True)
 
-    print("\n  LOG-DET  Tr log(A) = sum log λ_i   (the determinant you cannot store)")
+    print("\n  Log-det  Tr log(A) = sum log λ_i   (a determinant too large to store)")
     print(f"    dense truth (slogdet)      : {true_logdet:.6f}")
     print(f"    Gauss-Radau bracket [lo,hi]: [{cert_ld['lo']:.6f}, {cert_ld['hi']:.6f}]"
-          f"   (width {cert_ld['hi']-cert_ld['lo']:.2e}, k-truncation CERTIFIED)")
+          f"   (width {cert_ld['hi']-cert_ld['lo']:.2e}, truncation certified)")
     print(f"    MC probe scatter (stderr)  : +/- {cert_ld['se']:.6f}   (separate source)")
-    print(f"    honest interval (+/-3sigma): [{cert_ld['hon_lo']:.6f}, {cert_ld['hon_hi']:.6f}]")
+    print(f"    combined interval (+/-3σ)  : [{cert_ld['hon_lo']:.6f}, {cert_ld['hon_hi']:.6f}]")
     ld_in = cert_ld["hon_lo"] <= true_logdet <= cert_ld["hon_hi"]
-    print(f"    truth inside honest interval: {'YES' if ld_in else 'NO !!'}")
+    print(f"    truth inside the interval  : {'yes' if ld_in else 'no'}")
 
-    print("\n  TRACE  Tr(A) = sum λ_i   (polynomial moment: NO k-truncation bias,")
-    print("                            scatter-only — reported honestly with +/-)")
+    print("\n  Trace  Tr(A) = sum λ_i   (polynomial moment: no truncation bias,")
+    print("                            only probe scatter, reported as +/-)")
     print(f"    dense truth                : {true_trace:.6f}")
     print(f"    matrix-free Tr(A)          : {tra:.6f}  +/- {tra_se:.6f}")
     tr_in = abs(tra - true_trace) <= 3 * tra_se + 1e-9
-    print(f"    truth within 3sigma        : {'YES' if tr_in else 'NO !!'}")
+    print(f"    truth within 3σ            : {'yes' if tr_in else 'no'}")
     verdict_flags.append(("log-det interval contains truth", ld_in))
     verdict_flags.append(("trace within 3sigma", tr_in))
 
-    # ── ACT 5: documented LIMIT — Beta-law fails on a SPIKED/MULTI-BAND spectrum ─
+    # ── Part 3: the limit; the Beta closure fails on a spiked, two-band spectrum
     print("\n" + "-" * 78)
-    print("ACT 5  DOCUMENTED LIMIT  Beta-law needs ONE smooth band")
+    print("Part 3  Limit: the Beta closure needs one smooth band")
     print("-" * 78)
     rng = np.random.default_rng(3)
     Nb = 1500
-    # a SPIKED spectrum: a dense smooth bulk + a far-separated cluster of spikes.
+    # a spiked spectrum: a dense smooth bulk and a far-separated cluster of spikes.
     bulk = np.sort(rng.beta(2, 5, Nb - 30) * 4.0 + 0.5)
     spikes = np.linspace(40.0, 42.0, 30)
     eig = np.sort(np.concatenate([bulk, spikes]))
@@ -230,25 +222,24 @@ if __name__ == "__main__":
     Asp = (Q * eig) @ Q.T
     Asp = 0.5 * (Asp + Asp.T)
     mv_sp = lambda v: Asp @ v
-    ssp = resona.of(mv_sp, Nb, k=48, probes=16, seed=3)
-    rec_sp = np.sort(rbeta.beta_from(ssp, Nb, robust=True, seed=3))
+    ssp = resona.probe(mv_sp, Nb, krylov_dim=48, probes=16, seed=3)
+    rec_sp = np.sort(rmt.fit_beta_levels(ssp, Nb, robust=True, seed=3))
     span_sp = eig.max() - eig.min()
     maxerr_sp = np.abs(rec_sp - eig).max()
     print(f"  spiked spectrum: smooth bulk [0.5,4.5] + 30 spikes near 41 (N={Nb})")
     print(f"  Beta-law max error: {maxerr_sp:.4f}  =  {100*maxerr_sp/span_sp:.2f}% of span"
-          f"  -> {'FAILS (>2%, expected)' if maxerr_sp/span_sp > 0.02 else 'unexpectedly OK'}")
-    print("  This is the HONEST failure mode: one band only. (Documented, not hidden.)")
+          f"  -> {'fails (>2%, as expected)' if maxerr_sp/span_sp > 0.02 else 'unexpectedly within 2%'}")
+    print("  This is the failure mode: the closure models one band only.")
     verdict_flags.append(("limit demonstrated (spiked fails)", maxerr_sp/span_sp > 0.02))
 
-    # ── ACT 6: SCALE — matrix-free reconstruction + certified log-det at big N ──
+    # ── Part 4: scale; matrix-free reconstruction and certified log-det at large N
     print("\n" + "-" * 78)
-    print("ACT 6  SCALE  matrix-free at the largest N the hardware allows")
+    print("Part 4  Scale: matrix-free at the largest N the hardware allows")
     print("-" * 78)
     # Lanczos full-reorthogonalization stores ~k·probes vectors of length N, so
-    # memory ~ k·probes·N.  On a 30 GB box that caps N: we degrade (k, probes) as
-    # N grows so the matrix-free read still fits — the reconstruction needs only
-    # support + 2 moments, both robust at modest k.  These are HONEST settings
-    # tuned to this hardware; bigger boxes go further with no code change.
+    # memory ~ k·probes·N.  On a 30 GB machine that caps N, so (k, probes) are
+    # reduced as N grows; the reconstruction needs only the support and 2 moments,
+    # both robust at modest k.  Larger machines go further with no code change.
     max_N = None; scale_t = None
     SCHEDULE = [
         (1_000_000,  30, 8),
@@ -259,10 +250,10 @@ if __name__ == "__main__":
         try:
             t0 = time.time()
             matvec, _, a_lb = banded_matvec(N)
-            s = resona.of(matvec, N, k=k, probes=pr, seed=0)
+            s = resona.probe(matvec, N, krylov_dim=k, probes=pr, seed=0)
             E0, Emax = s.extreme()
-            rec = rbeta.beta_from(s, N, robust=True, probes=24, seed=1)  # full spectrum
-            lo, hi = s.trace_certified("log", support=(SHIFT, None))
+            rec = rmt.fit_beta_levels(s, N, robust=True, probes=24, seed=1)  # full spectrum
+            lo, hi = s.trace("log", certified=True, support=(SHIFT, None))
             _, se = s.trace(np.log, with_err=True)
             dt = time.time() - t0
             ld_mid = 0.5 * (lo + hi)
@@ -271,23 +262,24 @@ if __name__ == "__main__":
                   f"logdet~={ld_mid:.3e} (w={hi-lo:.1e}, +/-{3*se:.1e} MC)")
             max_N = N; scale_t = dt
         except MemoryError:
-            print(f"  N={N:>10,}  OOM — stopping (honest max below)")
+            print(f"  N={N:>10,}  out of memory; stopping")
             break
         except Exception as e:
             print(f"  N={N:>10,}  failed: {type(e).__name__}: {e}")
             break
     if max_N:
-        print(f"\n  HONEST MAX N reached: {max_N:,}  in {scale_t:.2f}s "
+        print(f"\n  Largest N reached: {max_N:,}  in {scale_t:.2f}s "
               f"(pure matrix-free; no dense check possible here).")
 
-    # ── VERDICT ───────────────────────────────────────────────────────────────
+    # ── Verdict ───────────────────────────────────────────────────────────────
     print("\n" + "=" * 78)
     all_ok = all(ok for _, ok in verdict_flags)
     for name, ok in verdict_flags:
         print(f"  [{'PASS' if ok else 'FAIL'}] {name}")
-    sym = "GREEN" if all_ok else "RED"
+    sym = "all checks pass" if all_ok else "a check failed"
     print("-" * 78)
-    print(f"  VERDICT: {sym}  — 2 numbers (mu1, mu2) -> whole spectrum < 2% of span,")
-    print(f"           + a rigorous matrix-free log-det; limit (spiked) documented.")
+    print(f"  Verdict: {sym}.  Two numbers (mu1, mu2) give the whole spectrum within")
+    print(f"           2% of the span, plus a certified matrix-free log-det; the spiked")
+    print(f"           spectrum shows where the closure stops working.")
     print("=" * 78)
     raise SystemExit(0 if all_ok else 1)

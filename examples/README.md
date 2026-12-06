@@ -1,121 +1,120 @@
-# resona examples — the gallery
+# Examples catalog
 
-Every script is **self-contained** (numpy + scipy + resona only), runs in one
-command, and prints its own metrics against ground truth. 🎯 = reaches **machine
-precision** (≤1e-12) or **exact** results. Honest caveats are in each docstring.
+Every script in `examples/` is self-contained (requiring `numpy`, `scipy`, and `resona`), runs from the repository root in a single command, and prints measured errors or diagnostics against a reference calculation. Scope limits and caveats are stated in each script's docstring and output.
 
 ```bash
-python3 examples/<dir>/<name>.py
+python3 examples/showcase.py
+python3 examples/<subdir>/<name>.py
 ```
 
-## Core (root)
-| file | what | metric |
-|------|------|--------|
-| 🎯 `v4_showcase.py` | **resona 4.0 — ten head-to-heads** vs the textbook baseline, one scoreboard | shadow_rom 5e-15 vs POD 87%; Thue–Morse 3000×; caustic exact; 2.4 s |
-| ⭐ `grand_tour.py` | **the whole theory in one chained pipeline** — all 8 modules, consistent | Δm 0.01, beta 0.6%, t_c≈1, design 3e-15 |
-| `killer_tasks.py` | 5 flagship matrix-free tasks (log-det, Hessian, A+B, trainability, Φ₁) | see table in README |
-| `nonlinear_pde.py` | nonlinear Burgers via Cole–Hopf lift → `resona.apply` | residual 4.8e-9 |
-| 🎯 `spectra_to_machine_precision.py` | 35 operators → spectra (Ritz seed → Rayleigh polish) | **1e-16, 99% machine-zero** |
-| `spike_detection.py` | the BBP detection threshold — signal vs noise | λ=θ+1/θ above θ_c=1 |
-| `anderson_localization.py` | metal→insulator transition, matrix-free LDOS | Λ: 0.97→0.15, 3.4s |
-| `tracy_widom_edge.py` | universal fluctuation law of `extreme()` | std·N^⅔→1.27, exp −0.65 |
-| `inverse_spectral.py` | hear the shape of an operator — the inverse of `of` (`from_measure`) | recover 3e-7; eigenvalues-alone fail |
-| `signals.py`, `image_anomaly.py` | spectral analysis of 1D signals / images | — |
-| 🎯 `covariance_cleaning.py` | FREE DECONVOLUTION: un-add MP noise from a sample covariance (RIE) | 1.84x closer, 96% of oracle; risk self-deception 4.15x → 0.93x |
-| 🎯 `defect_spectroscopy.py` | the solver's ERROR read back as physics (generator + band spectrum) | generator to 4.2e-5 (Richardson-checked); barycentre holds 5% noise, ratio dies at 1e-5 |
-| 🎯 `certified_logdet.py` | Gauss–Radau brackets: the answer PROVABLY inside | GP variance certified, width →3.8e-4; truncation vs scatter separated |
+## Core and flagship scripts (root)
 
-## quantum/ — one dial (Φ₁), many problems · [details](quantum/README.md)
-| file | what | metric |
-|------|------|--------|
-| `many_body_spectrum.py` | n-qubit TFIM spectrum from support+2 moments (Beta) | ~2% MAE, 56× at n=12 |
-| `phase_transition.py` | locate the quantum phase transition, matrix-free | onset h≈1.05 (exact 1.0) |
-| `entanglement_transition.py` | measurement-induced volume↔area transition | p_c≈0.16–0.22 |
-| `dequantize.py` | beat low-rank quantum ML (Tang) by sampling Φ₁ | overlap 1.000 @ 0.006% data |
-| `shor_wall.py` | the honest boundary — high Φ₁, no classical handle | Φ₁ ~10× structured |
-| `laptop_quantum.py` | J1-J2 chain at L=16 (N=65536) where eigh is impossible | eigh 2.8e14 FLOP / 34 GB → resona 1.9s |
-| `heisenberg_gap.py` | spectral gap from Z(β) curvature, no sector projection | gap scale ~1.1–1.5× (honest: scale only) |
-| `hubbard_mott.py` | Hubbard Mott crossover via trace moments, no sign problem | DOS depletes 0.114→0.024 (79%) |
-| `syk_chaos.py` | SYK free vs maximally-chaotic via self-averaging | CV gap +20% (correct direction) |
-| `heisenberg_thermo.py` | full thermodynamics Z,F,E,S,Cv from the spectrum | E err 0.6% @ L=10; L=20 = 9 TB for eigh |
-| 🎯 `golden_quantum_scars.py` | Lucas numbers in real quantum spectra: PXP Rydberg rings (L=6 sectors, L=18 scars) + Harper edges at Φ=2/3, 3/5 | E² = 1/3/7 per k-sector; Néel revival F=0.776 at t=4.8 (4484× floor, dense-checked 5.6e-15); 1+√3, φ² to ≤9e-16 |
-| 🎯 `integrability_detector.py` | is it integrable? ⟨r⟩ + blind conserved-charge search | ⟨r⟩ 0.392/0.532 (refs .386/.531); 4 vs 1 charges |
-| 🎯 `chern_from_noise.py` | a topological INTEGER from Krylov chains (Haldane, real space) | trivial: 0.0000 exact; topological ±0.92→±0.97 with L |
-| `thermal_response.py` | S(ω) by typicality where dense dies (L=14, D=16384) | L=8 calibration printed; sum rule C(0)=⟨O²⟩ agrees |
+| Script | Problem and resona entry points | Measured output |
+|---|---|---|
+| [`showcase.py`](showcase.py) | Thirteen head-to-heads across all seven subsystems (`dynamics`, `operator`, `rmt`, `free`, `algebra`, `defect`, `solve`) against standard first-choice baselines | `reduced_order_model` rank-2 error ~5e-15 vs POD 87%; Thue-Morse Trotter error ~3000x smaller than alternating `ABAB`; exact Burgers `caustic_time`; Demyanov-Rubinov escape from a Clarke saddle |
+| [`nonsmooth_ravine_eremin.py`](nonsmooth_ravine_eremin.py) | Exact $L_1$ Eremin-Zangwill penalty ($d = 2000$, 25 kink walls, $\kappa = 10^5$) and Clarke-saddle refutation via `solve.nonsmooth_ravine(..., verify_quasidiff=True)` | Reaches $f = 2.5 \times 10^{-10}$ (`max|A(x - x*)| = 1.3e-16`) where L-BFGS-B stops at $1.0 \times 10^3$; escapes $f = 0$ Clarke point to true minimum $f^* = -0.5$ |
+| [`certified_polar_and_roots.py`](certified_polar_and_roots.py) | Batched polar decomposition with `(V, s)` Freivalds witness (`algebra.polar`) and exact integer/rational polynomial roots (`solve.polynomial_roots_exact`) | $8 \times 300 \times 120$ stack ($\kappa = 10^6$) matches SVD to $6.8 \times 10^{-11}$ and rejects forged sign-flipped factors; Wilkinson degree-20 max error $0.0$ vs `np.roots` $8.5 \times 10^{-2}$; triple root at $1/3$ certified with multiplicity 3 |
+| [`precision_matrix_cleaning.py`](precision_matrix_cleaning.py) | Sample precision matrix cleaning (`rmt.clean_covariance(..., inverse=True)`) comparing `precision="reciprocal"` vs `"zeta"` at $q = 0.125, 0.5, 0.909$ | At $q = 0.909$ ($N = 300, T = 330$), relative Frobenius error drops from $33.2$ (sample inverse, $161\times$ underestimated portfolio risk) to $0.568$ (`reciprocal`, realised/predicted risk $1.26$) |
+| [`grand_tour.py`](grand_tour.py) | Chained end-to-end pipeline connecting operator probing, free convolution, Beta level closure, Burgers flow, and inverse perturbation design | Moment match $\Delta m \approx 0.01$, Beta transfer ~0.6%, $t_c \approx 1$, perturbation design residual ~3e-15 |
+| [`killer_tasks.py`](killer_tasks.py) | Five matrix-free tasks: GP log-determinant, Hessian sharpness, spectral sum $A + B$, Jacobian conditioning, and participation ratio | Sub-percent matrix-free GP log-det and exact extremal Ritz values against dense references |
+| [`spectra_to_machine_precision.py`](spectra_to_machine_precision.py) | Ritz seeding followed by `solve.rayleigh_polish` across 35 test operators | Eigenvalue residuals at ~1e-16 across symmetric structured families |
+| [`certified_logdet.py`](certified_logdet.py) | Provable Gauss-Radau enclosures (`operator.quadform(..., certified=True)` and `trace_certified`) separating Krylov truncation error from stochastic scatter | Exact quadratic form guaranteed inside `[lo, hi]`, bracket width shrinking to ~3.8e-4 |
+| [`covariance_cleaning.py`](covariance_cleaning.py) | Rotation-invariant sample covariance cleaning (`rmt.clean_covariance`) vs raw sample covariance and linear shrinkage | 1.84x closer in Frobenius norm (96% of oracle); out-of-sample risk ratio brought from 4.15x to 0.93x |
+| [`spike_detection.py`](spike_detection.py) | Baik-Ben Arous-Peche phase transition for low-rank signal spikes emerging from a Marchenko-Pastur bulk (`rmt.spikes`) | Empirical outlier location $\lambda = \theta + 1/\theta$ tracked above threshold $\theta_c = 1$ |
+| [`defect_spectroscopy.py`](defect_spectroscopy.py) | Extracting generator action and band barycentres from solver discretization error (`defect.discretization_defect`, `generator_symbol`, `band_barycentres`) | Generator observable recovered to 4.2e-5; band barycentres stable under 5% noise |
+| [`nonlinear_pde.py`](nonlinear_pde.py) | Viscous Burgers PDE integrated via the Cole-Hopf transformation and matrix-free `operator.apply` | Relative PDE trajectory residual 4.8e-9 |
+| [`anderson_localization.py`](anderson_localization.py) | Metal-to-insulator transition in 3D tight-binding disorder via matrix-free local density (`operator.local_density`) | Typical-to-mean LDOS ratio drops from 0.97 to 0.15 across disorder strength |
+| [`tracy_widom_edge.py`](tracy_widom_edge.py) | Tracy-Widom $N^{-2/3}$ edge fluctuation scaling measured with `operator.probe(...).extreme()` | Scaled standard deviation $\text{std} \cdot N^{2/3} \to 1.27$, fitted exponent $-0.65$ |
+| [`inverse_spectral.py`](inverse_spectral.py) | Reconstructing a Jacobi tridiagonal operator from its spectral measure (`operator.from_measure`) | Operator entries recovered to 3e-7 when quadrature weights accompany eigenvalues |
+| [`signals.py`](signals.py) | Spectral filtering and Hankel/Koopman frequency analysis of 1D time series | Resolves closely spaced damped harmonics from short windows |
+| [`image_anomaly.py`](image_anomaly.py) | Patch-graph Laplacian spectral filtering for texture anomaly localization | Separates structural defects without dense Laplacian eigendecomposition |
 
-## graphs/
-| file | what | metric |
-|------|------|--------|
-| 🎯 `spectral_sort.py` | sorting via the CDF-rank (response) operator | **0 mismatches** vs np.sort, 200K |
-| `graph_structure.py` | bridges/articulation/k-core, O(1) after precompute | build 65ms @ V=5000; λ₂=0.876 |
-| `inverse_graph_design.py` | design edge weights to hit a target spectrum (W kernel) | **60× fewer eigensolves** |
-| `edge_weight_recovery.py` | recover hidden edge weights from the spectrum | **292× better accuracy** than FD |
+## Quantum many-body physics (`quantum/`, [detailed guide](quantum/README.md))
 
-## logic/ — the Carleman LIFT, made exact
-| file | what | metric |
-|------|------|--------|
-| 🎯 `ternary_carleman.py` | GF(3) logic → linear polynomial operator (x³≡x) | **0 errors** on all 3ᴺ inputs |
-| 🎯 `boolean_carleman.py` | precompute once → instant SAT / truth tables | **0 errors** vs brute force |
-| `ternary_graph.py` | 3-valued-weight graph → Laplacian → spectral fingerprint | weight ratio 4.00× recovered |
+| Script | Problem and resona entry points | Measured output |
+|---|---|---|
+| [`quantum/many_body_spectrum.py`](quantum/many_body_spectrum.py) | Transverse-field Ising $2^n$ level reconstruction from support and two moments (`rmt.beta_levels`) | Mean absolute error 0.48% of spectral span at $n = 12$ |
+| [`quantum/laptop_quantum.py`](quantum/laptop_quantum.py) | $J_1$-$J_2$ Heisenberg chain ground energy and moments up to $L = 16$ ($D = 65536$) | Matches exact small-$L$ benchmarks; runs $L = 16$ in ~2 s without forming dense $H$ |
+| [`quantum/heisenberg_gap.py`](quantum/heisenberg_gap.py) | Specific-heat crossover scale as a coarse gap indicator (`HermitianSpectrum.trace`) | $1/\beta^*$ within $0.86\times$ to $1.29\times$ of exact gap (scale indicator only) |
+| [`quantum/heisenberg_thermo.py`](quantum/heisenberg_thermo.py) | Full finite-temperature $Z, F, E, S, C_v$ up to $L = 20$ ($D = 10^6$) by deflating $-H$ | Energy error < 0.6% against exact `eigvalsh` at $L \le 12$; runs $L = 20$ in seconds |
+| [`quantum/hubbard_mott.py`](quantum/hubbard_mott.py) | 1D Hubbard Mott crossover seen as mid-spectrum DOS depletion (`probe(...).density`) | Mid-band density drops 79% ($0.114 \to 0.024$) with increasing $U/t$ |
+| [`quantum/thermal_response.py`](quantum/thermal_response.py) | Dynamical structure factor $S(\omega)$ by typicality (`dynamics.thermal_correlator`) | Matches dense $L = 8$ reference and satisfies sum rule $C(0) = \langle O^2 \rangle_\beta$ at $L = 13$ |
+| [`quantum/phase_transition.py`](quantum/phase_transition.py) | Locating the Ising critical field $h_c = 1$ via resolvent susceptibility (`defect.hard_points`) | Steepest rise at $h = 0.85$, susceptibility peak near $h = 1.10$ ($n = 12$) |
+| [`quantum/entanglement_transition.py`](quantum/entanglement_transition.py) | Measurement-induced entanglement transition in random Clifford circuits (GF(2) stabilizer baseline) | Volume-law scaling up to $p = 0.16$, area-law plateau above $p = 0.30$ |
+| [`quantum/integrability_detector.py`](quantum/integrability_detector.py) | Spin-chain integrability via `rmt.level_spacing_ratio`, `classify_ensemble`, and `dynamics.conserved_quantities` | $\langle r \rangle = 0.392$ (integrable, 4 local charges) vs $0.532$ (chaotic GOE, 1 charge) |
+| [`quantum/syk_chaos.py`](quantum/syk_chaos.py) | Sample-to-sample self-averaging and moment kurtosis in $\text{SYK}_2$ vs chaotic $\text{SYK}_4$ | Reproduces reduced spectral kurtosis and stronger self-averaging in $\text{SYK}_4$ |
+| [`quantum/chern_from_noise.py`](quantum/chern_from_noise.py) | Real-space Haldane Chern marker from Chebyshev polynomial projectors | Trivial phase $0.0000$; topological phases converge toward $\pm 1$ ($\pm 0.97$ at larger $L$) |
+| [`quantum/golden_quantum_scars.py`](quantum/golden_quantum_scars.py) | PXP Rydberg scar revivals and Harper chain band edges (`local_spectrum`, `apply`, `engine="kpm"`) | Exact $k$-sector $E^2 = 1, 3, 7$; Neel revival $F = 0.776$ at $t = 4.8$; Harper edges to 9e-16 |
+| [`quantum/dequantize.py`](quantum/dequantize.py) | Length-squared row sampling on low-effective-rank matrices (`effective_rank`) | Subspace overlap 1.0000 while reading 0.006% of rows at $n = 10^6$ |
+| [`quantum/shor_wall.py`](quantum/shor_wall.py) | Lift-rank growth on modular exponentiation $a^x \bmod N$ (`solve.lift_rank`, `is_extractable`) | Rank grows unchecked with window size (1.5 to 40.3) vs 2.0 for a periodic control |
 
-## spectral_phenomena/
-| file | what | metric |
-|------|------|--------|
-| 🎯 `defect_sort.py` | the defect IS the sorting operator (+ its pseudospectrum) | **0 mismatches** vs np.sort; bloom ε^{1/q} exact |
-| 🎯 `nonnormal_convergence.py` | GMRES follows the PSEUDOspectrum, not the spectrum | same spectrum: 14 iters vs stall; σ_min 1e-9 |
-| 🎯 `operator_synthesis.py` | SYNTHESIZE operators: design a measure (bands, ⊞, flow) → realize a tridiagonal matvec | eig = order to **5.6e-15**; gap dip 0.054; two materials from one knob |
-| 🎯 `isospectral_drums.py` | Kac executable: identical spectra, local_spectrum hears the shape | spectra equal to 1e-15; local profiles differ |
-| 🎯 `universal_solver.py` | precompute the response field → instant solves (harvest) | 10,000 solves, **2.6e-15** residual |
-| `arithmetic_manifold.py` | 12 bit-ops self-cluster by spectral fingerprint | silhouette 0.40 (partial, honest) |
-| 🎯 `affine_flow.py` | exact exp(dt·J) flow for stiff/non-normal ODEs (`apply`) | accuracy 38–141× BE (timing caveat) |
-| 🎯 `free_probability.py` | free cumulants, freeness criterion, R-transform additivity | R add. 9e-4; freeness 1e-4 vs 3.0 |
-| `free_convolution_flow.py` | compose spectra w/o joint matvec; Pastur DOS; Burgers shock | Δm 0.01; m₂ vs MC; t_c≈1 |
-| `extraction_law.py` | removable vs genuine walls by lift-rank saturation | periodic→extract, aˣ mod N→wall; law fit (1.5,0.8) |
+## Graphs (`graphs/`)
 
-## science/ — spectral lens on real physics
-| file | what | metric |
-|------|------|--------|
-| `riemann_prime_wave.py` | Riemann-zeta zeros from prime number waves | 25/30 zeros, r=0.994 (von Mangoldt) |
-| 🎯 `kepler_spectrum.py` | solar system as an operator; Kepler's 3rd law in the spectrum | exponent −1.49986 (−3/2) |
-| `lorenz_control.py` | steer Lorenz chaos via W=∂λ/∂param | stabilized; dominant knob σ |
-| 🎯 `maxwell_4_3.py` | the 4/3 EM-mass paradox as a spectral signature | ratio 1.333333 (caveat: scaling not rank-drop) |
-| `dark_matter_rotation.py` | NGC 3198 rotation curve: Newton vs MOND vs halo | recovered a₀=1.15e-10 (Milgrom 1.2e-10) |
-| 🎯 `hilbert_polya.py` | THE zeta-zero operator: built, verified, interrogated | eig=zeros to 2.8e-13; Weyl corr 0.9996; ⟨r⟩ 0.615 vs GUE ctrl 0.590; β-fluct 1.42x smoother than GUE |
-| 🎯 `zeta_ascent.py` | Odlyzko's ascent: 100k zeros + #10^12 + #10^21 through two dials | ⟨r⟩=0.6000 at #10^12 (4 digits); β-rigidity excess decays 1.42x→1.06x |
-| 🎯 `koopman_dynamics.py` | your time series IS an operator (Koopman bridge) | odd-harmonic ladder to 7e-4 vs FFT; chaos rank grows ∝ window |
+| Script | Problem and resona entry points | Measured output |
+|---|---|---|
+| [`graphs/spectral_sort.py`](graphs/spectral_sort.py) | Exact sorting recast through a cumulative-rank response operator | 0 ordering mismatches vs `numpy.sort` at $N = 200{,}000$ |
+| [`graphs/graph_structure.py`](graphs/graph_structure.py) | Bridges, articulation points, algebraic connectivity, and $k$-core decomposition | Precompute in ~65 ms at $V = 5000$; algebraic connectivity $\lambda_2 = 0.876$ |
+| [`graphs/inverse_graph_design.py`](graphs/inverse_graph_design.py) | Tuning edge weights to hit target Laplacian eigenvalues (`dynamics.response_kernel_from_eigenbasis`, `design_perturbation`) | Hits target spectrum in ~60x fewer eigensolves than finite-difference optimization |
+| [`graphs/edge_weight_recovery.py`](graphs/edge_weight_recovery.py) | Recovering hidden graph edge weights from spectral measurements | ~292x smaller reconstruction error than finite-difference Jacobians |
 
-## wild/ — for fun (still honest) · the "Professors' Wall" flagships
-| file | what | metric |
-|------|------|--------|
-| 🎯 `free_probability_calculator.py` | predict the FULL spectrum of `A⊞B` / `A⊠B` from the two spectra alone, never forming the composite; the certificate knows its domain | ~1% vs dense; `freeness_defect` blows up off-domain |
-| `sculpting_eigenvalues.py` | inverse spectral at scale — DESIGN `A(k)=A0+Σk_e B_e` so m chosen eigenvalues hit a target (matrix-free Hellmann–Feynman `W` + regularized `design`, sparse `eigsh`, no dense eigh) | m eigenvalues land on the target |
-| `certifying_catastrophe.py` | the spectrum LIES for non-normal flow — predict transient growth + GMRES stall at the deepest ε-bloom, matrix-free, BEFORE any solve (`defect.normality` + `hard_points`) | locates the hard `z`; normal twin converges fast |
-| `two_numbers_whole_spectrum.py` | support + 2 moments → the ENTIRE N-eigenvalue spectrum (Beta max-entropy) + a Gauss–Radau-certified log-det | <2% of span; certified interval contains the exact value |
-| `kesten_mckay_at_scale.py` | the spectral density of a million-node d-regular graph, matrix-free, vs the analytic Kesten–McKay law | bulk <1%; edges smoothed (reported) |
-| 🎯 `impossible_structures.py` | 1-look sorter + spectral hash + invisible store | EXACT sort, secret recovered 0 bit-err |
-| `sacred_constants.py` | 100+ math constants as one operator (toy) | eff_rank 20.5/115 in log-space |
+## Discrete logic (`logic/`)
 
-## data/ — the spectral lens on machine learning
-| file | what | metric |
-|------|------|--------|
-| `hessian_spectrum.py` | the loss Hessian spectrum from HVPs alone — a bulk of flat directions plus a few sharp outliers, never forming the d×d Hessian | `effective_rank` + sharpest λ vs dense |
-| `effective_dof.py` | the effective degrees of freedom `Tr(K(K+λI)⁻¹)` of a ridge/kernel fit, matrix-free over a λ-sweep — the AIC/GCV complexity curve | DoF(λ) vs the dense `Σσ/(σ+λ)` |
+| Script | Problem and resona entry points | Measured output |
+|---|---|---|
+| [`logic/ternary_carleman.py`](logic/ternary_carleman.py) | Exact $\mathrm{GF}(3)$ logic lifted to a linear polynomial operator (`dynamics.carleman_generating_function`) | 0 errors across all $3^n$ truth-table assignments |
+| [`logic/boolean_carleman.py`](logic/boolean_carleman.py) | Boolean circuit evaluation and satisfiability queries via $\mathrm{GF}(2)$ Carleman lift | 0 mismatches against exhaustive evaluation |
+| [`logic/ternary_graph.py`](logic/ternary_graph.py) | Spectral fingerprinting of signed/ternary-weighted graphs | Planted 4.00x edge-weight ratio recovered from moments |
 
----
+## Spectral phenomena (`spectral_phenomena/`)
 
-**Library, not boilerplate.** The examples call the theory modules
-(`resona.wkernel/lift/beta/defect/free`) rather than re-deriving them — e.g.
-`many_body_spectrum` uses `resona.beta`, the graph/Kepler demos use
-`resona.wkernel`, the logic demos use `resona.lift.carleman_gf`,
-`free_probability` uses `resona.free`. Where a demo's structure genuinely doesn't
-fit a primitive (Lorenz's parameter-nonlinear Jacobian; Rayleigh-polish vs
-Richardson), the script says so instead of forcing it.
+| Script | Problem and resona entry points | Measured output |
+|---|---|---|
+| [`spectral_phenomena/defect_sort.py`](spectral_phenomena/defect_sort.py) | Sorting via discretization defect plus $\varepsilon^{1/q}$ pseudospectral bloom (`defect.pseudospectral_radius`) | 0 sorting mismatches; matches exact $\varepsilon^{1/q}$ Jordan radius |
+| [`spectral_phenomena/nonnormal_convergence.py`](spectral_phenomena/nonnormal_convergence.py) | Why `solve.gmres` tracks the pseudospectrum rather than eigenvalues on non-normal matrices | Normal matrix converges in 14 steps; isospectral skewed matrix stalls ($\sigma_{\min} \approx 10^{-9}$) |
+| [`spectral_phenomena/spectrum_that_lies.py`](spectral_phenomena/spectrum_that_lies.py) | Transient growth $\|e^{tA}\| > 1$ on an eigenvalue-stable convection operator (`normality_defect`, `smallest_singular_value`, `probe(..., hermitian=False)`) | Resolvent norm $\sim 10^{24}$ at $z = 0$ and $\|e^{3A}\| \approx 17$ despite all $\operatorname{Re} \lambda \le -1$ |
+| [`spectral_phenomena/matrix_free_kernel.py`](spectral_phenomena/matrix_free_kernel.py) | Sparse shift-invert sensitivity kernels and Lipschitz slope $\kappa_W$ (`dynamics.kernel_condition`, `track_branches`) | Matches dense $O(N^3)$ reference to ~1e-10 while scaling via sparse solves |
+| [`spectral_phenomena/rmt_universality.py`](spectral_phenomena/rmt_universality.py) | Classifying Poisson, GOE, GUE, and GSE spectra from unfolded tail rigidity (`rmt.classify_ensemble`, `level_spacing_ratio`) | Reproduces $\langle r \rangle$ and $R_4$ ordering across all four ensembles; shows single-draw spread honestly |
+| [`spectral_phenomena/operator_synthesis.py`](spectral_phenomena/operator_synthesis.py) | Designing spectral measures (`free.boxplus`, `burgers_flow`) and realizing tridiagonal operators (`operator.from_measure`) | Reconstructed operator spectrum matches target moments to 5.6e-15 |
+| [`spectral_phenomena/isospectral_drums.py`](spectral_phenomena/isospectral_drums.py) | Isospectral operators distinguished by vector-resolved `operator.local_spectrum` | Global eigenvalues agree to 1e-15 while local spectral profiles separate |
+| [`spectral_phenomena/universal_solver.py`](spectral_phenomena/universal_solver.py) | Multi-shift / multi-function Krylov reuse from one tridiagonal decomposition | 10,000 shifted evaluations at 2.6e-15 residual |
+| [`spectral_phenomena/arithmetic_manifold.py`](spectral_phenomena/arithmetic_manifold.py) | Clustering 12 bitwise operations by their transition-operator spectra | Partial clustering (silhouette 0.40, reported with caveats) |
+| [`spectral_phenomena/affine_flow.py`](spectral_phenomena/affine_flow.py) | Exponential integrator `operator.apply(..., np.exp, v)` on stiff non-normal linear ODEs | 38x to 141x smaller trajectory error than backward Euler at matched steps |
+| [`spectral_phenomena/free_probability.py`](spectral_phenomena/free_probability.py) | Free cumulants, R-transform additivity, and alternating-word freeness test (`free.cumulants`, `r_transform`, `freeness_defect`) | R-transform additivity to 9e-4; freeness defect 1e-4 (free) vs 3.0 (aligned) |
+| [`spectral_phenomena/free_convolution_flow.py`](spectral_phenomena/free_convolution_flow.py) | Free additive convolution (`free.boxplus`), Pastur subordination (`averaged_density`), and Burgers flow (`shock_time`) | Moment agreement $\Delta m \approx 0.01$ against Monte Carlo sums |
+| [`spectral_phenomena/extraction_law.py`](spectral_phenomena/extraction_law.py) | Distinguishing finite-rank dynamics from cryptographic sequences (`solve.is_extractable`, `fit_cost_law`) | Periodic/quasiperiodic series saturate in lift rank; modular powers grow with window length |
 
-**Scope.** The underlying algorithms (SLQ, Lanczos, Arnoldi, Hutchinson,
-free probability, Carleman lift, length-squared sampling, Tarjan/k-core) are
-**classical** (see [`THEORY.md`](../THEORY.md#references)). Several demos are
-physically *suggestive* rather than proofs (Maxwell, Riemann, dark matter,
-sacred constants) — each says so in its docstring and reports the **real**
-measured number, not a headline. Where a port's measured result fell short of the
-original's claim (e.g. arithmetic-manifold clustering, affine-flow wall-clock),
-the script states the honest number.
+## Physics and mathematical models (`science/`)
+
+| Script | Problem and resona entry points | Measured output |
+|---|---|---|
+| [`science/koopman_dynamics.py`](science/koopman_dynamics.py) | Delay-embedded Koopman frequency extraction on Van der Pol limit cycles vs Lorenz chaos (`dynamics.koopman`) | Limit-cycle harmonics recovered to 7e-4 Hz; chaotic trajectory rank grows without closing |
+| [`science/lorenz_control.py`](science/lorenz_control.py) | Parametric eigenvalue sensitivity of linearized Lorenz equilibria | Identifies dominant control parameter and stabilizes target point |
+| [`science/kepler_spectrum.py`](science/kepler_spectrum.py) | Orbital time series mapped to Koopman frequencies to test Kepler's third law | Fitted log-log period-radius exponent $-1.49986$ (exact $-3/2$) |
+| [`science/riemann_prime_wave.py`](science/riemann_prime_wave.py) | Explicit-formula prime wave Fourier peaks compared against low-lying Riemann zeta zeros | Locates 25 of the first 30 zeros ($r = 0.994$, illustrative signal demo) |
+| [`science/hilbert_polya.py`](science/hilbert_polya.py) | Inverse-reconstructed Hermitian operator matching tabulated zeta zeros (`operator.from_measure`, `rmt.level_spacing_ratio`) | Eigenvalues match input zeros to 2.8e-13; $\langle r \rangle = 0.615$ vs GUE reference $0.600$ |
+| [`science/zeta_ascent.py`](science/zeta_ascent.py) | Level-spacing and rigidity statistics of Odlyzko's high-lying zeta zero tables (`rmt.level_spacing_ratio`, `weyl_exponent`) | $\langle r \rangle = 0.6000$ near zero $10^{12}$; finite-height rigidity excess decays from 1.42x to 1.06x |
+| [`science/maxwell_4_3.py`](science/maxwell_4_3.py) | Classical electromagnetic longitudinal-to-transverse field stress ratio | Recovers geometric factor 1.333333 (4/3) |
+| [`science/dark_matter_rotation.py`](science/dark_matter_rotation.py) | Galactic rotation curve fit on NGC 3198 comparing Newtonian disk, halo, and MOND acceleration scale | Fitted $a_0 = 1.15 \times 10^{-10}\text{ m/s}^2$ (literature $1.2 \times 10^{-10}$) |
+
+## Exploratory end-to-end studies (`wild/`)
+
+| Script | Problem and resona entry points | Measured output |
+|---|---|---|
+| [`wild/free_probability_calculator.py`](wild/free_probability_calculator.py) | Predicting full spectra of $A \boxplus B$ and $A \boxtimes B$ from marginal spectra alone, guarded by `free.freeness_defect` | ~1% density match when asymptotically free; `freeness_defect` flags non-free pairs |
+| [`wild/sculpting_eigenvalues.py`](wild/sculpting_eigenvalues.py) | Sparse matrix-free inverse eigenvalue design $A(k) = A_0 + \sum_e k_e B_e$ (`solve.eigsh`, `dynamics.design_perturbation`) | Drives $m$ selected interior/extreme eigenvalues onto prescribed targets without dense `eigh` |
+| [`wild/certifying_catastrophe.py`](wild/certifying_catastrophe.py) | Predicting transient amplification and GMRES stagnation ahead of solve (`defect.normality_defect`, `hard_points`) | Pinpoints deepest pseudospectral bloom; normal control with identical spectrum converges rapidly |
+| [`wild/two_numbers_whole_spectrum.py`](wild/two_numbers_whole_spectrum.py) | Reconstructing an $N$-level spectrum from support and two moments (`rmt.beta_levels`) plus Gauss-Radau log-det bounds | < 2% spectral span error; exact log-det inside certified interval |
+| [`wild/kesten_mckay_at_scale.py`](wild/kesten_mckay_at_scale.py) | Matrix-free spectral density of a million-vertex $d$-regular random graph vs analytic Kesten-McKay law | Bulk density within 1% of Kesten-McKay formula |
+| [`wild/impossible_structures.py`](wild/impossible_structures.py) | Algebraic demonstrations: single-pass spectral rank sort and orthogonal subspace projection | Exact permutation recovery and zero bit errors on toy constructions |
+| [`wild/sacred_constants.py`](wild/sacred_constants.py) | Toy Hankel/participating-dimension experiment on mathematical constants | Effective rank 20.5 / 115 in log-transformed coordinates |
+
+## Machine learning (`data/`)
+
+| Script | Problem and resona entry points | Measured output |
+|---|---|---|
+| [`data/hessian_spectrum.py`](data/hessian_spectrum.py) | Loss Hessian spectral density, sharpness $\lambda_{\max}$, and `effective_rank` from autograd-style HVPs (`operator.probe`) | Bulk plus outlier spikes matched against dense reference without forming $d \times d$ Hessian |
+| [`data/effective_dof.py`](data/effective_dof.py) | Effective degrees of freedom $\operatorname{Tr}(K(K + \lambda I)^{-1})$ swept across ridge regularization $\lambda$ from one Lanczos harvest | Matches exact $\sum_i \sigma_i / (\sigma_i + \lambda)$ curve across orders of magnitude in $\lambda$ |
+
+## Design notes and scope
+
+The examples call the seven public subsystems (`operator`, `free`, `rmt`, `algebra`, `dynamics`, `defect`, `solve`) rather than re-implementing algorithms inline. The underlying numerical methods (stochastic Lanczos quadrature, Hutchinson/Hutch++ trace estimation, Chebyshev KPM, Pastur subordination, Ledoit-Peche RIE, Brand streaming SVD, Yun-Sturm-Krawczyk root isolation, Shor's r-algorithm) are classical published algorithms documented with citations in [`THEORY.md`](../THEORY.md). Where an exploratory script illustrates a structural analogy rather than a theorem (such as `riemann_prime_wave.py`, `hilbert_polya.py`, `maxwell_4_3.py`, or `sacred_constants.py`), the script states that boundary explicitly and prints the unedited numerical output.

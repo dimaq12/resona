@@ -1,53 +1,50 @@
-"""critical_window.py — HOW the Pastur fixed point's critical window scales.
+"""critical_window.py: how the critical window of the Pastur fixed point scales.
 
-THE QUESTION (parked in the EPIC2 stress campaign, answered here).  The
-subordination iteration g ← G_A(z − σ²g) contracts at rate |T′| =
-σ²·|G_A′(z − σ²g)|; near a spectral edge of μ_A ⊞ sc(σ²) it approaches 1
-(critical slowing — `resona.subordination.contraction` is the dial).  The
-stress campaign recorded the honest limit "the visible window is NOT
-universal — it narrows with σ²" but never measured the LAW.  Here it is.
+Question.  The subordination iteration g <- G_A(z - sigma^2 g) contracts at the
+rate |T'| = sigma^2 |G_A'(z - sigma^2 g)|.  Near a spectral edge of
+mu_A boxplus sc(sigma^2) the rate approaches 1 (critical slowing), and
+`resona.free.subordination_contraction` reads it directly.  The width of the
+region where the iteration is visibly slow is not universal: it narrows with
+sigma^2.  This script measures that dependence.
 
-THE MEASUREMENT.  Base μ_A = uniform[−1, 1] (4000 atoms — soft edges,
-analytic control).  For each σ² ∈ [0.01, 1]: locate the contraction peak
-x_e outside the band, read the distance d(ε) at which |T′| has fallen to
-1 − ε, fit  d(ε; σ²) = C(ε)·(σ²)^α(ε).
+Measurement.  Base measure mu_A = uniform[-1, 1], discretised by 4000 atoms
+(soft edges, analytic control).  For each sigma^2 in [0.01, 1]: locate the
+contraction peak x_e outside the band, read the distance d(eps) at which |T'|
+has fallen to 1 - eps, and fit d(eps; sigma^2) = C(eps) (sigma^2)^alpha(eps).
 
-THE RESULT (printed live):
+Result (printed by the script):
 
-    ε = 0.5 :  α ≈ 0.88   R² ≈ 0.997
-    ε = 0.3 :  α ≈ 0.82   R² ≈ 0.99
-    ε = 0.1 :  α ≈ 0.6    R² ≈ 0.8   (peak-adjacent: η- and grid-limited)
+    eps = 0.5 :  alpha = 0.872   R^2 = 0.997
+    eps = 0.3 :  alpha = 0.803   R^2 = 0.988
+    eps = 0.1 :  alpha = 0.339   R^2 = 0.375   (no usable fit, see below)
 
-  i.e. the critical window scales SUB-LINEARLY in σ² — at σ² = 0.01 the
-  region where the iteration visibly slows (|T′| > 0.5) is ~2·10⁻³ wide,
-  at σ² = 1 it is ~10⁻¹.  Practical reading: with weak disorder you will
-  NOT see the slowdown coming — the window is narrower than typical grid
-  spacings; check `contraction` explicitly near edges instead of waiting
-  for the iteration count to spike.
+The window grows sub-linearly in sigma^2.  At sigma^2 = 0.01 the region with
+|T'| > 0.5 is about 2e-3 wide; at sigma^2 = 1 it is about 1e-1.  With weak
+disorder the slow region is narrower than a typical grid spacing, so read the
+contraction rate near edges instead of waiting for the iteration count to grow.
 
-HONEST LIMITS.  The exponent is measured for THIS base (uniform: log-
-singular G_A′ at its own edges); a different edge curvature gives a
-different α — the non-universality is the stress campaign's point, kept.
-ε = 0.1 sits too close to the peak for the 4000-atom discretization, and
-its fit quality says so.  This is an empirical scaling with R², not a
-derived exponent.
+Limits.  The exponent belongs to this base measure (uniform, whose G_A' is
+log-singular at its own edges); another edge shape gives another alpha.  At
+eps = 0.1 the read sits next to the peak, where the 4000-atom discretisation
+and the broadening dominate, and the fit quality (R^2 = 0.375) says so.  This
+is an empirical scaling with its R^2, not a derived exponent.
 
-Run:  python3 theory/critical_window.py     (~10 s)
+Run:  python3 theory/critical_window.py     (1 to 1.5 min)
 """
 import sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import numpy as np
-from resona import Spectral
-from resona.subordination import contraction
+from resona.operator import HermitianSpectrum
+from resona.free import subordination_contraction as contraction
 
 M = 4000
 EPS = (0.1, 0.3, 0.5)
 
 if __name__ == "__main__":
     print("=" * 74)
-    print("THE CRITICAL WINDOW of the Pastur fixed point — width vs disorder σ²")
+    print("THE CRITICAL WINDOW of the Pastur fixed point: width vs disorder σ²")
     print("=" * 74)
-    s = Spectral(np.linspace(-1, 1, M), np.full(M, 1.0 / M))
+    s = HermitianSpectrum(np.linspace(-1, 1, M), np.full(M, 1.0 / M))
     s2s = np.geomspace(0.01, 1.0, 9)
     print(f"\n  base μ_A = uniform[−1,1] ({M} atoms);  d(ε) = distance outside the")
     print(f"  contraction peak where |T′| = 1 − ε:\n")
@@ -83,7 +80,7 @@ if __name__ == "__main__":
 
     print("\n" + "=" * 74)
     print("  Sub-linear in σ²: weak disorder hides its own critical slowing in a")
-    print("  window narrower than your grid — read `contraction` near edges, do")
+    print("  window narrower than your grid; read `contraction` near edges, do")
     print("  not wait for the iteration counter.  Exponent is base-dependent")
     print("  (non-universal), measured here with its R², not derived.")
     print("=" * 74)

@@ -1,36 +1,25 @@
 """
-spectral_sort.py — sorting via the empirical-CDF rank operator.
-=============================================================================
-WHAT.  Given an unsorted array x, build its empirical CDF once (O(n log n)
-for the initial sort); then rank any query value in O(log n) via binary
-search.  This "order" viewpoint treats sorting as evaluating the CDF rank
-function — exactly the signal-response / empirical-measure view used in the
-FA spectral program.
+Sorting as an empirical-CDF rank operator, and the same idea on a spectrum.
 
-WHY.  The CDF encodes *all* ordinal information about the distribution: the
-rank of any element is just its CDF value scaled by n.  Once the sorted array
-is precomputed you never need to re-sort — queries cost O(log n) forever.
-This matches the "precompute once, query cheaply" pattern: pay O(n log n)
-upfront, get O(log n) rank queries thereafter.
+Part 1. Given an unsorted array x, build its empirical CDF once (one O(n log n)
+sort); then the rank of any query value costs O(log n) by binary search. The CDF
+holds all ordinal information: the rank of an element is its CDF value times n.
+The script checks the result against numpy.sort on three distributions and the
+rank queries against numpy.searchsorted.
 
-resona's ROLE.  First the sanity check: resona.of on the symmetrized
-circulant-shift operator reads its spectral effective_rank.  The
-eigenvalues are 2-2cos(2πk/n), so the density of states is the ARCSINE law
-ρ(λ) = 1/(π√(λ(4-λ))) — sharply EDGE-PEAKED, not flat.  Because the weight
-piles up at the band edges, the participation/effective rank plateaus near
-≈ 0.66 N (≈ 662 at N=1000), NOT N: a flat DOS would give ≈ N, but an
-arcsine DOS is the opposite of flat.  Then the deep dive: the same
-Spectral object sorts the SPECTRUM itself — s.levels(N) reconstructs all N
-eigenvalues from four numbers (Beta closure) against the exact closed form
-2-2cos(2πk/n), s.density is checked against the analytic arcsine DOS, and
-s.trace(1_(λ≤q)) answers "how many eigenvalues ≤ q" — the spectral twin of
-the CDF rank query.
+Part 2. The same rank question asked of an operator. The symmetrized circulant
+Laplacian on n = 1000 nodes has eigenvalues 2 - 2 cos(2 pi k / n), whose density
+is the arcsine law rho(lambda) = 1 / (pi sqrt(lambda (4 - lambda))). This density
+peaks at the band edges, so the effective rank is about 0.66 n rather than n.
+From one operator.probe read we get:
+- rmt.levels(s, n): all n eigenvalues reconstructed from the support and two
+  moments (Beta closure), compared with the closed form;
+- s.density, compared with the arcsine law;
+- s.trace(1_(lambda <= q)): "how many eigenvalues are <= q", the spectral twin
+  of the CDF rank query.
 
-RESULT.  Zero mismatches vs numpy.sort on all three distributions.  Rank
-queries via binary search match numpy.searchsorted exactly.  The Beta-closure
-spectrum tracks the exact eigenvalues to ~1% of the span, and spectral rank
-queries land within ~1% of N — all matrix-free.  The circulant effective_rank
-measures ≈ 0.66 N, the arcsine-DOS signature (edge-peaked), as expected.
+Result: zero mismatches against numpy.sort, exact rank queries, the Beta-closure
+spectrum within about 1% of the span and the spectral counts within about 1% of n.
 
 Run:  python3 examples/graphs/spectral_sort.py
 """
@@ -39,6 +28,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../.."))
 import numpy as np
 from scipy import sparse
 import resona
+from resona import rmt
 
 rng = np.random.default_rng(0)
 N_SORT = 200_000   # elements to sort
@@ -46,7 +36,7 @@ N_QUERY = 100_000  # rank queries
 
 
 # ---------------------------------------------------------------------------
-# CDF rank operator — precompute once, query O(log n)
+# CDF rank operator: precompute once, query O(log n)
 # ---------------------------------------------------------------------------
 
 class EmpiricalCDFRanker:
@@ -68,7 +58,7 @@ class EmpiricalCDFRanker:
         return lo
 
     def sort_via_cdf(self) -> np.ndarray:
-        """Return sorted array (trivially — already stored at build time)."""
+        """Return the sorted array (already stored at build time)."""
         return self.sorted.copy()
 
 
@@ -77,7 +67,7 @@ class EmpiricalCDFRanker:
 # ---------------------------------------------------------------------------
 
 print("=" * 72)
-print("SPECTRAL SORT — empirical CDF rank: O(n log n) build, O(log n) query")
+print("Spectral sort: empirical CDF rank, O(n log n) build, O(log n) query")
 print("=" * 72)
 
 dists = {
@@ -127,10 +117,10 @@ print(f"    numpy.searchsorted      : {ref_ms:7.3f} ms  (vectorised C)")
 print(f"    Rank mismatches         : {rank_err}  (must be 0)")
 
 # ---------------------------------------------------------------------------
-# resona spectral sanity — circulant DOS is ARCSINE (edge-peaked), eff_rank ≈ 0.66 N
+# circulant Laplacian: arcsine DOS (edge-peaked), effective rank about 0.66 N
 # ---------------------------------------------------------------------------
 
-print(f"\n  resona spectral fingerprint of the sorted Normal array (N=1000 subsample):")
+print(f"\n  Spectral fingerprint of a circulant Laplacian on the N=1000 sorted subsample:")
 n_sub = 1_000
 sub = ranker_normal.sorted[:n_sub]
 # Build circulant-shift sparse matrix on the sorted subsample
@@ -138,38 +128,36 @@ sub = ranker_normal.sorted[:n_sub]
 idx = np.arange(n_sub)
 P = sparse.csr_matrix((np.ones(n_sub), (idx, (idx + 1) % n_sub)), shape=(n_sub, n_sub))
 L = sparse.eye(n_sub) - P  # eigenvalues: 1 - exp(2πi k/n), real part = 1-cos(2πk/n)
-# symmetrise: L + L^T → eigenvalues 2-2cos(2πk/n) ∈ [0,4], flat DOS
+# symmetrise: L + L^T has eigenvalues 2-2cos(2πk/n) in [0,4], arcsine DOS
 Ls = (L + L.T).real
 matvec = lambda v: Ls @ v
-s = resona.of(matvec, n_sub, k=48, probes=12)
+s = resona.probe(matvec, n_sub, krylov_dim=48, probes=12)
 eff_r = s.effective_rank()
 lo, hi = s.extreme()
 print(f"    Circulant Laplacian: support=[{lo:.3f}, {hi:.3f}], eff_rank={eff_r:.1f} (arcsine ≈ 0.66 N = {0.66*n_sub:.0f})")
-print(f"    (eff_rank/N = {eff_r/n_sub:.3f}; the DOS is ARCSINE = 1/(π√(λ(4-λ))),")
-print(f"     edge-peaked NOT flat, so weight piles at the band edges and rank < N)")
+print(f"    (eff_rank/N = {eff_r/n_sub:.3f}; the DOS is the arcsine law 1/(π√(λ(4-λ))),")
+print(f"     edge-peaked rather than flat, so weight piles at the band edges and rank < N)")
 # Level-spacing ratio of the exact eigenvalues: arcsine/circulant is integrable
 # (picket-fence spectrum), so <r> reads near the rigid/clustered end, not GUE.
-from resona import cost as rcost
 lam_exact_sanity = np.sort(2.0 - 2.0 * np.cos(2 * np.pi * np.arange(n_sub) / n_sub))
-r_spacing = rcost.level_spacing_ratio(lam_exact_sanity)
-print(f"    cost.level_spacing_ratio = {r_spacing:.3f}  (→ 1 = rigid/integrable picket-fence)")
+r_spacing = rmt.level_spacing_ratio(lam_exact_sanity)
+print(f"    rmt.level_spacing_ratio = {r_spacing:.3f}  (→ 1 = rigid/integrable picket-fence)")
 
 # ---------------------------------------------------------------------------
-# resona deep dive — the WHOLE spectrum from 4 numbers, and rank-as-trace
+# the whole spectrum from four numbers, and rank as a trace
 # ---------------------------------------------------------------------------
-# The circulant has exact eigenvalues 2-2cos(2πk/n) — a closed form we can use
-# as ground truth (kept exact, per the verification rule).  resona's s.levels(N)
-# reconstructs ALL N eigenvalues from just support + two moments (Beta closure);
-# s.trace(indicator) turns "how many eigenvalues ≤ q" into a one-line rank query
-# — the SPECTRAL twin of the CDF ranker above.
+# The circulant has exact eigenvalues 2-2cos(2πk/n), a closed form used as ground
+# truth. rmt.levels(s, N) reconstructs all N eigenvalues from the support and two
+# moments (Beta closure); s.trace(indicator) turns "how many eigenvalues ≤ q" into
+# a one-line rank query, the spectral twin of the CDF ranker above.
 
-print(f"\n  resona deep dive — sorting the SPECTRUM itself:")
+print(f"\n  Sorting the spectrum itself:")
 
 # (a) whole spectrum via Beta closure vs exact circulant eigenvalues
 lam_exact = np.sort(2.0 - 2.0 * np.cos(2 * np.pi * np.arange(n_sub) / n_sub))
-lam_levels = s.levels(n_sub)                      # all N eigenvalues from 4 numbers
+lam_levels = rmt.levels(s, n_sub)                 # all N eigenvalues from 4 numbers
 lvl_err = np.abs(lam_levels - lam_exact)
-print(f"    s.levels({n_sub}) vs exact 2-2cos(2πk/n):  mean |Δλ| = {lvl_err.mean():.4f}, "
+print(f"    rmt.levels(s, {n_sub}) vs exact 2-2cos(2πk/n):  mean |Δλ| = {lvl_err.mean():.4f}, "
       f"max |Δλ| = {lvl_err.max():.4f}  (spectrum spans [0, 4])")
 
 # (b) DOS vs the analytic arcsine law ρ(x) = 1/(π√(x(4-x)))
@@ -180,8 +168,8 @@ corr_dos = float(np.corrcoef(rho_resona, rho_exact)[0, 1])
 print(f"    s.density vs analytic arcsine DOS:        correlation = {corr_dos:.4f} "
       f"(uniform θ → arcsine in λ)")
 
-# (c) rank query ON THE SPECTRUM: #{λ ≤ q} = Tr 1_(λ≤q) via s.trace — the same
-#     CDF-rank idea, but matrix-free on an operator instead of a data array.
+# (c) rank query on the spectrum: #{λ ≤ q} = Tr 1_(λ≤q) via s.trace. The same
+#     CDF-rank idea, matrix-free on an operator instead of a data array.
 print(f"    spectral rank #{{λ ≤ q}} via s.trace(1_(λ≤q)) vs exact count:")
 for q in (1.0, 2.0, 3.0):
     rank_resona = s.trace(lambda lam: (lam <= q).astype(float))
@@ -193,8 +181,8 @@ for q in (1.0, 2.0, 3.0):
 print()
 print("=" * 72)
 print("  Zero mismatches across all 3 distributions.")
-print("  The CDF rank operator IS the sort — precomputing the sorted array once")
-print("  gives O(log n) rank queries forever, identical to numpy.searchsorted.")
-print("  And the same rank idea lifts to operators: s.levels / s.trace give the")
+print("  The CDF rank operator is the sort: precomputing the sorted array once")
+print("  gives O(log n) rank queries, identical to numpy.searchsorted.")
+print("  The same rank idea lifts to operators: rmt.levels and s.trace give the")
 print("  sorted spectrum and #{λ ≤ q} matrix-free, verified against closed form.")
 print("=" * 72)

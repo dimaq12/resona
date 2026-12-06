@@ -1,28 +1,22 @@
 """
-graph_structure.py — precompute graph structure once, query O(1).
-=============================================================================
-WHAT.  Build a random graph of a few thousand nodes, run three O(V+E)
-passes — BFS connectivity, iterative Tarjan DFS for bridges/articulation
-points, Batagelj-Zaversnik k-core decomposition — then answer structural
-queries in O(1) (array/dict lookup).
+Precompute graph structure once, then answer structural queries in O(1).
 
-WHY.  Real-time graph analytics (network monitoring, social graphs, routing)
-needs instant answers to "is (u,v) a bridge?", "is v an articulation point?",
-"what k-core is v in?".  Paying O(V+E) per query is unacceptable; paying it
-*once* at build time makes every subsequent query a single dict/array access.
+Problem: real-time graph analytics (network monitoring, routing, social graphs)
+asks "is (u, v) a bridge?", "is v an articulation point?", "which k-core is v
+in?". Paying O(V + E) per query is too slow; paying it once at build time makes
+each query an array or dict lookup.
 
-resona's ROLE.  After the structural build we form the graph Laplacian (as a
-sparse matvec) and call resona.of to get the spectral effective_rank and an
-estimate of the algebraic connectivity (λ₂, the Fiedler value).  These give
-a *spectral complexity readout*: effective_rank measures how many independent
-modes the graph has (high ⇒ complex / multi-scale structure), and λ₂ measures
-how well-connected the graph is (small λ₂ ⇒ nearly disconnected).  Then
-resona.solve.rayleigh_polish refines BOTH extreme eigenvalues to machine
-precision matrix-free (verified against eigsh to ~1e-14), yielding the graph
-condition number κ = λ_max/λ₂, and s.cumulants(4) gives a four-number free-
-probability fingerprint of the whole spectrum.  Together they complement the
-combinatorial decomposition with a continuous complexity signature —
-bridging graph algorithms to the resona lens.
+The script builds a random simple graph with a few thousand nodes and runs three
+O(V + E) passes: BFS connectivity, an iterative Tarjan DFS for bridges and
+articulation points, and the Batagelj-Zaversnik k-core decomposition.
+
+It then reads the graph Laplacian spectrally, matrix-free:
+- operator.probe gives the support and the effective rank of the spectrum;
+- scipy's eigsh gives the algebraic connectivity lambda_2 (the Fiedler value);
+- solve.rayleigh_polish refines lambda_max and lambda_2 to rounding level and
+  is checked against eigsh, giving the graph condition number lambda_max/lambda_2;
+- free.cumulants gives the first four free cumulants of the spectrum, a compact
+  fingerprint that adds under free convolution.
 
 Run:  python3 examples/graphs/graph_structure.py
 """
@@ -32,6 +26,7 @@ import numpy as np
 from scipy import sparse
 from scipy.sparse.linalg import eigsh, ArpackNoConvergence
 import resona
+from resona import free, solve
 
 rng = np.random.default_rng(42)
 
@@ -121,7 +116,7 @@ class GraphOperator:
                             e = (min(par, u), max(par, u))
                             self.bridges.add(e)
                         # Non-root articulation test.  This `low[u] >= tin[par]`
-                        # rule is ONLY valid when `par` is NOT the DFS-tree root:
+                        # rule is valid only when `par` is not the DFS-tree root:
                         # the root is an articulation point iff it has >1 tree
                         # children (handled below), and applying the child-based
                         # test to it gives a false positive for every root with a
@@ -194,12 +189,12 @@ class GraphOperator:
 
 V, E_target = 5_000, 25_000
 print("=" * 72)
-print(f"GRAPH STRUCTURE — precompute once, O(1) queries  (V={V}, E≈{E_target})")
+print(f"Graph structure: precompute once, O(1) queries  (V={V}, E≈{E_target})")
 print("=" * 72)
 
-# Random Erdos-Renyi-ish graph.  Dedup to a SIMPLE graph: a random integer
-# draw can produce parallel edges (u,v) more than once, and keeping those
-# duplicates inflates every vertex degree — which in turn inflates k-core
+# Random Erdos-Renyi-like graph, deduplicated to a simple graph: a random integer
+# draw can produce the edge (u,v) more than once, and keeping those duplicates
+# inflates every vertex degree, which in turn inflates k-core
 # coreness and corrupts the Tarjan parent-edge test.  All structural
 # measures below (coreness, articulation, bridges, Laplacian) are defined
 # for a simple undirected graph, so we deduplicate once, here.
@@ -250,10 +245,10 @@ print(f"    is_bridge_edge()       : {bridge_ms:.2f} ms  ({bridge_ms/N_QUERIES*1
 print(f"    is_articulation_vertex : {artic_ms:.3f} ms  ({artic_ms/N_QUERIES*1e3:.1f} µs/query)")
 
 # ---------------------------------------------------------------------------
-# resona spectral readout of the graph Laplacian
+# spectral readout of the graph Laplacian
 # ---------------------------------------------------------------------------
 
-print(f"\n  resona spectral complexity readout (graph Laplacian):")
+print(f"\n  Spectral readout of the graph Laplacian (operator.probe):")
 
 # Build sparse Laplacian
 rows, cols, data_vals = [], [], []
@@ -267,7 +262,7 @@ L_diag = sparse.diags(deg_arr)
 L = L_diag + L_offdiag   # graph Laplacian
 
 matvec = lambda v: L @ v
-s = resona.of(matvec, V, k=64, probes=16)
+s = resona.probe(matvec, V, krylov_dim=64, probes=16)
 
 eff_rank = s.effective_rank()
 lam_min, lam_max = s.extreme()
@@ -288,31 +283,31 @@ print(f"    (λ₂>0 confirms the giant component is connected;")
 print(f"     effective_rank/{V} ≈ complexity of the spectral structure)")
 
 # ---------------------------------------------------------------------------
-# resona health-check, deeper: polish the extreme eigenvalues matrix-free
+# polish the extreme eigenvalues matrix-free
 # ---------------------------------------------------------------------------
-# s.extreme() seeds resona.solve.rayleigh_polish (shifted inverse iteration,
-# cubic convergence) — ONE targeted eigenvalue refined to machine precision
-# without ever forming a dense matrix.  eigsh stays as the ground truth.
+# s.extreme() seeds solve.rayleigh_polish (shifted inverse iteration, cubic
+# convergence): one targeted eigenvalue refined to rounding level without
+# forming a dense matrix. eigsh stays as the reference.
 
-print(f"\n  resona machine-precision polish (rayleigh_polish, matrix-free):")
+print(f"\n  Rounding-level polish (solve.rayleigh_polish, matrix-free):")
 
 # λ_max: seed from s.extreme(), verify against eigsh which='LM'.
-# eigsh signals non-convergence by raising ArpackNoConvergence — capture it
+# eigsh signals non-convergence by raising ArpackNoConvergence; capture it
 # instead of silently treating an unconverged value as ground truth.
-lam_max_polish = resona.solve.rayleigh_polish(matvec, sigma=lam_max, N=V)
+lam_max_polish = solve.rayleigh_polish(matvec, sigma=lam_max, N=V)
 try:
     lam_max_ref = float(eigsh(L, k=1, which="LM", return_eigenvectors=False)[0])
     lam_max_conv = True
 except ArpackNoConvergence as e:
     lam_max_conv = False
     lam_max_ref = float(e.eigenvalues[0]) if len(e.eigenvalues) else float("nan")
-conv_tag = "" if lam_max_conv else "  [eigsh NOT converged]"
+conv_tag = "" if lam_max_conv else "  [eigsh did not converge]"
 print(f"    λ_max  polished     : {lam_max_polish:.12f}")
 print(f"    λ_max  eigsh (LM)   : {lam_max_ref:.12f}   |Δ| = {abs(lam_max_polish-lam_max_ref):.2e}{conv_tag}")
 
 # λ₂: polish the eigsh estimate (tol=1e-6) to machine precision
 try:
-    lam2_polish = resona.solve.rayleigh_polish(matvec, sigma=lam2, N=V)
+    lam2_polish = solve.rayleigh_polish(matvec, sigma=lam2, N=V)
     print(f"    λ₂     polished     : {lam2_polish:.12f}   "
           f"(eigsh seed {lam2:.6f}, |Δ| = {abs(lam2_polish-lam2):.2e})")
     kappa_graph = lam_max_polish / lam2_polish
@@ -321,18 +316,17 @@ try:
 except Exception as e:
     print(f"    λ₂ polish n/a ({e}); eigsh value stays the headline number")
 
-# Cumulant fingerprint of the Laplacian spectrum — four numbers that ADD under
-# free convolution; a compact, comparable signature of the whole graph.
-k1, k2, k3, k4 = s.cumulants(4)
+# Cumulant fingerprint of the Laplacian spectrum: four numbers that add under
+# free convolution, a compact and comparable signature of the whole graph.
+k1, k2, k3, k4 = free.cumulants(s, 4, on="probe")
 print(f"    Free cumulants κ₁..κ₄: {k1:.2f}, {k2:.2f}, {k3:.2f}, {k4:.1f}")
-print(f"    (κ₁ = mean degree ≈ 2E/V = {2*E/V:.2f}; κ₂ ≈ degree variance + mean —")
+print(f"    (κ₁ = mean degree ≈ 2E/V = {2*E/V:.2f}; κ₂ ≈ degree variance + mean:")
 print(f"     the Laplacian fingerprint in free-probability coordinates)")
 
 print()
 print("=" * 72)
-print("  Build O(V+E), queries O(1). resona maps the Laplacian to a spectral")
-print("  complexity score — complementing combinatorial analysis with the")
-print("  continuous eigenvalue distribution without a full diagonalisation.")
-print("  rayleigh_polish then sharpens λ₂ and λ_max to machine precision,")
-print("  matrix-free, agreeing with eigsh to ~1e-14.")
+print("  Build O(V+E), queries O(1). The Laplacian spectrum adds a continuous")
+print("  signature (support, effective rank, cumulants) without a full")
+print("  diagonalisation, and rayleigh_polish sharpens λ₂ and λ_max to rounding")
+print("  level, matrix-free, in agreement with eigsh.")
 print("=" * 72)

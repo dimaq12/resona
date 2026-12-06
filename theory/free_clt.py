@@ -1,24 +1,23 @@
-"""
-response_algebra/free_clt.py
-=============================================================================
-Two analytical pillars of the response algebra, verified numerically.
+"""free_clt.py: the free central limit theorem and multiplicative closure.
 
-ACT 1 — FREE CENTRAL LIMIT THEOREM (why "free/semicircle" is the attractor).
-  Sum of K free copies, normalized: (X_1+…+X_K)/√K → SEMICIRCLE.
-  In free cumulants: κ_n of the normalized sum = K^{1-n/2} κ_n(X).
-    n=2 preserved; n>2 → 0.  So everything flows to the semicircle (only κ_2).
-  This is WHY random matrices are semicircular and why generic/disordered
-  systems gravitate to "free" — semicircle is the free Gaussian, the universal
-  attractor.  We verify κ_4 ∝ 1/K.
+Act 1, free central limit theorem.  For K free copies of a centred element X,
+the free cumulants of (X_1 + ... + X_K)/sqrt(K) are kappa_n K^{1 - n/2}: kappa_2
+is preserved and every higher cumulant tends to zero.  The limit is the
+semicircle, the free analogue of the Gaussian, which is why many large
+disordered matrices have semicircular spectra.  The script measures
+kappa_4 K for K = 1, 2, 4, 8, 16, starting from X with a two-point (+-1)
+spectrum, and finds it constant near -1.
 
-ACT 2 — MULTIPLICATIVE CLOSURE (composition under PRODUCTS, not just sums).
-  For FREE A,B the product moments Tr((AB)^k) depend ONLY on the marginal
-  spectra of A and B (free multiplicative convolution; linearized by the
-  S-transform).  Verified: invariant under relative rotation for free pairs,
-  broken for non-free.  Ties to products of random weight matrices (the
-  universal carrier / deep nets).
+Act 2, multiplicative closure.  For free A and B the moments tau((AB)^k)
+depend only on the two spectra; the free multiplicative convolution
+A boxtimes B is linearised by the S-transform, S_{A boxtimes B} = S_A S_B.  The
+script compares a Haar-rotated (free) pair with a pair sharing its
+eigenbasis: the first moment agrees with the product of the means in the free
+case (3.0398 against 3.0404), and the higher moments of the two pairs
+differ.
 
-Run:  python3 response_algebra/free_clt.py
+Run:  python3 theory/free_clt.py      (3 min on a laptop with two BLAS threads,
+      up to 10 min under load: K = 16 sums of 2500 x 2500 Haar rotations)
 """
 import sys, os
 sys.path.insert(0, os.path.dirname(__file__))
@@ -31,7 +30,7 @@ rng = np.random.default_rng(3)
 
 def act1_free_clt(N=2500, K_list=(1, 2, 4, 8, 16)):
     print("=" * 72)
-    print("ACT 1 — FREE CLT: sum of K free copies → semicircle (κ_4 ∝ 1/K)")
+    print("ACT 1: FREE CLT: sum of K free copies → semicircle (κ_4 ∝ 1/K)")
     print("=" * 72)
     # X: zero-mean unit-variance, NON-semicircle (Bernoulli ±1 spectrum → κ_4≠0)
     spec = rng.choice([-1.0, 1.0], size=N)
@@ -54,7 +53,7 @@ def act1_free_clt(N=2500, K_list=(1, 2, 4, 8, 16)):
 
 def act2_multiplicative_closure(N=1500):
     print("=" * 72)
-    print("ACT 2 — MULTIPLICATIVE closure: product moments close for FREE pairs")
+    print("ACT 2: MULTIPLICATIVE closure: product moments close for FREE pairs")
     print("=" * 72)
     # positive operators (so AB has real spectrum via A^{1/2}BA^{1/2})
     A = np.diag(rng.uniform(0.5, 3.0, N))
@@ -75,19 +74,19 @@ def act2_multiplicative_closure(N=1500):
     print(f"  {'k':>2} {'Tr((A·B_free)^k)/N':>20} {'Tr((A·B_same)^k)/N':>20} {'differ?':>9}")
     for k in range(5):
         print(f"  {k+1:>2} {mf[k]:>20.4f} {mn[k]:>20.4f} "
-              f"{'yes' if abs(mf[k]-mn[k])>1e-2 else '—':>9}")
+              f"{'yes' if abs(mf[k]-mn[k])>1e-2 else 'no':>9}")
     print(f"\n  m_1 free = {mf[0]:.4f}  vs  marginal prediction m_1(A)·m_1(B) = {pred_m1:.4f}")
-    print(f"  FREE product moments depend only on the marginals (closed); the NON-free")
-    print(f"  product differs — the freeness defect again.  The S-transform linearizes")
-    print(f"  this (S_{{A⊠B}}=S_A·S_B), as R does for sums.  (= products of random weights")
-    print(f"  in deep nets / the universal carrier.)\n")
+    print(f"  Free product moments depend only on the marginals; the non-free product")
+    print(f"  differs (the freeness defect again).  The S-transform linearises this")
+    print(f"  (S_{{A⊠B}}=S_A·S_B), as R does for sums; products of independent random")
+    print(f"  weight matrices are the standard example.\n")
 
 
 if __name__ == "__main__":
     act1_free_clt()
     act2_multiplicative_closure()
     print("=" * 72)
-    print("  + closes by R-transform (sums) ;  × closes by S-transform (products).")
-    print("  Free CLT: the semicircle is the attractor.  Response algebra = free probability,")
-    print("  closed under BOTH operations, with the freeness defect as the only residue.")
+    print("  Sums are linearised by the R-transform, products by the S-transform.")
+    print("  Free CLT: the semicircle is the attractor.  For free pairs both operations")
+    print("  are determined by the spectra; the freeness defect is the residue otherwise.")
     print("=" * 72)

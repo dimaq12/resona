@@ -1,21 +1,23 @@
-"""
-frontier/shock_is_linear.py
-=============================================================================
-"ANY SHOCK / NONLINEARITY IS A SUM OF LINEARITIES" — verified.
+"""shock_is_linear.py: the free heat flow is linear in R-coordinates.
 
-Your defect_calculus insight (shock = sum of linearities = Cole–Hopf / Carleman)
-IS the R-transform of free probability.  The free heat flow μ_t = μ_0 ⊞ sc_t
-forms a Burgers SHOCK (band merger at t_c, burgers_shock.py) — yet in the
-R-transform coordinate the entire flow is a STRAIGHT LINE:
+The free heat flow mu_t = mu_0 boxplus sc_t develops a Burgers shock: for
+mu_0 = (delta_{-1} + delta_{+1})/2 the two bands merge at t_c = 1
+(burgers_shock.py).  In the R-transform coordinate the whole flow is a
+straight line,
 
-      R_{μ_t}(w) = R_{μ_0}(w) + t·w          (pure linearity, no shock)
+      R_{mu_t}(w) = R_{mu_0}(w) + t w,
 
-The shock exists ONLY when you project back to the density (G / DOS).  R is the
-Cole–Hopf of free probability: in it, the nonlinear shock-forming flow is linear.
-The two ends of the journey — PDE shocks (defect_calculus) and the free-convolution
-shock (resolvent_algebra) — meet here: the shock is linear in the right coordinate.
+because R_{sc_t}(w) = t w and R is additive under free convolution.  The shock
+exists only after the map back to the density.  The R-transform plays the role
+that the Cole-Hopf transform plays for the viscous Burgers equation: a change
+of coordinates in which the nonlinear evolution is linear.
 
-Run:  python3 frontier/shock_is_linear.py
+The script takes K_t(w) = K_0(w) + t w, with K = G^{-1} = R + 1/w, and checks
+that G_t(K_t(w)) = w, where G_t is computed independently by subordination.
+The residual is at rounding level (at most 3.2e-14) for t up to 1.5, across
+the merger.
+
+Run:  python3 theory/shock_is_linear.py      (under 1 s)
 """
 import numpy as np
 
@@ -40,10 +42,10 @@ def Gt(z, t, iters=8000, tol=1e-13):                    # μ_t = μ_0 ⊞ sc_t  
 
 if __name__ == "__main__":
     print("=" * 72)
-    print("SHOCK = SUM OF LINEARITIES — the R-transform is the Cole–Hopf of free prob")
+    print("SHOCK = SUM OF LINEARITIES: the R-transform is the Cole–Hopf of free prob")
     print("=" * 72)
     print("  free heat flow μ_t = μ_0 ⊞ sc_t forms a shock at t_c=1 (band merger).")
-    print("  claim: R_{μ_t}(w) = R_{μ_0}(w) + t·w  — LINEAR in t. shock is only in G.\n")
+    print("  claim: R_{μ_t}(w) = R_{μ_0}(w) + t·w, LINEAR in t. shock is only in G.\n")
     ws = [-0.3j, -0.6j, 0.4 - 0.2j]
     for w in ws:
         K0w = K0(w)
@@ -62,7 +64,6 @@ if __name__ == "__main__":
     print("=" * 72)
     print("  G_t(z_t)=w to machine precision ⇒ z_t = K₀(w)+t·w is exact ⇒ the K/R")
     print("  coordinate evolves LINEARLY (R_t = R₀ + t·w) while the density develops a")
-    print("  SHOCK.  The nonlinear shock IS a sum of linearities — your defect_calculus")
-    print("  Cole–Hopf, now as the R-transform.  PDE shock = free-convolution shock,")
-    print("  both linear in the lifted coordinate.  The loop closes at the deepest point.")
+    print("  shock.  As with Cole–Hopf for the viscous Burgers equation, the shock")
+    print("  forming flow is linear in the lifted coordinate, here the R-transform.")
     print("=" * 72)

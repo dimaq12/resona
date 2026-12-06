@@ -1,28 +1,30 @@
 """
 quantum/integrability_detector.py
 ==============================================================================
-IS THIS HAMILTONIAN INTEGRABLE?  Two dials, no prior knowledge.
+Is this Hamiltonian integrable?  Two independent tests, no prior knowledge.
 
-"Integrable" = enough conserved charges = a LIFT exists (the system is secretly
-linear in some chart) = cheap to compute.  "Chaotic" = no charges, no lift —
-the genuine frontier.  resona reads the answer two independent ways:
+An integrable system has enough conserved charges; equivalently, it is linear
+in some hidden chart (a lift exists) and is cheap to compute.  A chaotic system
+has no such charges.  resona answers the question in two independent ways.
 
-  DIAL 1 — resona.cost.level_spacing_ratio(λ): the spectral statistics.
-     ⟨r⟩ ≈ 0.386 (Poisson)  → levels don't repel → integrable, a lift exists
-     ⟨r⟩ ≈ 0.531 (GOE)      → level repulsion    → chaotic, no lift
-     Unfolding-free, 3 lines, O(N log N).
+  Test 1: resona.rmt.level_spacing_ratio(λ), the spectral statistics.
+     ⟨r⟩ ≈ 0.386 (Poisson)  → levels do not repel → integrable
+     ⟨r⟩ ≈ 0.531 (GOE)      → level repulsion     → chaotic
+     No unfolding is needed; the cost is O(N log N).
+     resona.rmt.classify_ensemble(λ) reads the universality class from the
+     rigidity of the spacing tail.
 
-  DIAL 2 — resona.lift.conserved_charge(H, basis): the CONSTRUCTIVE check.
-     A blind variational search over k-local operators for the Q that best
-     commutes with H (the commutator-Gram eigenproblem).  It does not test
-     integrability — it FINDS the charges, with no prior knowledge of what
-     they are; for a chaotic H it honestly returns none beyond H itself.
+  Test 2: resona.dynamics.conserved_quantities(H, basis), the constructive check.
+     A variational search over k-local operators for the Q that best commutes
+     with H (the commutator-Gram eigenproblem).  It does not merely test
+     integrability: it finds the charges without being told what they are.
+     For a chaotic H it returns none beyond H itself.
 
-THE TRAP (shown live below): dial 1 measured WITHOUT resolving symmetry
-sectors fakes Poisson — levels from different sectors don't repel, so a
-chaotic Hamiltonian reads "integrable".  Project into ONE sector first
-(here: magnetization + reflection).  This was a real debugging catch in the
-research program; the library docstring carries the warning.
+A pitfall, shown below: test 1 applied without resolving symmetry sectors
+imitates Poisson statistics.  Levels from different sectors do not repel, so a
+chaotic Hamiltonian reads as integrable.  Project into one sector first (here:
+magnetization and reflection).  The docstring of level_spacing_ratio carries
+the same warning.
 
 Run:  python3 examples/quantum/integrability_detector.py
 """
@@ -30,8 +32,8 @@ import sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 import numpy as np
 from itertools import combinations, product
-from resona.cost import level_spacing_ratio, rmt_class
-from resona.lift import conserved_charge
+from resona.rmt import level_spacing_ratio, classify_ensemble
+from resona.dynamics import conserved_quantities
 
 
 # ── spin-chain builder, magnetization sector + reflection block ──────────────
@@ -98,12 +100,12 @@ def klocal_basis(L, width=2):
 
 if __name__ == "__main__":
     print("=" * 74)
-    print("IS IT INTEGRABLE?  ⟨r⟩ statistics + blind conserved-charge search")
+    print("Is it integrable?  ⟨r⟩ statistics and a blind conserved-charge search")
     print("=" * 74)
 
-    # ── DIAL 1: level-spacing ratio, sector-resolved ─────────────────────────
+    # ── test 1: level-spacing ratio, sector-resolved ── ─────────────────────────
     L = 13
-    print(f"\n  DIAL 1 — level_spacing_ratio, XXZ chain L={L}, one (Sz, reflection) sector")
+    print(f"\n  Test 1: level_spacing_ratio, XXZ chain L={L}, one (Sz, reflection) sector")
     print(f"  (middle 70% of the spectrum; references: Poisson 0.386 / GOE 0.531)\n")
     for name, J2 in [("XXZ  (integrable, Bethe ansatz)", 0.0),
                      ("XXZ + NNN coupling  (chaotic)  ", 1.0)]:
@@ -111,22 +113,22 @@ if __name__ == "__main__":
         n = len(ev)
         bulk = ev[int(0.15 * n):int(0.85 * n)]
         r = level_spacing_ratio(bulk)
-        cls, R4 = rmt_class(bulk)                     # DIAL 1b: the universality class
-        verdict = "lift EXISTS" if r < 0.45 else "NO lift (chaos)"
-        print(f"    {name}  ⟨r⟩ = {r:.3f}  rmt_class = {cls:<8}(R4={R4:+.2f})  → {verdict}")
+        cls, R4 = classify_ensemble(bulk)             # the universality class
+        verdict = "integrable" if r < 0.45 else "chaotic"
+        print(f"    {name}  ⟨r⟩ = {r:.3f}  class = {cls:<8}(R4={R4:+.2f})  → {verdict}")
 
-    # the trap: same chaotic H, sectors NOT resolved → fake Poisson
+    # the pitfall: the same chaotic H with sectors not resolved imitates Poisson
     ev_mixed = np.linalg.eigvalsh(build_xxz_sector(L, J2=1.0, project_reflection=False))
     n = len(ev_mixed)
     r_fake = level_spacing_ratio(ev_mixed[int(0.15 * n):int(0.85 * n)])
-    print(f"\n    THE TRAP: the same chaotic H with sectors UNRESOLVED reads "
+    print(f"\n    Pitfall: the same chaotic H with sectors not resolved reads "
           f"⟨r⟩ = {r_fake:.3f}")
-    print(f"    — levels from different sectors don't repel, faking Poisson.  Always")
+    print(f"    Levels from different sectors do not repel, which imitates Poisson.  Always")
     print(f"    project into one symmetry sector first (see the library docstring).")
 
-    # ── DIAL 2: blind charge search ──────────────────────────────────────────
+    # ── test 2: blind charge search ── ──────────────────────────────────────────
     L2 = 6
-    print(f"\n  DIAL 2 — conserved_charge: blind search over all ≤2-local Pauli strings")
+    print(f"\n  Test 2: conserved_quantities, a blind search over all ≤2-local Pauli strings")
     print(f"  (L={L2}; ‖[H,Q]‖/‖Q‖ < 1e-6 ⇒ a genuine conserved charge, found blind)\n")
     two = lambda a, t: string(L2, tuple(t if k in (a, a + 1) else 0 for k in range(L2)))
     one = lambda a, t: string(L2, tuple(t if k == a else 0 for k in range(L2)))
@@ -137,16 +139,16 @@ if __name__ == "__main__":
     basis = klocal_basis(L2, width=2)
     for name, H in [("XX chain (integrable)     ", H_xx),
                     ("mixed-field Ising (chaotic)", H_ch)]:
-        _, norms = conserved_charge(H, basis)
+        _, norms = conserved_quantities(H, basis)
         found = int(np.sum(norms < 1e-6))
         nontriv = norms[norms > 1e-6][0]
         print(f"    {name}  charges found: {found}   "
               f"best non-charge: ‖[H,Q]‖/‖Q‖ = {nontriv:.3f}")
-    print(f"\n    The integrable side yields MORE exact charges (H, total Z, free-fermion")
-    print(f"    bilinears); the chaotic side keeps only energy — honest 'no hidden handle'.")
+    print(f"\n    The integrable chain has more exact charges (H, total Z, free-fermion")
+    print(f"    bilinears); the chaotic chain keeps only the energy.")
 
     print("\n" + "=" * 74)
-    print("  Two independent dials, one verdict: spectral statistics (⟨r⟩) detect the")
-    print("  lift, the commutator-Gram search CONSTRUCTS it.  Same library, same")
-    print("  primitive: hardness is measurable before you pay for the computation.")
+    print("  Two independent tests agree: spectral statistics (⟨r⟩) detect the")
+    print("  integrable structure and the commutator-Gram search constructs the charges.")
+    print("  Hardness is measurable before you pay for the computation.")
     print("=" * 74)
