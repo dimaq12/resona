@@ -347,6 +347,7 @@ def test_relocated_verbs_are_the_legacy_objects():
 
 
 def test_carleman_integrates_the_logistic_equation():
+    pytest.importorskip("scipy")
     from scipy.linalg import expm
     M = dynamics.carleman([0.0, 1.0, -1.0], 8)                          # ẋ = x − x²
     assert M.shape == (9, 9) and np.all(M[0] == 0)
@@ -446,6 +447,7 @@ def test_kernel_condition_and_design_codes():
 
 
 def test_singular_shift_invert_keeps_the_linalg_error():
+    pytest.importorskip("scipy")
     import scipy.sparse as sp
     from resona.dynamics._cloud_flow import _band_solver
     M = sp.csr_matrix(np.diag([1.0, 2.0, 3.0]))

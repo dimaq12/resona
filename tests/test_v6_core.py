@@ -211,7 +211,7 @@ def test_krylov_cert_and_result_records_are_frozen():
 # ----------------------------------------------------------------------------- star topology
 def _imports(path, pkg_parts):
     """Absolute dotted targets of every import statement in a module of package pkg_parts."""
-    tree = ast.parse(path.read_text())
+    tree = ast.parse(path.read_text(encoding="utf-8"))
     out = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):

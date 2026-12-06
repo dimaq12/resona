@@ -38,6 +38,7 @@ def test_probe_dense_non_hermitian_raises_not_hermitian():
 
 @pytest.mark.parametrize("kind", ["callable", "linop", "sparse"])
 def test_probe_non_dense_non_hermitian_violates_the_demand(kind):
+    pytest.importorskip("scipy")
     from scipy.sparse import csr_matrix
     from scipy.sparse.linalg import aslinearoperator
     rng = np.random.default_rng(2)

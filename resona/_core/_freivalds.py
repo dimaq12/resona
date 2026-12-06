@@ -112,22 +112,32 @@ def freivalds(X, factor, V, s, *, k: int = FREIVALDS_K, seed: int = FREIVALDS_SE
     witness then fails ``psd`` and a forged one (|s|) fails ``identity``.
     """
     X, Q, V, s = (np.asarray(_host(a)) for a in (X, factor, V, s))
-    u = unit_roundoff(X, Q, V)
+    aX = np.abs(X)
+    return _witness_checks(lambda y: X @ y, lambda ay: aX @ ay, X.shape[0], X.shape[0] + V.shape[0],
+                           Q, V, s, unit_roundoff(X, Q, V), k=k, seed=seed, slack=slack)
+
+
+def _witness_checks(x_apply, x_bound, m, inner, Q, V, s, u, *, k, seed, slack, s_bound=None):
+    """The three checks of ``freivalds`` with X given by its action: ``x_apply(y)``
+    = X y, ``x_bound(|y|)`` an entry-wise bound of |fl(X y)| (|X||y| for a stored
+    X, the absolute product chain for a factored one) and ``inner`` the summed
+    inner dimension of evaluating X(V r).  ``s_bound`` (default |s|) replaces |s|
+    in the bound |Q||V|(|s| ∘ |r|) of the right-hand side."""
     s = np.asarray(s).real.astype(float)
-    m = X.shape[0]
     n = V.shape[0]
     r_dim = V.shape[1]
     rng = np.random.default_rng(seed)
-    aX, aQ, aV, a_s = np.abs(X), np.abs(Q), np.abs(V), np.abs(s)
+    aQ, aV, a_s = np.abs(Q), np.abs(V), np.abs(s)
+    b_s = a_s if s_bound is None else np.asarray(s_bound, dtype=float)
     scale = float(a_s.max()) if s.size else 0.0
     neg = float(max(0.0, -float(s.min()))) if s.size else 0.0
     psd = _ratio(neg, slack * 4.0 * (m + 2) * u * max(scale, 1e-300)) if neg > 0 else 0.0
     orth = freivalds_identity(lambda r: V.conj().T @ (V @ r), lambda r: r, r_dim, inner=n,
                               lhs_bound=lambda ar: aV.T @ (aV @ ar), rhs_bound=lambda ar: ar,
                               k=k, slack=slack, rng=rng, u=u)
-    ident = freivalds_identity(lambda r: X @ (V @ r), lambda r: Q @ (V @ (s * r)), r_dim, inner=m + n,
-                               lhs_bound=lambda ar: aX @ (aV @ ar),
-                               rhs_bound=lambda ar: aQ @ (aV @ (a_s * ar)),
+    ident = freivalds_identity(lambda r: x_apply(V @ r), lambda r: Q @ (V @ (s * r)), r_dim, inner=inner,
+                               lhs_bound=lambda ar: x_bound(aV @ ar),
+                               rhs_bound=lambda ar: aQ @ (aV @ (b_s * ar)),
                                k=k, slack=slack, rng=rng, u=u)
     ratios = {"psd": psd, "orthogonality": orth, "identity": ident}
     return FreivaldsCertificate(accept=all(v <= 1.0 for v in ratios.values()), ratios=ratios,

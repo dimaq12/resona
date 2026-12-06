@@ -14,6 +14,17 @@ The self-certificate reruns the rule with h/2 on a window widened by ln 10⁴ on
 both sides and returns the finer value; halving h alone would not see a
 truncated window.
 
+The two rules share the operator, so their difference cannot see the error of
+the operator itself: in floating point the shifted solves act on A + E with
+‖E‖ ≈ τ = √n·ε·λ_max (eigh, LU or the matvecs of a Krylov solve).  A mode λ
+then moves by up to τ, and λ ↦ λ^β moves its component by
+g(λ) = (λ + τ)^β − max(λ − τ, 0)^β: β·λ^(β−1)·τ for λ ≫ τ, but (2τ)^β for a
+zero mode, which for β < 1 dwarfs ε (the Hölder floor of a singular A).  The
+estimate adds ‖g(Λ)·Vᴴv‖ when the eigenvectors are at hand (Hermitian dense)
+and g(min|λ|)·‖v‖ otherwise.  Eigenvalues that eigh returns in [−τ_cut, 0)
+are rounded zero modes and enter the quadrature as 0: a negative λ would put
+the pole of λ/(t + λ) inside the window.
+
 z_resolvent — the trapezoidal Laplace transform of the stepper S(dt) ≈ e^{dt·L}:
 
     R_dt = dt·(½ rhs + Σ_{k≥1} e^{−z k dt} S(dt)^k rhs) = (dt/2)·coth(dt(z − L)/2)·rhs
@@ -82,11 +93,13 @@ def _dense_shift_apply(M):
         Mh = 0.5 * (M + M.conj().T)
         lam, V = np.linalg.eigh(Mh)
         VH = V.conj().T
+        lam0 = np.maximum(lam, 0.0)            # rounded zero modes (the branch check bounds them)
 
         def shift_apply(shift, x):
             c = VH @ x
-            r = lam / (shift + lam)
+            r = lam0 / (shift + lam0)
             return V @ (r[:, None] * c if c.ndim == 2 else r * c)
+        shift_apply.modes = (lam0, lambda x: VH @ x)
         return shift_apply, lam.astype(complex)
     ev = np.linalg.eigvals(M)
     eye = np.eye(n)
@@ -111,12 +124,15 @@ def _device_dense_shift_apply(M, xp):
     if d <= 8.0 * eps_M * math.sqrt(n):
         lam, V = xp.mod.linalg.eigh(0.5 * (M + MH))
         VH = xp.conj(V).T
+        lam_h = np.asarray(xp.host(lam))
+        lam0 = _put(np.maximum(lam_h, 0.0).astype(lam_h.dtype), lam)   # rounded zero modes
 
         def shift_apply(shift, x):
             c = VH @ x
-            r = lam / (shift + lam)
+            r = lam0 / (shift + lam0)
             return V @ (r[:, None] * c if len(c.shape) == 2 else r * c)
-        return shift_apply, np.asarray(xp.host(lam)).astype(complex)
+        shift_apply.modes = (np.maximum(lam_h.astype(float), 0.0), lambda x: np.asarray(_host(VH @ x)))
+        return shift_apply, lam_h.astype(complex)
     eigvals = getattr(xp.mod.linalg, "eigvals", None)
     solve = getattr(xp.mod.linalg, "solve", None)
     if eigvals is None or solve is None:
@@ -347,6 +363,26 @@ def _quadrature(shift_apply, beta, v, y0, y1, h):
     return c * acc, len(ys), c * defect
 
 
+def _mode_shift(lam, beta, tau):
+    """g(λ) = (λ + τ)^β − max(λ − τ, 0)^β: how far λ^β moves when λ moves by τ."""
+    lam = np.abs(np.asarray(lam, dtype=complex)) if np.iscomplexobj(lam) else np.maximum(np.asarray(lam, float), 0.0)
+    return (lam + tau) ** beta - np.maximum(lam - tau, 0.0) ** beta
+
+
+def _rounding_floor(shift_apply, ev, v, beta, tau):
+    """The part of the error the two rules share: the operator perturbed by τ."""
+    modes = getattr(shift_apply, "modes", None)
+    if modes is not None:
+        lam, coef = modes
+        c = np.asarray(coef(v))
+        g = _mode_shift(lam, beta, tau)
+        return float(np.linalg.norm(g[:, None] * c if c.ndim == 2 else g * c))
+    ev = np.asarray(ev)
+    if ev.size == 0:
+        return 0.0
+    return float(_mode_shift(np.abs(ev).min(), beta, tau)) * _norm(v)
+
+
 def _out(y, ref):
     """The result in the caller's array type: a device result stays where it is
     (a host caller gets it back on the host), a host result goes to ref."""
@@ -460,7 +496,11 @@ def fractional_power(A, exponent, v, *, n_nodes=None, rtol=None, certify=True):
     Q2, m2, d2 = _quadrature(shift_apply, beta, vh, y0 - _WIDEN / beta, y1 + _WIDEN / (1.0 - beta),
                              0.5 * h)
     n2 = _norm(Q2)
-    diff = _norm(Q1 - Q2) + d1 + d2
+    eps_w = float(np.finfo(np.result_type(_dtype_of(vh), np.float32)).eps)
+    if dense and xa is None:
+        eps_w = EPS                            # a host matrix is reduced in float64 / complex128
+    tau = math.sqrt(N) * eps_w * lmax
+    diff = _norm(Q1 - Q2) + d1 + d2 + _rounding_floor(shift_apply, ev, vh, beta, tau)
     est = diff / n2 if n2 > 0 else (0.0 if diff == 0 else math.inf)
     if not (math.isfinite(est) and math.isfinite(n2)):
         raise NonFiniteInput("the quadrature produced non-finite values")

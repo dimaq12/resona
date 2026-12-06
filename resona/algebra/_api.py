@@ -8,8 +8,8 @@ import numpy as np
 from .._core._backend import _host, _put, _xp, _iscomplex, _dtype_of, _astype
 from .._core._cgs2 import cgs2
 from .._core._freivalds import (FREIVALDS_K, FREIVALDS_SEED, FreivaldsCertificate, unit_roundoff, freivalds,
-                                freivalds_identity)
-from .._core._shrink import _mp_fit, shrink_weights
+                                freivalds_identity, _witness_checks)
+from .._core._shrink import _mp_fit, _mp_median, shrink_weights
 from .._core.errors import (InvalidArgument, NonFiniteInput, OperatorAccessError, ShapeError,
                             UnsupportedType)
 from ._records import JointDiagResult, PolarResult, ProcrustesResult, StreamingSVDResult
@@ -89,17 +89,65 @@ _CELLS = {"none": ("svd",), "gavish_donoho": ("svd",), "bulk_filter": ("polynomi
           "optshrink": ("svd", "randomized")}
 
 
-def _certify_polar(X, factor, V, s, weights=None, *, k=FREIVALDS_K, seed=FREIVALDS_SEED):
+def _gd_weight_condition(sh, m, n):
+    """Relative sensitivity κ_i of the Gavish–Donoho weights to the singular values,
+    per unit of u·s₁: |Δw_i|/w_i ≤ κ_i·u·s₁ when every singular value moves by
+    at most u·s₁·max(1, s₁/s_j) (a compact SVD, or the Gram eigendecomposition the
+    5.x kernel uses for κ ≤ ε^(−1/4), whose s_j carry u·s₁²/s_j).
+
+    w = √q/y², q = (y² − β − 1)² − 4β, y = s/(s_med/√μ_β): the relative
+    derivative is y·w′/w = 2y²(y² − β − 1)/q − 2, and Δy/y ≤ Δs_i/s_i +
+    Δs_med/s_med (the median is 1-Lipschitz).  q → 0 at the bulk edge: a
+    weight just above it is genuinely ill-determined.  0 for a dropped mode."""
+    N, d = max(m, n), min(m, n)
+    beta = d / N
+    s1 = sh[:, :1]
+    med = np.median(sh, axis=-1, keepdims=True)
+    unit = med / math.sqrt(_mp_median(beta))
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        y = sh / np.where(unit > 0, unit, 1.0)
+        q = (y * y - beta - 1.0) ** 2 - 4.0 * beta
+        ky = np.abs(2.0 * y * y * (y * y - beta - 1.0) / q - 2.0)
+        gs, gm = s1 / sh, s1 / med
+        rel = gs * np.maximum(1.0, gs) + gm * np.maximum(1.0, gm)
+        kappa = np.where((unit > 0) & (y > 1.0 + math.sqrt(beta)) & (q > 0), ky * rel, 0.0)
+    return np.where(np.isfinite(kappa), kappa, 1e300)
+
+
+def _certify_polar(X, factor, V, s, weights=None, *, k=FREIVALDS_K, seed=FREIVALDS_SEED,
+                   weight_condition=None):
     """Freivalds certificate of one polar factorisation with eigen-witness (V, s).
 
     X̂ = X V diag(w) Vᴴ is the data the factor describes (X itself when every
     weight is one and the witness spans the row space); the checks are
-    s ≥ −τ, VᴴV = I and X̂(V r) = Û(V(s ∘ r)) on k Gaussian probes."""
+    s ≥ −τ, VᴴV = I and X̂(V r) = Û(V(s ∘ r)) on k Gaussian probes.
+
+    X̂ is applied in its factored form and its rounding bound is the absolute
+    chain |X|(|V|(|w| ∘ (|Vᴴ| y))), not |fl(X̂)| y: a truncated X̂ is a
+    cancellation-prone low-rank piece of X, so |X̂| can sit far below the scale
+    |X| at which both the formation of X̂ and any backward-stable factor of X
+    (Û comes from its own kernel, not from this witness) carry their O(u)
+    errors.  Bounding by |X̂| let a correct factor fail by a few ulps.
+
+    ``weight_condition`` κ (per mode) states that Û carries weights computed
+    apart from this witness, each within κ_i·u·s₁ relative (Gavish–Donoho from
+    the 5.x kernel): Û V e_i = w_i u_i, so |Û||V|(κ ∘ |s| ∘ |r|) bounds the
+    weight part of the residual and joins the rounding bound of Û(V(s ∘ r))."""
     X, factor, V, s = (np.asarray(_host(a)) for a in (X, factor, V, s))
     if weights is not None:
         w = np.asarray(_host(weights), dtype=np.float64)
         if not (np.all(w == 1.0) and V.shape[1] == min(X.shape)):
-            X = ((X @ V) * w.astype(X.real.dtype)) @ V.conj().T
+            wx = w.astype(X.real.dtype)
+            VH, aX, aV, aw = V.conj().T, np.abs(X), np.abs(V), np.abs(wx)
+            aVH = aV.T
+            m, n, r = X.shape[0], V.shape[0], V.shape[1]
+            s_eff = np.abs(np.asarray(s).real.astype(float))
+            if weight_condition is not None:
+                s_eff = s_eff * (1.0 + np.asarray(weight_condition, dtype=np.float64))
+            return _witness_checks(lambda y: X @ (V @ (wx * (VH @ y))),
+                                   lambda ay: aX @ (aV @ (aw * (aVH @ ay))),
+                                   m, m + 2 * n + r, factor, V, s, unit_roundoff(X, factor, V),
+                                   k=k, seed=seed, slack=1.0, s_bound=s_eff)
     return freivalds(X, factor, V, s, k=k, seed=seed)
 
 
@@ -360,7 +408,10 @@ def polar(X, *, denoise=False, solver="auto", rank=None, power_iterations=1, rto
     s = _put(s_host.astype(rdt), sig)
     sd = _astype(s, _dtype_of(V), copy=False)
     P = (V * sd[:, None, :]) @ _mH(V)
-    certificate = _merge_certificates([_certify_polar(bases[b], factor[b], V[b], s[b], W[b]) for b in range(Bn)])
+    kappa = _gd_weight_condition(_host64(sig), m, n) if est == "gavish_donoho" else None
+    certificate = _merge_certificates([_certify_polar(bases[b], factor[b], V[b], s[b], W[b],
+                                                      weight_condition=None if kappa is None else kappa[b])
+                                       for b in range(Bn)])
     rk = keepmask.sum(axis=1)
     energy = (W ** 2).sum(axis=1)
     r = V.shape[-1]

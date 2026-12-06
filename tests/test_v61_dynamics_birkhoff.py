@@ -162,12 +162,23 @@ def test_each_parameter_changes_output(series):
 # ----------------------------------------------------------------------------- laws
 @pytest.mark.parametrize("a, b", [(1.0, 0.0), (1e6, 3.0), (1e-6, 0.5), (-2.0, 100.0), (1e-30, 0.0), (1e30, 0.0)])
 def test_affine_invariance(series, a, b):
+    """drift_rel is invariant up to the digits a·x + b keeps.  Each sample of
+    y = fl(a·x + b) is off by u·|y|, and each half average Σ w_n y_n (Σ w = 1, h
+    terms, blocked or pairwise summation) by ⌈log₂ h⌉·u·max|y|; in units of
+    std(y) = |a|·std(x) that is (2 + 2⌈log₂ h⌉)·u·max|y|/std(y) — for a = 1e-6,
+    b = 0.5 the shift alone costs log₁₀(|b|/(|a|·std)) ≈ 5.8 digits, ≈ 2.4e-9
+    absolute, far above rel = 1e-8 of a drift of 5e-3."""
+    u = np.finfo(float).eps / 2
     for name in ("torus", "rational", "sm_chaos5"):
         x = series[name]
-        r0, r = birkhoff_probe(x), birkhoff_probe(a * x + b)
+        y = a * x + b
+        r0, r = birkhoff_probe(x), birkhoff_probe(y)
         assert r.orbit_class == r0.orbit_class and r.period == r0.period
         if r0.orbit_class == "chaotic":
-            assert r.drift_rel == pytest.approx(r0.drift_rel, rel=1e-8)
+            digits = (2 + 2 * math.ceil(math.log2(x.shape[1] // 2))) * u
+            lost = digits * float(np.max(np.abs(y).max(axis=1) / y.std(axis=1))
+                                  + np.max(np.abs(x).max(axis=1) / x.std(axis=1)))
+            assert abs(r.drift_rel - r0.drift_rel) <= 1e-8 * r0.drift_rel + lost
         else:
             assert r.drift_rel <= r.rtol_effective
 

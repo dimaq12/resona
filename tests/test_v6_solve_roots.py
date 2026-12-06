@@ -66,6 +66,7 @@ def test_w34_times_x17_squared_multiplicity_and_planted_claims(w34x17):
 
 
 def test_catastrophe_solve_legacy_path_unchanged_and_agrees(w34x17):
+    pytest.importorskip("mpmath")
     c, r = w34x17
     roots, q, dps, naive = _solve_v5.catastrophe_solve(c)
     assert isinstance(roots, np.ndarray) and q == 3 and dps == 60

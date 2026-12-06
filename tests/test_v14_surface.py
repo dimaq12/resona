@@ -143,5 +143,5 @@ def test_version_matches_pyproject():
     # package version and pyproject must agree — never a hardcoded literal
     import pathlib, re
     toml = pathlib.Path(__file__).resolve().parents[1] / "pyproject.toml"
-    v = re.search(r'version = "([^"]+)"', toml.read_text()).group(1)
+    v = re.search(r'version = "([^"]+)"', toml.read_text(encoding="utf-8")).group(1)
     assert resona.__version__ == v

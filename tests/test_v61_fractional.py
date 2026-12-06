@@ -123,6 +123,31 @@ def test_psd_singular_admissible_and_honest(sys60):
     assert r.accept is False                          # rtol 1e-10 is not attainable: no false claim
 
 
+@pytest.mark.parametrize("delta", [1e-18, 1e-16, 1e-15, 1e-14, -1e-17, -1e-15])
+def test_psd_singular_estimate_sees_rounded_zero_modes(sys60, monkeypatch, delta):
+    """A LAPACK (Accelerate, MKL, OpenBLAS) returns the zero modes of a singular
+    PSD matrix as ±O(ε‖A‖), and λ ↦ λ^β turns a positive δ into δ^β ≫ ε, which
+    both quadrature rules reproduce alike: the estimate must carry that floor,
+    and a negative rounded zero must not put the pole of λ/(t + λ) in the window."""
+    A, Q, lam, v = sys60
+    lam2 = lam.copy()
+    lam2[:3] = 0.0
+    A2 = 0.5 * ((Q * lam2) @ Q.T + ((Q * lam2) @ Q.T).T)
+    eigh = np.linalg.eigh
+
+    def rounded(M):
+        w, V = eigh(M)
+        w = w.copy()
+        w[np.argsort(np.abs(w))[:3]] = delta * np.array([1.0, 0.5, 0.3])
+        return w, V
+    monkeypatch.setattr(np.linalg, "eigh", rounded)
+    r = op.fractional_power(A2, 0.5, v, rtol=1e-10)
+    e = rel(r.y, Q @ (np.sqrt(lam2) * (Q.T @ v)))
+    assert r.estimate >= e and r.accept is False
+    if delta < 0:
+        assert e < 1e-12                              # rounded zero modes enter as zero
+
+
 def test_guards(sys60):
     A, Q, lam, v = sys60
     for b in (0.0, 1.0, -0.2, 1.5, True, "0.5"):

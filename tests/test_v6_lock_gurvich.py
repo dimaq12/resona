@@ -460,6 +460,7 @@ def run_rayleigh(cell, backend, rng):
 
 
 def run_roots(cell, backend, rng):
+    pytest.importorskip("mpmath")                                   # every case carries the roots ±i
     a = Fraction(1, 10 ** 30) if "tiny_scale_1e-30" in cell else Fraction(10 ** 30)
     roots = [Fraction(-5, 4)] if "edge_1x1" in cell else [Fraction(1, 3)] * 3 + [Fraction(2)]
     hi_to_lo = solve.exact_polynomial(roots)                         # highest-first

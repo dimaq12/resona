@@ -103,6 +103,40 @@ def test_polar_planted_rank_one_corruption_is_rejected():
     assert not _certify_polar(X, r.factor + 1e-8 * np.outer(u, v), r.V, r.s, r.weights).accept
 
 
+@pytest.mark.parametrize("m, n, cplx, seed", [(7, 4, True, 74), (4, 7, False, 47), (5, 5, False, 55)])
+def test_polar_truncated_gavish_donoho_certificate_scale(m, n, cplx, seed):
+    """A truncated Gavish–Donoho factor comes from the 5.x kernel with its own
+    weights; the certificate allows the conditioning of those weights and the
+    scale |X| of the data, and nothing more: a few-ulp weight difference (what a
+    different BLAS returns) passes with room, a 1e-9 weight error, a rank-one
+    1e-8 corruption and a sign flip of the kept mode do not."""
+    from resona.algebra._api import _gd_weight_condition
+    rng = np.random.default_rng(seed)
+    Xs = rng.standard_normal((2, 3, m, n)) + (1j * rng.standard_normal((2, 3, m, n)) if cplx else 0)
+    seen = 0
+    for idx in np.ndindex(2, 3):
+        X = Xs[idx]
+        r = algebra.polar(X, denoise="gavish_donoho")
+        if int(r.rank) == 0:
+            continue
+        seen += 1
+        assert r.certificate.accept and r.certificate.ratios["identity"] < 0.25
+        U, sig, Vh = np.linalg.svd(X, full_matrices=False)
+        kappa = _gd_weight_condition(sig[None, :], m, n)[0]
+        mode = np.outer(U[:, 0], Vh[0])
+        w1 = float(np.asarray(r.weights)[0])
+
+        def cert(F):
+            return _certify_polar(X, F, r.V, r.s, r.weights, weight_condition=kappa)
+        assert cert(r.factor + 64 * np.finfo(float).eps * w1 * mode).accept
+        assert not cert(r.factor + 1e-9 * w1 * mode).accept
+        assert not cert(r.factor - 2.0 * w1 * mode).accept
+        u = rng.standard_normal(m) + (1j * rng.standard_normal(m) if cplx else 0)
+        v = rng.standard_normal(n)
+        assert not cert(r.factor + 1e-8 * np.outer(u / np.linalg.norm(u), v / np.linalg.norm(v))).accept
+    assert seen >= 2
+
+
 def test_polar_equivariance_laws():
     rng = np.random.default_rng(5)
     X = rng.standard_normal((20, 12)) + 1j * rng.standard_normal((20, 12))
@@ -319,6 +353,7 @@ def test_hermitian_dilation_dense_spectrum_is_plus_minus_sigma():
 
 
 def test_hermitian_dilation_operator_object_feeds_probe():
+    pytest.importorskip("scipy")
     from scipy.sparse.linalg import aslinearoperator
     rng = np.random.default_rng(31)
     X = rng.standard_normal((60, 40))
@@ -351,6 +386,7 @@ def test_procrustes_recovers_rotation_scale_and_is_equivariant():
 
 
 def test_subspace_angles_match_scipy_and_resolve_tiny_angles():
+    pytest.importorskip("scipy")
     from scipy.linalg import subspace_angles as sp_angles
     rng = np.random.default_rng(41)
     A, B = rng.standard_normal((20, 4)), rng.standard_normal((20, 6))
