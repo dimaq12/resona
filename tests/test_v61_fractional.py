@@ -242,3 +242,39 @@ def test_every_parameter_is_essential(sys60):
          "rtol": d(fp(A, 0.3, v, rtol=1e-6), fp(A, 0.3, v, rtol=1e-10)),
          "certify": d(fp(A, 0.3, v, certify=True), fp(A, 0.3, v, certify=False))}
     assert all(W.values()), W
+
+
+@pytest.mark.parametrize("dev", ["cpu", "cuda"])
+def test_torch_complex_hermitian_callable_block(dev):
+    torch = pytest.importorskip("torch")
+    if dev == "cuda" and not torch.cuda.is_available():
+        pytest.skip("no CUDA device")
+    rng = np.random.default_rng(21)
+    n = 24
+    Q, _ = np.linalg.qr(rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n)))
+    lam = np.linspace(0.3, 5.0, n)
+    A = (Q * lam) @ Q.conj().T
+    A = 0.5 * (A + A.conj().T)
+    V = rng.standard_normal((n, 2)) + 1j * rng.standard_normal((n, 2))
+    At = torch.tensor(A, dtype=torch.complex128, device=dev)
+    Vt = torch.tensor(V, dtype=torch.complex128, device=dev)
+    r = op.fractional_power(lambda u: At @ u, 0.5, Vt, rtol=1e-8)
+    ref = Q @ ((lam ** 0.5)[:, None] * (Q.conj().T @ V))
+    assert isinstance(r.y, torch.Tensor) and r.y.device.type == dev and tuple(r.y.shape) == (n, 2)
+    assert r.accept and rel(r.y.cpu().numpy(), ref) < 1e-7
+
+
+@pytest.mark.parametrize("dev", ["cpu", "cuda"])
+def test_torch_dense_nonhermitian_on_device(dev):
+    torch = pytest.importorskip("torch")
+    if dev == "cuda" and not torch.cuda.is_available():
+        pytest.skip("no CUDA device")
+    rng = np.random.default_rng(22)
+    n = 20
+    T = np.triu(rng.standard_normal((n, n)), 1) * 0.1 + np.diag(np.linspace(1.0, 3.0, n))
+    v = rng.standard_normal(n)
+    w, V = np.linalg.eig(T)
+    ref = (V @ (w ** 0.5 * np.linalg.solve(V, v))).real
+    r = op.fractional_power(torch.tensor(T, device=dev), 0.5, torch.tensor(v, device=dev), rtol=1e-8)
+    assert isinstance(r.y, torch.Tensor) and r.y.device.type == dev
+    assert rel(np.real(r.y.cpu().numpy()), ref) < 1e-7

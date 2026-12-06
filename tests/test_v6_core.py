@@ -357,6 +357,7 @@ def test_polar_shim_matches_5_2_1_defaults():
     assert translate("flow.shock_time", None)[0] == "free.shock_time"
 
 
+@pytest.mark.filterwarnings("ignore:.*is deprecated since resona 6.0.0:DeprecationWarning")
 def test_shims_agree_with_the_translated_6_0_calls():
     """Lens law: old_call(args) == new_call(Δ_F(args)) for the migrations implemented in core 6.0."""
     from resona._legacy._functor import call_translated
@@ -379,6 +380,7 @@ def test_shims_agree_with_the_translated_6_0_calls():
     assert resona.free.caustic_time(meas).t_c == pytest.approx(1.0, rel=1e-12)
 
 
+@pytest.mark.filterwarnings("ignore:rie_clean. N = .*asymptotic:RuntimeWarning")
 def test_clean_covariance_guards():
     lam = np.linspace(0.5, 2.0, 10)
     with pytest.raises(E.ModeNotSupported):

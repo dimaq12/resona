@@ -130,6 +130,7 @@ def test_zoom_sparse_window_machine_nodes():
         assert np.min(np.abs(big - target)) < 1e-9   # isolated: machine-grade
 
 
+@pytest.mark.filterwarnings("ignore:rie_clean. N = .*asymptotic:RuntimeWarning")
 def test_polish_guards():
     import pytest as _pt
     N = 200

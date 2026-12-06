@@ -110,7 +110,8 @@ class BlockCausticResult:
                       (≈ 1/2 fold, ≈ 1/3 cusp), or None
     ``sigma_bar2``    σ̄² (Op²); t_c / sigma_bar2 is the multiplier of S at closing
     ``scale``         spectral scale max λ − min λ (Op)
-    ``residual``      residual of the cusp system at the returned (t_c, x_star)
+    ``residual``      residual of the cusp system at the returned (t_c, x_star); for a band edge
+                      reaching an atom of a noiseless block, the residual of the fold system
                       (0 on the scalar route, where t_c is the exact Biane value)
     """
 

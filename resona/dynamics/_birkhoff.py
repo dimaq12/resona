@@ -97,16 +97,22 @@ def birkhoff_probe(trajectory, *, max_period=None, rtol=None) -> BirkhoffResult:
     needs at least 256 samples.
 
     For each feature the weighted Birkhoff averages of the first and the
-    second half of the series are compared; ``drift_rel`` is their largest
-    difference divided by the feature's standard deviation.  With
-    ``rtol_effective = max(rtol, 16·eps·max|x|/std)`` (the resolution the data
-    themselves carry):
+    second half of the series are compared: drift_i is their difference
+    divided by the feature's standard deviation, and each feature carries its
+    own resolution rtol_i = max(rtol, 16·eps·max|x_i|/std_i) (the precision the
+    data themselves allow).  A feature with rtol_i ≥ 1e-3 cannot separate the
+    bands and is left out of the decision (a nearly constant observable does
+    not blind the others).  Over the remaining features
 
-        drift_rel ≤ rtol_effective     regular: 'periodic' if an exact recurrence
-                                       x_{t+p} = x_t (to rtol_effective·std) with
+        some drift_i ≥ √rtol_i         'chaotic'
+        every drift_i ≤ rtol_i         regular: 'periodic' if an exact recurrence
+                                       x_{t+p} = x_t (to rtol_i·std_i) with
                                        p ≤ max_period exists, else 'quasi_periodic'
-        drift_rel ≥ √rtol_effective    'chaotic'
-        in between                     'undetermined'
+        otherwise, or no feature left  'undetermined'
+
+    ``drift_rel`` is the largest drift_i and ``rtol_effective`` the largest
+    rtol_i over the features in the decision (over all non-constant
+    features when none is left).
 
     A series with zero spread is 'constant'.  ``rtol`` defaults to 1e-8,
     ``max_period`` to n_times // 8.  ``rotation_number`` is the dominant
@@ -161,22 +167,31 @@ def birkhoff_probe(trajectory, *, max_period=None, rtol=None) -> BirkhoffResult:
         return BirkhoffResult(orbit_class="constant", drift_rel=0.0, period=1, rotation_number=None,
                               average=avg, half_averages=(a, b), scale=sd, rtol_effective=rtol,
                               T_min=T_MIN, n_times=T)
-    drift_rel = float(np.max(np.abs(a - b)[live] / sd[live]))
-    floor = float(np.max(16 * _EPS * amax[live] / sd[live]))
-    rtol_eff = max(rtol, floor)
-    tol = np.where(live, rtol_eff * sd, 16 * _EPS * amax)
+    # every feature carries its own precision floor 16·eps·max|x_i|/std_i: a nearly
+    # constant observable cannot resolve the bands, but it must not blind the others
+    with np.errstate(divide="ignore", invalid="ignore"):
+        drift = np.where(live, np.abs(a - b) / np.where(live, sd, 1.0), 0.0)
+        floor = np.where(live, 16 * _EPS * amax / np.where(live, sd, 1.0), np.inf)
+    resolved = live & (floor < _PRECISION_CEILING)
+    rtol_i = np.maximum(rtol, floor)
+    tol = np.where(live, rtol_i * sd, 16 * _EPS * amax)
     period = _find_period(x, mp, tol)
-    if floor >= _PRECISION_CEILING:
+    if not np.any(resolved):
+        drift_rel = float(np.max(drift[live]))
+        rtol_eff = max(rtol, float(np.max(floor[live])))
         cls = "undetermined"
-    elif drift_rel <= rtol_eff:
-        cls = "periodic" if period is not None else "quasi_periodic"
-    elif drift_rel >= math.sqrt(rtol_eff):
-        cls = "chaotic"
     else:
-        cls = "undetermined"
+        drift_rel = float(np.max(drift[resolved]))
+        rtol_eff = float(np.max(rtol_i[resolved]))
+        if np.any(drift[resolved] >= np.sqrt(rtol_i[resolved])):
+            cls = "chaotic"
+        elif np.all(drift[resolved] <= rtol_i[resolved]):
+            cls = "periodic" if period is not None else "quasi_periodic"
+        else:
+            cls = "undetermined"
     rot = None
     if cls in ("periodic", "quasi_periodic"):
-        i = int(np.argmax(np.where(live, sd, -1.0)))
+        i = int(np.argmax(np.where(resolved, sd, -1.0)))
         y = x[i] - x[i].mean()
         rot = _rotation_number(y if cplx else y.real, cplx)
     return BirkhoffResult(orbit_class=cls, drift_rel=drift_rel, period=period, rotation_number=rot,

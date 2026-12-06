@@ -196,6 +196,8 @@ def test_direct_preserve_trace_auto():
     assert r2.preserve_trace_applied is False
 
 
+@pytest.mark.filterwarnings("ignore:.*is deprecated since resona 6.0.0:DeprecationWarning")
+@pytest.mark.filterwarnings("ignore:rie_clean. N = .*asymptotic:RuntimeWarning")
 def test_lens_law_with_rie_clean():
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)

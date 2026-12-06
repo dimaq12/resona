@@ -20,7 +20,12 @@ The default interval is read from two restarted-Lanczos runs (smallest and
 largest eigenpair, ``_core._krylov.eigsh``) widened by their residual norms
 and by 10⁻³ of the width.  With ``certify=True`` the norm ‖T_K(X)v‖ is compared
 with ‖v‖ after the loop: |T_K| ≤ 1 on [−1, 1], so a growth beyond 1 + √ε means
-the spectrum leaves the interval and the call raises ``DomainError``.
+the spectrum leaves the interval and the call raises ``DomainError``.  With
+K = 0 the loop would never apply A, so certify then spends one matvec on X·v.
+
+A spectrum record (``operator.probe``) carries interior Gauss nodes; their hull
+is used as is only when its Krylov certificate excludes a hidden edge
+eigenvalue, otherwise the edges are bounded by the Lanczos runs above.
 """
 from __future__ import annotations
 
@@ -52,17 +57,21 @@ class ChebyshevCert:
                                error relative to max_{[a,b]}|e^{sλ}|·‖v‖ (recomputable from
                                ``bessel_scaled(w, Kmax)``)
     ``rounding_bound``         2(K+1)·√n·ε·Σ 2|g_k|: the floor no ``rtol`` can go below
-    ``error_bound``            tail_bound + rounding_bound (same relative scale)
+    ``error_bound``            tail_bound + rounding_bound (same relative scale); with K = 0 the
+                               tail part is at least the measured linear term |s|·r·‖Xv‖/‖v‖
     ``spectral_interval``      the interval (a, b) used
-    ``interval_ok``            ‖T_K(X)v‖ ≤ (1 + √ε)‖v‖ after the loop (None with certify=False)
+    ``interval_ok``            ‖T_K(X)v‖ ≤ (1 + √ε)‖v‖ after the loop, ‖X·v‖ for K = 0 (None with
+                               certify=False)
     ``interval_ratio``         the measured ‖T_K(X)v‖ / ‖v‖ (None with certify=False)
     ``inner_products``         inner products inside the recurrence (always 0)
     ``final_norms``            reductions after the loop: 2 with certify (‖v‖, ‖T_K v‖), else 0
     ``setup_inner_products``   inner products spent before the loop: the self-adjointness
                                probe of a matrix-free operator (2) and, when the interval
                                is computed, the Lanczos runs (counted as 2 per matvec)
-    ``matvecs``                operator applications inside the recurrence (= K)
-    ``setup_matvecs``          operator applications before the loop (probe + interval)
+    ``matvecs``                operator applications inside the recurrence (= K; 1 for K = 0 with
+                               certify, the check of X·v)
+    ``setup_matvecs``          operator applications before the loop (probe + interval; a spectrum
+                               record without a certified hull adds the Lanczos edge runs)
     ``airy_K``                 Debye–Airy estimate |w| + 2^{-1/3}(1.5 ln(1/rtol))^{2/3}|w|^{1/3}
                                of K (diagnostic)
     ``z``                      |w| = |s|·r, the dimensionless size of the exponent
@@ -234,18 +243,26 @@ def _dense_defect(A):
     return float(np.linalg.norm(A - A.conj().T)) / nA
 
 
-def _adjoint_probe(mv, N, like=None, seed=20261206):
+def _adjoint_probe(mv, N, like=None, seed=20261206, cplx=False):
     """Relative defect |⟨y, Ax⟩ − ⟨Ay, x⟩| / (‖Ax‖‖y‖ + ‖Ay‖‖x‖) with two random
-    vectors (complex when the operator maps to C^N).  Two matvecs, two inner products."""
+    vectors.  With ``cplx=True`` (a complex operand) the probes are complex
+    Gaussians x + iy on C^N, so a map that is only R-linear (z ↦ z̄) is caught;
+    real probes are also promoted to complex when the operator refuses them.
+    Two matvecs, two inner products."""
     rng = np.random.default_rng(seed)
     x = rng.standard_normal(N)
     y = rng.standard_normal(N)
+    if cplx:
+        x = x + 1j * rng.standard_normal(N)
+        y = y + 1j * rng.standard_normal(N)
     xp = None if like is None else _xp(like)
     if xp is not None:
         x, y = xp.asarray(x, like=like), xp.asarray(y, like=like)
     try:
         Ax, Ay = mv(x), mv(y)
     except Exception:                          # an operator that refuses real vectors
+        if cplx:
+            raise
         x = x * (1.0 + 0j) if xp is None else xp.as_complex(x)
         y = y * (1.0 + 0j) if xp is None else xp.as_complex(y)
         Ax, Ay = mv(x), mv(y)
@@ -318,23 +335,46 @@ def default_spectral_interval(matvec, N: int, like=None, tol: float = 1e-8):
     return lo - pad, hi + pad, mv.n
 
 
+def _record_interval(si):
+    """(a, b, enclosing) from a spectrum record carrying ``nodes``.
+
+    The nodes of a Lanczos read are interior Gauss nodes: Cauchy interlacing puts
+    their hull INSIDE [λ_min, λ_max], never around it.  The hull is trusted as an
+    enclosure only when the record's ``KrylovCert`` is certified without a
+    hidden-spike alert (no eigenvalue 1 % of the spread beyond the hull at miss
+    probability 10⁻³); it is then widened by the Frobenius–Paige residual and by
+    that 1 % resolution.  Otherwise ``enclosing`` is False and the caller must
+    bound the edges from the operator itself."""
+    nodes = np.asarray(si.nodes)
+    if nodes.size == 0 or np.iscomplexobj(nodes) and np.any(nodes.imag != 0):
+        raise InvalidArgument("spectral_interval: the spectrum must have real nodes")
+    lo, hi = float(np.min(nodes.real)), float(np.max(nodes.real))
+    if not (math.isfinite(lo) and math.isfinite(hi)):
+        raise NonFiniteInput("spectral_interval: the spectrum has non-finite nodes")
+    scale = max(abs(lo), abs(hi))
+    cert = getattr(si, "_krylov_cert", None)
+    enclosing = bool(cert is not None and getattr(cert, "certified", False)
+                     and not getattr(cert, "hidden_spike_alert", True))
+    err = 0.0
+    if cert is not None and getattr(cert, "residual_bound", None) is not None:
+        err = float(cert.residual_bound) * scale
+    spread = hi - lo
+    frac = 1e-2 if enclosing else 1e-3
+    pad = err + (frac * spread if spread > 1e-12 * scale else (frac * scale if scale > 0 else 1.0))
+    return lo - pad, hi + pad, enclosing
+
+
+def _is_record(si):
+    return hasattr(si, "nodes") and not isinstance(si, (tuple, list, np.ndarray))
+
+
 def _parse_interval(spectral_interval):
-    """(a, b) from a pair or from a spectrum record carrying ``nodes`` (widened by the
-    residual of its ``krylov_cert`` when present, plus 10⁻³ of the width)."""
+    """(a, b) from a pair or from a spectrum record (see ``_record_interval``; the
+    record's hull alone, without the operator-side edge bound)."""
     si = spectral_interval
-    if hasattr(si, "nodes") and not isinstance(si, (tuple, list, np.ndarray)):
-        nodes = np.asarray(si.nodes)
-        if nodes.size == 0 or np.iscomplexobj(nodes) and np.any(nodes.imag != 0):
-            raise InvalidArgument("spectral_interval: the spectrum must have real nodes")
-        lo, hi = float(np.min(nodes.real)), float(np.max(nodes.real))
-        scale = max(abs(lo), abs(hi))
-        err = 0.0
-        cert = getattr(si, "_krylov_cert", None)
-        if cert is not None and getattr(cert, "residual_bound", None) is not None:
-            err = float(cert.residual_bound) * scale
-        spread = hi - lo
-        pad = err + (1e-3 * spread if spread > 1e-12 * scale else (1e-3 * scale if scale > 0 else 1.0))
-        return lo - pad, hi + pad
+    if _is_record(si):
+        a, b, _ = _record_interval(si)
+        return a, b
     try:
         a, b = si
         a, b = float(a), float(b)
@@ -363,7 +403,8 @@ def chebyshev_propagate(A, s, v, *, spectral_interval=None, rtol=None, certify: 
                            matvec callable (dimension read from v)
     ``s``                  complex exponent (unit Op⁻¹): e^{−itA} is s = −1j·t, e^{tA} is s = t
     ``v``                  (N,) or (N, p) array; torch / CuPy arrays stay on their device
-    ``spectral_interval``  (a, b) ⊇ σ(A), a spectrum record, or None (computed by Lanczos)
+    ``spectral_interval``  (a, b) ⊇ σ(A), a spectrum record, or None (computed by Lanczos); a
+                           record whose hull is not certified is united with the Lanczos edges
     ``rtol``               truncation target relative to max_{[a,b]}|e^{sλ}|·‖v‖ (default 16·ε)
     ``certify``            check ‖T_K(X)v‖ ≤ (1 + √ε)‖v‖ after the loop and, for a matrix-free
                            operator, probe self-adjointness before it
@@ -421,7 +462,8 @@ def chebyshev_propagate(A, s, v, *, spectral_interval=None, rtol=None, certify: 
     setup_ip = 0
     like = v if xv is not None else None
     if certify and dense_defect is None:
-        d = _adjoint_probe(counter, N, like=like)
+        cplx_v = (xv.iscomplex(v) if xv is not None else np.iscomplexobj(v))
+        d = _adjoint_probe(counter, N, like=like, cplx=cplx_v)
         setup_ip += 2
         if d > 64.0 * _eps_of(v) * math.sqrt(N):
             raise DemandViolated(f"the operator is not self-adjoint: the adjoint probe "
@@ -429,6 +471,12 @@ def chebyshev_propagate(A, s, v, *, spectral_interval=None, rtol=None, certify: 
     if spectral_interval is None:
         a, b, nmv = default_spectral_interval(counter, N, like=like)
         setup_ip += 2 * nmv
+    elif _is_record(spectral_interval):
+        a, b, enclosing = _record_interval(spectral_interval)
+        if not enclosing:                      # interior Gauss nodes: bound the edges from A
+            a2, b2, nmv = default_spectral_interval(counter, N, like=like)
+            setup_ip += 2 * nmv
+            a, b = min(a, a2), max(b, b2)
     else:
         a, b = _parse_interval(spectral_interval)
     setup_mv = counter.n
@@ -458,13 +506,16 @@ def chebyshev_propagate(A, s, v, *, spectral_interval=None, rtol=None, certify: 
     t0 = v
     y = coef[0] * t0
     t1 = None
-    if K >= 1:
+    if K >= 1 or certify:
+        # with K = 0 and certify the interval still needs one look at the operator:
+        # T_0(X)v = v never touches A, so a false interval would pass unseen
         try:
             t1 = X(t0)
         except Exception:                      # a complex operator that refuses real v
             t0 = _to_complex(v)
             y = _to_complex(y)
             t1 = X(t0)
+    if K >= 1:
         y = y + (2.0 * coef[1]) * t1
         for k in range(2, K + 1):
             t2 = 2.0 * X(t1) - t0
@@ -482,7 +533,7 @@ def chebyshev_propagate(A, s, v, *, spectral_interval=None, rtol=None, certify: 
             raise NonFiniteInput("operator produced non-finite values")
     interval_ok, ratio, final_norms = None, None, 0
     if certify:
-        last = t1 if K >= 1 else t0
+        last = t1                              # T_K(X)v, and X·v when K = 0
         nv = _colnorms(v)
         nl = _colnorms(last)
         final_norms = 2
@@ -496,8 +547,11 @@ def chebyshev_propagate(A, s, v, *, spectral_interval=None, rtol=None, certify: 
                               f"‖T_K v‖/‖v‖ = {ratio:.3g} > 1 + √ε")
     gsum = float(2.0 * np.abs(g).sum())
     rounding = float(2.0 * (K + 1) * math.sqrt(N) * _eps_of(v) * gsum)
+    err_tail = float(tail)
+    if K == 0 and ratio is not None:           # the dropped linear term, measured: 2|g_1|‖Xv‖ ≤ |s|·r·‖Xv‖
+        err_tail = max(err_tail, abs(w) * ratio)
     cert = ChebyshevCert(K=int(K), tail_bound=float(tail), rounding_bound=rounding,
-                         error_bound=float(tail) + rounding, spectral_interval=(float(a), float(b)),
+                         error_bound=err_tail + rounding, spectral_interval=(float(a), float(b)),
                          interval_ok=interval_ok, interval_ratio=ratio, inner_products=0,
                          final_norms=final_norms, setup_inner_products=int(setup_ip),
                          matvecs=int(rec_mv), setup_matvecs=int(setup_mv),

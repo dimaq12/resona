@@ -29,9 +29,13 @@ class SemigroupCertificate:
     ``consistency``      [c(h), c(h/2), c(h/4)] with c(h) = ‖r(h)‖/‖L u0‖, h = t/4n, when a
                          generator L was given, else None
     ``consistency_limit`` ‖r(0)‖/‖L u0‖, the residual r(h) = (step(u0, h) − u0)/h − L u0
-                         extrapolated to h → 0 over h, h² (None without a generator)
-    ``consistent``       consistency_limit within 3 times its extrapolation uncertainty or at the
-                         rounding level of the difference quotient (None without a generator)
+                         extrapolated to h → 0 by a Neville tableau over a ladder of steps from
+                         η ≈ t downward, stopped at the rounding level (None without a generator)
+    ``consistent``       the residuals decrease strictly down the ladder and consistency_limit is
+                         within 3 times its extrapolation uncertainty, or at the rounding level of
+                         the difference quotient; checked at u0 and at the final state (None
+                         without a generator). With a generator, E_est also carries the generator
+                         error |t|·(‖r(0)‖ + 3·uncertainty)
 
     Without a generator the error is measured against the limit semigroup of
     the step itself; with one, an inconsistent step (converging to the wrong

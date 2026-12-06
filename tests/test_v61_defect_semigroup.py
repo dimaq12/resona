@@ -283,9 +283,11 @@ def test_torch_passthrough(device):
     heun = lambda u, dt: u + 0.5 * dt * (Lt @ u + Lt @ (u + dt * (Lt @ u)))  # noqa: E731
     c = semigroup_certificate(heun, torch.from_numpy(u0).to(device), 1.0, 32, nominal_order=2,
                               generator=lambda x: Lt @ x)
-    ref = semigroup_certificate(make_steps(L)["heun"][0], u0, 1.0, 32, nominal_order=2)
+    ref = semigroup_certificate(make_steps(L)["heun"][0], u0, 1.0, 32, nominal_order=2,
+                                generator=lambda x: L @ x)
     assert type(c.solution).__module__.startswith("torch") and c.solution.device.type == device
-    assert c.verdict == ref.verdict and c.E_est == pytest.approx(ref.E_est, rel=1e-8)
+    # the generator term of E_est sits at the rounding level, so it may differ in the last digits
+    assert c.verdict == ref.verdict and c.E_est == pytest.approx(ref.E_est, rel=1e-6)
     assert c.consistent
 
 

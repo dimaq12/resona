@@ -331,6 +331,7 @@ def test_schur_stable_exact_decides_at_the_last_ulp():
 
 
 # ----------------------------------------------------------------------------- the relocated verbs
+@pytest.mark.filterwarnings("ignore:.*is deprecated since resona 6.0.0:DeprecationWarning")
 def test_relocated_verbs_are_the_legacy_objects():
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)

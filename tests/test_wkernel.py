@@ -8,6 +8,9 @@ from resona import brown, cost, defect, flow, free, lift, wkernel
 from resona.cloud import _arnoldi_ritz
 from resona.spectral import grad_trace
 
+# these tests exercise the 5.x names on purpose; the deprecation itself is checked elsewhere
+pytestmark = pytest.mark.filterwarnings("ignore:.*is deprecated since resona 6.0.0:DeprecationWarning")
+
 
 def test_wkernel_vectorized_matches_callable_and_complex():
     rng = np.random.default_rng(0)

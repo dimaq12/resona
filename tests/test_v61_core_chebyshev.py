@@ -257,3 +257,26 @@ def test_laws_scale_shift_unitary_conjugate(sys120):
     ya, _ = CH.chebyshev_propagate(A, s, np.conj(vc), spectral_interval=iv)
     yb, _ = CH.chebyshev_propagate(A, np.conj(s), vc, spectral_interval=iv)
     assert rel(ya, np.conj(yb)) < 1e-12
+
+
+def test_complex_probe_keeps_complex_hermitian_callables():
+    A, Q, lam = herm(40, -1.0, 2.0, 11, cplx=True)
+    vc = np.random.default_rng(12).standard_normal(40) + 1j * np.random.default_rng(13).standard_normal(40)
+    y, c = CH.chebyshev_propagate(lambda x: A @ x, -3j, vc)
+    assert c.accept and rel(y, expm_ref(Q, lam, -3j, vc)) < 1e-11
+
+
+def test_certified_record_uses_its_hull_and_uncertified_record_reads_the_edges():
+    from resona.operator import probe
+    A, Q, lam = herm(80, -1.0, 2.0, 14)
+    v = np.random.default_rng(15).standard_normal(80)
+    full = probe(A, krylov_dim=79)
+    short = probe(A, krylov_dim=6)
+    _, cf = CH.chebyshev_propagate(A, -2j, v, spectral_interval=full)
+    ys, cs = CH.chebyshev_propagate(A, -2j, v, spectral_interval=short)
+    assert full.krylov_cert.certified and not full.krylov_cert.hidden_spike_alert
+    assert cf.setup_matvecs == 0                        # the certified hull, no edge runs
+    assert not short.krylov_cert.certified or short.krylov_cert.hidden_spike_alert
+    assert cs.setup_matvecs > 0                         # interior nodes: edges bounded from A
+    assert cs.spectral_interval[0] <= lam[0] and cs.spectral_interval[1] >= lam[-1]
+    assert rel(ys, expm_ref(Q, lam, -2j, v)) < 1e-11

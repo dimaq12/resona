@@ -29,6 +29,8 @@ _GROWTH_LIMIT = 1e8            # a run growing past this factor is called unstab
 _ROUNDOFF = 64.0               # rounding-level multiple of eps·‖U‖
 _CONSISTENCY_MARGIN = 3.0      # extrapolated residual within this multiple of its own uncertainty
 _ASYMPTOTIC = 0.5              # d1 above this fraction of ‖U_4n‖: no asymptotic regime yet
+_LADDER_DEPTH = 40             # consistency residual sampled at most down to h/2^40
+_CONSISTENCY_COLUMNS = 6       # powers η, …, η^6 eliminated at most
 
 
 def _accepts_two_args(f) -> bool:
@@ -57,30 +59,96 @@ def _propagate(step, u0, t, n, n0):
     return u, gmax
 
 
-def _consistency(step, generator, u0, h):
-    """Consistency of the step with the generator L at h, h/2, h/4.
+def _residual_limit(step, generator, u, h, up):
+    """The consistency residual r(η) = (step(u, η) − u)/η − L u, extrapolated to η → 0.
 
-    r(h) = (step(u0, h) − u0)/h − L u0 must vanish as h → 0.  Returns
-    ([c(h), c(h/2), c(h/4)], c_0, ok) with c = ‖r‖/‖L u0‖ and c_0 the relative
-    norm of the limit r(0) extrapolated over the powers h, h² (Neville
-    tableau).  The step is consistent when that limit is indistinguishable
-    from zero: within 3 times the last tableau correction, or at the rounding
-    level of the difference quotient."""
-    Lu = generator(u0)
-    nu = _norm(u0)
-    nL = _norm(Lu)
-    hs = (h, h / 2, h / 4)
-    rs = [(step(u0, hh) - u0) / hh - Lu for hh in hs]
-    den = nL if nL > 0 else max(nu, 1e-300) / hs[-1]
-    cs = [float(_norm(r) / den) for r in rs]
-    if not all(math.isfinite(c) for c in cs):
-        return cs, math.inf, False
-    T = richardson_tableau(rs, (1, 2))
-    c0 = float(_norm(T[2][2]) / den)
-    unc = float(_norm(T[2][2] - T[1][2]) / den)            # size of the last correction
-    # the difference quotient carries a rounding error ≈ eps·‖u0‖/(h·‖L u0‖)
-    level = _ROUNDOFF * _EPS * (nu / (hs[-1] * den) + 1.0)
-    return cs, c0, bool(c0 <= _CONSISTENCY_MARGIN * unc or c0 <= level)
+    Returns (cs, r0, unc, ok, nL): cs the relative norms ‖r(η)‖/‖L u‖ at
+    η = h, h/2, h/4; r0 the absolute norm of the limit r(0) and unc its
+    absolute uncertainty; ok whether the step is consistent with L at u;
+    nL = ‖L u‖.
+
+    The difference quotient carries a rounding error ≈ eps·‖u‖/η while the
+    truncation error of the extrapolation shrinks with η, so r is sampled on
+    the ladder η = 2^j·h, j = up, up − 1, … (2^up the largest power of two
+    ≤ 4n, so η starts near t) and every entry T[j][e] of its Neville tableau
+    over the powers η, η², … (at most _CONSISTENCY_COLUMNS of them) is a
+    candidate limit.  Its uncertainty is the larger of the last correction
+    ‖T[j][e] − T[j−1][e]‖ and the change ‖T[j][e] − T[j][e−1]‖ when one more
+    coarse sample enters, never below the rounding level 64·eps·(‖u‖/η_e +
+    ‖L u‖) of the finest quotient it uses; the candidate with the smallest
+    uncertainty is taken.  The ladder stops once that rounding level exceeds
+    the best uncertainty (no finer sample can improve it).  A non-finite
+    sample restarts the tableau.  The step is consistent when the residual
+    decreases strictly on the three finest samples of the chosen candidate
+    (or is at the rounding level there) and the limit is within 3 times its
+    uncertainty or at the rounding level."""
+    Lu = generator(u)
+    nu = float(_norm(u))
+    nL = float(_norm(Lu))
+    den = nL if nL > 0 else max(nu, 1e-300) / h
+    cs = []
+    an, rs, start = [], [], 0
+    best = None                                               # (unc, r0, e)
+    for e, j_pow in enumerate(range(up, -_LADDER_DEPTH - 1, -1)):
+        eta = h * 2.0 ** j_pow
+        r = (step(u, eta) - u) / eta - Lu
+        a = float(_norm(r))
+        an.append(a)
+        if j_pow <= 0 and len(cs) < 3:
+            cs.append(a / den)
+        level = _ROUNDOFF * _EPS * (nu / eta + nL)
+        rs.append(r)
+        if not math.isfinite(a):
+            if j_pow <= 0:                                    # a fine sample blew up: no limit exists
+                return (cs + [math.inf] * 3)[:3], math.inf, math.inf, False, nL
+            start = e + 1
+            continue
+        if e - start >= 2:
+            # the last two rows of the tableau over the finest samples so far
+            win = rs[max(start, e - _CONSISTENCY_COLUMNS - 1):e + 1]
+            T = richardson_tableau(win, tuple(range(1, min(_CONSISTENCY_COLUMNS, len(win) - 1) + 1)))
+            for j in range(1, len(T)):
+                est = float(_norm(T[j][-1] - T[j - 1][-1]))
+                if T[j][-2] is not None:
+                    est = max(est, float(_norm(T[j][-1] - T[j][-2])))
+                unc = max(est, level)
+                if best is None or unc < best[0]:
+                    best = (unc, float(_norm(T[j][-1])), e)
+        if j_pow <= -2 and best is not None and level >= best[0]:
+            break
+    if best is None or not math.isfinite(best[0]):
+        return cs, math.inf, math.inf, False, nL
+    unc, r0, e = best
+    level = _ROUNDOFF * _EPS * (nu / (h * 2.0 ** (up - e)) + nL)
+    tail = an[e - 2:e + 1]
+    decreasing = (tail[2] < tail[1] < tail[0]) or tail[2] <= level
+    # the residual must also shrink on the probed steps h, h/2, h/4 themselves
+    fine = [c * den for c in cs]
+    level_h = _ROUNDOFF * _EPS * (4.0 * nu / h + nL)
+    decreasing = decreasing and ((fine[2] < fine[1] < fine[0]) or max(fine[1:]) <= level_h)
+    ok = bool(decreasing and (r0 <= _CONSISTENCY_MARGIN * unc or r0 <= level))
+    return cs, r0, unc, ok, nL
+
+
+def _consistency(step, generator, states, h, up):
+    """Consistency of the step with the generator L at the given states.
+
+    Returns ([c(h), c(h/2), c(h/4)] at the first state, ‖r(0)‖/‖L u‖ at the
+    first state, ok at every state, gen) with gen = max over the states of
+    ‖r(0)‖ + 3·unc (6·unc on a consistent state, which bounds it): the size
+    of the generator defect (L_step − L)u that a step converging to its own
+    semigroup e^{t L_step} may carry per unit time."""
+    cs0, c00, ok_all, gen = None, None, True, 0.0
+    for u in states:
+        cs, r0, unc, ok, nL = _residual_limit(step, generator, u, h, up)
+        if cs0 is None:
+            den = nL if nL > 0 else max(float(_norm(u)), 1e-300) / h
+            cs0, c00 = cs, (r0 / den if math.isfinite(r0) else math.inf)
+        ok_all = ok_all and ok
+        # on a consistent state ‖r(0)‖ ≤ 3·unc, so ‖r(0)‖ + 3·unc ≤ 6·unc; the bound
+        # uses 6·unc rather than the rounding-sensitive point value ‖r(0)‖
+        gen = max(gen, 2.0 * _CONSISTENCY_MARGIN * unc if ok else r0 + _CONSISTENCY_MARGIN * unc)
+    return cs0, c00, ok_all, gen
 
 
 def semigroup_certificate(step, u0, t, n_steps, *, nominal_order=1, rtol=None, safety=2.0,
@@ -102,17 +170,23 @@ def semigroup_certificate(step, u0, t, n_steps, *, nominal_order=1, rtol=None, s
         'pre_asymptotic'  otherwise (an observed order off the nominal one, or
                           coarse and fine runs differing by half the solution)
         'inconsistent'    (with ``generator``) an accepted run whose consistency
-                          residual r(h) = (step(u0, h) − u0)/h − L u0, sampled at
-                          h = t/4n, t/8n, t/16n and extrapolated to h → 0, does
-                          not vanish (‖r(0)‖ above 3 times its extrapolation
-                          uncertainty): the step converges, but not to e^{tL}
+                          residual r(h) = (step(u, h) − u)/h − L u, at u = u0 and
+                          u = U_4n, does not vanish as h → 0: its extrapolated
+                          limit ‖r(0)‖ exceeds 3 times its uncertainty, or ‖r‖
+                          fails to decrease strictly on h = t/4n, t/8n, t/16n
+                          (above the rounding level): the step converges, but
+                          not to e^{tL}
 
     ``E_est = max(safety·d2/(2^p − 1), 64·eps·‖U_4n‖·√(4n))`` estimates
     ‖U_4n − u(t)‖ and is returned only for an accepted run (for 'roundoff' the
     rounding level, at least safety·max(d1, d2)); every other verdict gives
-    inf.  Without a generator
-    u(t) is the limit of the step itself.  ``rtol`` defaults to 0.1,
-    ``safety ≥ 1``.  ``solution`` is U_4n.
+    inf.  Without a generator u(t) is the limit of the step itself.  With a
+    generator u(t) = e^{tL} u0 and E_est also carries the generator term
+    |t|·(‖r(0)‖ + 3·unc)·max(1, growth), bounded by 6·unc per state (unc the
+    extrapolation uncertainty of r(0), maximised over u0 and U_4n): the
+    distance between the step's own limit and e^{tL} u0 that the consistency
+    test cannot rule out.  ``rtol`` defaults to 0.1, ``safety ≥ 1``.
+    ``solution`` is U_4n.
 
     Errors: InvalidArgument (n_steps < 1, nominal_order < 1, t ≤ 0, rtol
     outside (0, 1), safety < 1, step not callable with (u, dt)), ShapeError
@@ -174,15 +248,21 @@ def semigroup_certificate(step, u0, t, n_steps, *, nominal_order=1, rtol=None, s
         verdict = "accept"
     else:
         verdict = "pre_asymptotic"
-    cons, cons0, cons_ok = None, None, None
+    cons, cons0, cons_ok, E_gen = None, None, None, 0.0
     if generator is not None:
-        cons, cons0, cons_ok = _consistency(step, generator, u0, t / (4 * n))
+        states = (u0, U4) if math.isfinite(growth) else (u0,)
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            cons, cons0, cons_ok, gen = _consistency(step, generator, states, t / (4 * n),
+                                                      (4 * n).bit_length() - 1)
+        # a step converging to e^{t L_step} misses e^{tL} u0 by about
+        # ∫ e^{(t-s) L_step} (L_step − L) e^{sL} u0 ds, estimated by |t|·gen·growth
+        E_gen = abs(t) * gen * max(1.0, float(growth)) if cons_ok else math.inf
         if not cons_ok and verdict in ("accept", "roundoff"):
             verdict = "inconsistent"
     if verdict == "accept":
-        E = max(safety * d2 / (2.0 ** p - 1.0), roundoff_level)
+        E = max(safety * d2 / (2.0 ** p - 1.0), roundoff_level) + E_gen
     elif verdict == "roundoff":
-        E = max(roundoff_level, safety * max(d1, d2))
+        E = max(roundoff_level, safety * max(d1, d2)) + E_gen
     else:
         E = math.inf
     return SemigroupCertificate(solution=U4, E_est=float(E), verdict=verdict,

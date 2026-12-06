@@ -29,6 +29,8 @@ from ._records import DuhamelCertificate, DuhamelGradResult
 __all__ = ["duhamel_grad"]
 
 _DIR_TOL = 1e-6          # directional-check acceptance
+_FD_MARGIN = 3.0         # a discrepancy within this multiple of the difference's own error passes
+_EPS = float(np.finfo(float).eps)
 
 
 class _Store:
@@ -144,10 +146,17 @@ def duhamel_grad(step, vjp_step, u0, cotangent, t, n_steps, *, theta, richardson
     ⌈√n⌉-th state and replays segments (at most 2⌈√n⌉+1 vectors at once, one
     extra forward pass), with a bitwise-identical gradient.
 
-    ``certify=True`` compares ⟨g, r⟩ with the central difference of L along
-    one random unit direction r (two extra forward passes):
-    ``certificate.dir_check`` = |⟨g, r⟩ − FD| / max(|FD|, ‖g‖) and
-    ``certificate.accept`` = dir_check ≤ 1e-6.  It catches a wrong vjp_step.
+    ``certify=True`` compares Re⟨g, r⟩ with the central difference FD of L
+    along one random unit direction r (complex when θ is complex; four extra
+    forward passes, at steps h and 2h): ``certificate.dir_check`` =
+    |Re⟨g, r⟩ − FD| / max(|FD|, ‖g‖, 3·err/1e-6) and ``certificate.accept`` =
+    dir_check ≤ 1e-6, where err = |FD(h) − FD(2h)|/3 + eps·Σ|L|/h is the
+    error of the difference itself.  The err term only matters near a
+    stationary point (g ≈ 0, FD at its truncation level), where it keeps an
+    exact gradient from being rejected.  It catches a wrong vjp_step.
+
+    A complex ``theta`` is a point of R^{2p}: ``vjp_step`` then returns the
+    complex J_θᴴ w and the gradient satisfies dL = Re⟨grad, dθ⟩.
 
     Errors: InvalidArgument (n_steps < 1, t ≤ 0, richardson_levels < 0,
     nominal_order < 1, unknown memory, non-callable or wrong-arity callables),
@@ -193,15 +202,28 @@ def duhamel_grad(step, vjp_step, u0, cotangent, t, n_steps, *, theta, richardson
         raise NonFiniteInput("duhamel_grad: the backward sweep produced a non-finite gradient")
     dir_check = accept = None
     if certify:
-        th = np.asarray(_host(theta), dtype=float)
-        r = np.random.default_rng(20261206).standard_normal(th.shape)
+        th = np.asarray(_host(theta))
+        rng = np.random.default_rng(20261206)
+        if np.iscomplexobj(th):                       # θ ∈ C^p is R^{2p}: a complex direction
+            r = rng.standard_normal(th.shape) + 1j * rng.standard_normal(th.shape)
+        else:
+            th = th.astype(float)
+            r = rng.standard_normal(th.shape)
         r /= max(float(np.linalg.norm(r)), 1e-300)
         h = 1e-5 * max(1.0, float(np.linalg.norm(th)))
-        tp, tm = _put(th + h * r, theta), _put(th - h * r, theta)
-        fd = (_loss(step, u0, cotangent, n, tp, t) - _loss(step, u0, cotangent, n, tm, t)) / (2 * h)
-        gh = np.real(np.asarray(_host(g)))
-        gr = float(np.dot(np.ravel(gh), np.ravel(r)))
-        dir_check = abs(gr - fd) / max(abs(fd), float(np.linalg.norm(gh)), 1e-300)
+
+        def loss_at(s):
+            return _loss(step, u0, cotangent, n, _put(th + s * r, theta), t)
+        lp, lm, lp2, lm2 = loss_at(h), loss_at(-h), loss_at(2 * h), loss_at(-2 * h)
+        fd = (lp - lm) / (2 * h)
+        fd2 = (lp2 - lm2) / (4 * h)
+        # the central difference's own error: truncation ≈ |fd − fd2|/3 (h² term), rounding
+        # ≈ eps·|L|/h; a discrepancy within 3 times that cannot be resolved by the check
+        fd_err = abs(fd - fd2) / 3.0 + _EPS * (abs(lp) + abs(lm) + abs(lp2) + abs(lm2)) / h
+        gh = np.asarray(_host(g))
+        gr = float(np.real(np.vdot(np.ravel(gh), np.ravel(r))))          # Re⟨g, r⟩
+        dir_check = abs(gr - fd) / max(abs(fd), float(np.linalg.norm(gh)), _FD_MARGIN * fd_err / _DIR_TOL,
+                                       1e-300)
         accept = bool(dir_check <= _DIR_TOL)
     orders, defects, converged = (), (), None
     grad = g

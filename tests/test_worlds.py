@@ -5,6 +5,9 @@ import pytest
 from resona.cloud import cloud
 from resona import thermal
 
+# these tests exercise the 5.x names on purpose; the deprecation itself is checked elsewhere
+pytestmark = pytest.mark.filterwarnings("ignore:.*is deprecated since resona 6.0.0:DeprecationWarning")
+
 
 def test_cloud_markov_chain():
     # a reversible-ish random walk: top eigenvalue 1, gap = mixing rate

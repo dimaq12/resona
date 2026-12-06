@@ -66,6 +66,7 @@ def test_joint_diag_stack_and_sequence_agree():
     assert np.allclose(U1, U2) and np.allclose(D1, D2)
 
 
+@pytest.mark.filterwarnings("ignore:joint_diag stopped at max_iter:RuntimeWarning")
 @pytest.mark.parametrize("unitary", [False, True])
 @pytest.mark.parametrize("n", [6, 7])
 def test_joint_diag_monotone_and_stationary_on_noisy_family(unitary, n):

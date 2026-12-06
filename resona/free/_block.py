@@ -700,6 +700,14 @@ def block_caustic(A_blocks, variance_profile, *, t=None, t_max=None, cusp_rtol=N
     closes).  ``cusp_rtol`` defaults to 1e-6.  The local density exponent at
     the classified edge (≈ 1/2 fold, ≈ 1/3 cusp) is reported as a diagnostic.
 
+    A block with a zero row of S (a frozen block: it gets no noise and, S being
+    symmetric, passes none on) keeps its atoms fixed.  The other blocks flow on
+    their own, and a gap also closes when an edge of their spectrum first
+    reaches a frozen atom a: then x_star = a, ``residual`` is that of the fold
+    system u + τWG(u) = x·1, (I − τWD)ψ = 0, |ψ| = 1 at x = a, and the kind up
+    to t_c is 'fold' (a square-root edge meets the atom).  When the cusp of
+    the flowing blocks falls on a frozen atom the kind is 'cusp' as usual.
+
     Laws: A → αA, S → α²S gives t_c → α²t_c; A → A + cI leaves t_c unchanged.
     Errors: a non-Hermitian block → NotHermitian; a negative or asymmetric
     profile → DomainError; bad t, t_max or cusp_rtol → InvalidArgument;
@@ -722,6 +730,8 @@ def block_caustic(A_blocks, variance_profile, *, t=None, t_max=None, cusp_rtol=N
         return BlockCausticResult(math.inf, "beyond_horizon", t=t, **base)
     S_unit = S / sbar2
     uniform = bool(np.all(S == S.flat[0]))
+    frozen = _frozen_blocks(S)
+    atom = None
     if uniform:
         tc = float(_caustic.caustic_time_exact(lam_u, w_u, cand))
         j, u_star = _scalar_cusp(lam_u, w_u, cand)
@@ -733,6 +743,8 @@ def block_caustic(A_blocks, variance_profile, *, t=None, t_max=None, cusp_rtol=N
         G0 = float(L.derivs(np.array([uh]), 0)[0][0])
         y_c = np.array([uh, 1.0, tau_c, uh + tau_c * G0])
         resid = float(np.max(np.abs(L.system(y_c, cusp=True)[0])))
+    elif frozen.any():
+        tc, L, y_c, resid, atom = _caustic_with_frozen(nodes, weights, wts, S_unit, frozen, t_max)
     else:
         tc, L, y_c, resid = _general_caustic(nodes, weights, wts, S_unit, lam_u, cand, t_max)
     if not math.isfinite(tc):
@@ -742,10 +754,14 @@ def block_caustic(A_blocks, variance_profile, *, t=None, t_max=None, cusp_rtol=N
     tq = tc if t is None else t
     b = L.b
     x_star = float(L.c + L.delta * y_c[2 * b + 1]) if y_c is not None else None
+    if atom is not None:
+        x_star = atom[0]
     base.update(residual=resid, x_star=x_star)
     if tq > tc * (1 + cusp_rtol):
         return BlockCausticResult(tc, "gapless", t=tq, gap_width=0.0, **base)
     tq2 = min(tq, tc * (1 - cusp_rtol))
+    if atom is not None and atom[1] == "collision":
+        return _collision_result(L, y_c, atom[0], tc, tq, tq2, scale, base)
     edges_loc = _edge_from_cusp(L, y_c, tq2 / L.delta ** 2) if y_c is not None else None
     if edges_loc is None:
         gw, edges = None, None
@@ -881,23 +897,159 @@ def _general_caustic(nodes, weights, wts, S_unit, lam_u, cand, t_max):
     return best
 
 
+def _frozen_blocks(S):
+    """Blocks with a zero row of the (symmetric) profile: they receive no noise and,
+    by symmetry, pass none on, so their atoms stay fixed for all t."""
+    return np.array([not np.any(S[k] != 0) for k in range(S.shape[0])], bool)
+
+
+def _obstacles(nodes, frozen, lam_a):
+    """Distinct atoms of the frozen blocks that do not coincide with an active atom."""
+    fz = np.concatenate([nodes[k] for k in range(len(nodes)) if frozen[k]])
+    allx = np.concatenate([fz, lam_a])
+    tol = 1e-12 * (float(np.abs(allx).max()) or 1.0)
+    fz = np.unique(fz)
+    keep = np.concatenate([[True], np.diff(fz) > tol]) if fz.size else np.zeros(0, bool)
+    fz = fz[keep]
+    if lam_a.size:
+        near = np.min(np.abs(fz[:, None] - lam_a[None, :]), axis=1) <= tol
+        fz = fz[~near]
+    return fz
+
+
+def _atom_frame(lam_a, a):
+    """Local frame (c, δ, x̂) of the active problem in which the fixed atom a sits at x̂:
+    the active gap around a, or the interval from the nearest active atom to a."""
+    if lam_a[0] < a < lam_a[-1]:
+        r = int(np.searchsorted(lam_a, a))
+        lo, hi = float(lam_a[r - 1]), float(lam_a[r])
+        c, d = 0.5 * (lo + hi), hi - lo
+        return c, d, (a - c) / d
+    end = float(lam_a[-1]) if a > lam_a[-1] else float(lam_a[0])
+    c, d = 0.5 * (end + a), abs(a - end)
+    return c, d, (a - c) / d
+
+
+def _caustic_with_frozen(nodes, weights, wts, S_unit, frozen, t_max):
+    """First closing when some blocks are frozen (zero rows of S).
+
+    The frozen blocks decouple: the active blocks flow on their own (u_k + τ Σ_l W_kl
+    G_l(u_l) = x over active k, l only, with the global weights w_l) and the frozen atoms
+    stay where they are.  A gap of the whole spectrum then closes either at the top of
+    an active gap's edge curve, or when an edge of the active spectrum first reaches a
+    frozen atom a: the first-entry time t*(a) of the real branch at x = a (a fold of the
+    active problem).  Returns (t_c, L, y, residual, atom) with atom = None (active cusp
+    away from the frozen atoms), (a, 'cusp') (the active cusp sits on a) or
+    (a, 'collision') (a fold edge reaches a first; y is that fold point and residual
+    the residual of the fold system)."""
+    act = ~frozen
+    na = [nodes[k] for k in range(len(nodes)) if act[k]]
+    wa = [weights[k] for k in range(len(nodes)) if act[k]]
+    wtsa = wts[act]
+    Sa = S_unit[np.ix_(act, act)]
+    lam_a, _, cand_a = _union_gaps(na, wa, wtsa)
+    best = (math.inf, None, None, float("nan"))
+    if cand_a.size:
+        best = _general_caustic(na, wa, wtsa, Sa, lam_a, cand_a, t_max)
+    tc, L, y, resid = best
+    atom = None
+    x_c = float(L.c + L.delta * y[2 * L.b + 1]) if y is not None else None
+    for a in _obstacles(nodes, frozen, lam_a):
+        a = float(a)
+        c, d, xa = _atom_frame(lam_a, a)
+        if x_c is not None and abs(x_c - a) <= 1e-9 * d:
+            if math.isfinite(tc) and (atom is None or atom[1] == "cusp"):
+                atom = (a, "cusp")                     # the active cusp sits on the frozen atom
+            continue
+        La = _Local(na, wa, wtsa, Sa, c, d)
+        tau, ya = _fold_at(La, xa)
+        if ya is None or not math.isfinite(tau):
+            continue
+        ta = tau * d * d
+        if ta < tc:
+            R, _ = La.system(ya)
+            tc, L, y, resid = ta, La, ya, float(np.max(np.abs(R)))
+            atom = (a, "collision")
+    return tc, L, y, resid, atom
+
+
+def _edge_from_fold(L, y_f, tau_q):
+    """The edge of the active spectrum at τ_q < τ(y_f): trace the fold curve from the
+    fold point y_f downward in τ and pin τ = τ_q.  Returns x̂ of the edge or None."""
+    b = L.b
+    _, J = L.system(y_f)
+    tan = _null(J)
+    if abs(tan[2 * b]) < 1e-14:
+        return None
+    if tan[2 * b] > 0:
+        tan = -tan
+
+    def stop(y0, y1, t0, t1):
+        if y1[2 * b] > tau_q:
+            return None
+        f = (y0[2 * b] - tau_q) / (y0[2 * b] - y1[2 * b])
+        return _correct(L, y0 + f * (y1 - y0), None, fix=(2 * b, tau_q))
+
+    y_e = _trace(L, y_f, tan, stop, h=1e-3)
+    return None if y_e is None else float(y_e[2 * b + 1])
+
+
+def _collision_result(L, y_f, a, tc, tq, tq2, scale, base):
+    """Classification when the closing is an active fold edge reaching the frozen atom a:
+    the edge stays a square-root edge up to the contact, so the kind is 'fold'."""
+    b = L.b
+    xa = (a - L.c) / L.delta
+    e = _edge_from_fold(L, y_f, tq2 / L.delta ** 2)
+    if e is None:
+        return BlockCausticResult(tc, "fold", t=tq, **base)
+    lo, hi = sorted((e, xa))
+    edges = (float(L.c + L.delta * lo), float(L.c + L.delta * hi))
+    gw = (hi - lo) * L.delta / scale
+    side = 1.0 if e > xa else -1.0                       # the active band lies beyond the edge
+    expo = _edge_exponent(L, e, tq2 / L.delta ** 2, side, 1.0)
+    return BlockCausticResult(tc, "fold", t=tq, gap_width=gw, edges=edges, edge_exponent=expo, **base)
+
+
 def _closing_certificate(A_blocks, variance_profile, t_c, x_star, *, delta=1e-2, n=2001):
     """Independent check of a reported closing (t_c, x_star): the density of the flowed
     spectrum, solved on the real axis by Newton's method continued in Im z, must vanish
     somewhere near x_star at t_c(1 − delta) and be positive throughout that window at
-    t_c(1 + delta).  Returns (passed, details)."""
+    t_c(1 + delta).  Frozen blocks (zero rows of the profile) are left out of the flow
+    (their atoms do not move); when x_star is one of their atoms, the closing is the
+    active spectrum reaching it, and the check is that the active density vanishes at
+    x_star at t_c(1 − delta) and is positive there at t_c(1 + delta).  Returns (passed,
+    details)."""
     nodes, weights, sizes = _parse_blocks(A_blocks)
     S = np.asarray(np.real(variance_profile), float)
     wts = sizes / sizes.sum()
     sbar2 = float(wts @ S @ wts)
-    lam_u, _, cand = _union_gaps(nodes, weights, wts)
     if not (math.isfinite(t_c) and x_star is not None and sbar2 > 0):
         return False, {}
-    hit = [r for r in cand if lam_u[r] < x_star < lam_u[r + 1]]
+    frozen = _frozen_blocks(S)
+    act = ~frozen
+    na = [nodes[k] for k in range(len(nodes)) if act[k]]
+    wa = [weights[k] for k in range(len(nodes)) if act[k]]
+    wtsa, Sa = wts[act], S[np.ix_(act, act)] / sbar2
+    lam_a, _, cand = _union_gaps(na, wa, wtsa)
+    if frozen.any():
+        obst = _obstacles(nodes, frozen, lam_a)
+        tol = 1e-12 * (float(np.abs(np.concatenate([lam_a, obst])).max()) or 1.0)
+        on = obst[np.abs(obst - x_star) <= tol] if obst.size else obst
+        if on.size:
+            c, d, xa = _atom_frame(lam_a, float(on[0]))
+            L = _Local(na, wa, wtsa, Sa, c, d)
+            tau = t_c / d ** 2
+            before = float(_density_real(L, [xa], tau * (1 - delta))[0])
+            after = float(_density_real(L, [xa], tau * (1 + delta))[0])
+            X = np.linspace(xa - 0.5, xa + 0.5, n)
+            ref = float(np.max(_density_real(L, X, tau * (1 + delta))))
+            passed = bool(ref > 0 and before <= 1e-8 * ref and after > 1e-6 * ref)
+            return passed, dict(min_before=before, min_after=after, ref=ref)
+    hit = [r for r in cand if lam_a[r] < x_star < lam_a[r + 1]]
     if not hit:
         return False, {}
     r = hit[0]
-    L = _Local(nodes, weights, wts, S / sbar2, 0.5 * (lam_u[r] + lam_u[r + 1]), float(lam_u[r + 1] - lam_u[r]))
+    L = _Local(na, wa, wtsa, Sa, 0.5 * (lam_a[r] + lam_a[r + 1]), float(lam_a[r + 1] - lam_a[r]))
     xs, tau = (x_star - L.c) / L.delta, t_c / L.delta ** 2
     half = min(0.5, 20.0 * delta * max(1.0, tau))
     X = np.linspace(max(-0.5 + 1e-9, xs - half), min(0.5 - 1e-9, xs + half), n)

@@ -227,3 +227,27 @@ def test_operand_cells_nonnormal_scales_rank_clustered_block():
     assert rb.y.shape == (n, 2) and rel(rb.y, np.linalg.solve(z * np.eye(n) - L, F)) < 1e-6
     with pytest.raises(ShapeError):                         # batched stacks: one stepper per call
         op.z_resolvent(make(1.0), z, np.ones((3, n, 2)), 0.05)
+
+
+def test_slow_but_geometric_decay_still_converges():
+    lam = np.array([0.0, -1.0])
+    r = op.z_resolvent(lambda u, dt: np.exp(dt * lam) * u, 0.05, np.ones(2), 0.1,
+                       richardson_levels=3)
+    assert np.allclose(r.y, 1.0 / (0.05 - lam), rtol=1e-9)
+    assert max(r.terms) > 1000
+
+
+@pytest.mark.parametrize("dev", ["cpu", "cuda"])
+def test_torch_block_rhs_and_complex_z_on_device(dev):
+    torch = pytest.importorskip("torch")
+    if dev == "cuda" and not torch.cuda.is_available():
+        pytest.skip("no CUDA device")
+    lam = -np.linspace(0.3, 2.0, 12)
+    Lt = torch.tensor(lam, dtype=torch.float64, device=dev)
+    rhs = torch.tensor(np.random.default_rng(3).standard_normal((12, 2)), dtype=torch.float64, device=dev)
+    z = 0.7 + 1.3j
+    r = op.z_resolvent(lambda u, dt: torch.exp(dt * Lt)[:, None] * u, z, rhs, 0.05, rtol=1e-7)
+    assert isinstance(r.y, torch.Tensor) and r.y.device.type == dev and r.y.is_complex()
+    ref = rhs.cpu().numpy() / (z - lam)[:, None]
+    assert np.linalg.norm(r.y.cpu().numpy() - ref) / np.linalg.norm(ref) < 1e-8
+    assert r.accept

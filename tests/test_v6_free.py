@@ -132,6 +132,7 @@ def test_caustic_close_atoms_within_one_ulp(gap):
     assert ulps(t, reference(lam, w)) <= 1.0
 
 
+@pytest.mark.filterwarnings("ignore:.*is deprecated since resona 6.0.0:DeprecationWarning")
 @pytest.mark.parametrize("gap", [1e-4, 1e-5, 1e-8])
 def test_legacy_caustic_keeps_the_5_2_1_close_atom_failure(gap):
     """The deprecated flow.shock_time(caustic=True) is kept bit for bit, including its

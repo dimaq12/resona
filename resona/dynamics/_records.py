@@ -80,7 +80,7 @@ class BirkhoffResult:
     """Regularity class of an observation series (``dynamics.birkhoff_probe``).
 
     ``orbit_class``      'periodic' | 'quasi_periodic' | 'chaotic' | 'undetermined' | 'constant'
-    ``drift_rel``        max over features of |WB(first half) − WB(second half)| / std: the
+    ``drift_rel``        max over the deciding features of |WB(first half) − WB(second half)| / std: the
                          disagreement of the two half-window weighted Birkhoff averages in units of
                          the series' own spread (dimensionless)
     ``period``           least p ≤ max_period with max_t |x_{t+p} − x_t| ≤ rtol_effective·std
@@ -91,13 +91,16 @@ class BirkhoffResult:
     ``average``          weighted Birkhoff average of each feature over the whole series
     ``half_averages``    (WB of the first half, WB of the second half), per feature
     ``scale``            std of each feature (the unit of ``drift_rel``)
-    ``rtol_effective``   max(rtol, 16·eps·max|x|/std): the tolerance after the data-precision floor
+    ``rtol_effective``   max over the deciding features of max(rtol, 16·eps·max|x_i|/std_i): the
+                         tolerance after each feature's own data-precision floor; features whose
+                         floor reaches 1e-3 do not take part in the decision
     ``T_min``            shortest admissible series (256 samples)
     ``n_times``          length of the series
 
     Rule: drift_rel ≤ rtol_effective → 'periodic' (a period was found) or
     'quasi_periodic'; drift_rel ≥ √rtol_effective → 'chaotic'; in between
-    'undetermined' (also whenever the precision floor exceeds 1e-3).
+    'undetermined' (also when no feature has a precision floor below 1e-3). Each feature is judged
+    with its own tolerance; any chaotic feature makes the series chaotic.
     """
 
     orbit_class: str
@@ -130,8 +133,10 @@ class DuhamelCertificate:
     ``defects``          ‖g_n − g_2n‖, ‖g_2n − g_4n‖, … (Richardson only)
     ``converged``        the first observed order is within 0.5 of nominal_order (Richardson only,
                          else None)
-    ``dir_check``        |⟨g, r⟩ − FD| / max(|FD|, ‖g‖) for one random unit direction r and the
-                         central difference FD of the loss (certify only, else None)
+    ``dir_check``        |Re⟨g, r⟩ − FD| / max(|FD|, ‖g‖, 3·err/1e-6) for one random unit direction r,
+                         the central difference FD of the loss and its own error estimate err
+                         (from a second difference at 2h), so an exact zero gradient passes
+                         (certify only, 4 extra forward passes, else None)
     ``accept``           dir_check ≤ 1e-6 (certify only, else None)
     """
 
