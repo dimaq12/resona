@@ -7,7 +7,7 @@ import numpy as np
 
 from .._core._backend import _host, _put, _xp, _iscomplex, _dtype_of, _astype
 from .._core._cgs2 import cgs2
-from .._core._freivalds import (FREIVALDS_K, FREIVALDS_SEED, U_RO, FreivaldsCertificate, freivalds,
+from .._core._freivalds import (FREIVALDS_K, FREIVALDS_SEED, FreivaldsCertificate, unit_roundoff, freivalds,
                                 freivalds_identity)
 from .._core._shrink import _mp_fit, shrink_weights
 from .._core.errors import (InvalidArgument, NonFiniteInput, OperatorAccessError, ShapeError,
@@ -32,8 +32,9 @@ def _is_real_scalar(x):
 def _as_matrix_stack(X, name):
     """X as a floating array (..., m, n) of its own namespace; refuses callables,
     vectors, non-numeric data and non-finite entries."""
-    if callable(X) and not hasattr(X, "shape"):
-        raise OperatorAccessError(f"{name} needs an explicit array (..., m, n), not a callable")
+    if (callable(X) and not hasattr(X, "shape")) or (hasattr(X, "matvec") and not hasattr(X, "__array__")):
+        raise OperatorAccessError(f"{name} needs an explicit array (..., m, n), not a callable or "
+                                  "matrix-free operator")
     X = X if _xp(X) is not None else np.asarray(X)
     dt = _dtype_of(X)
     if dt == object or not (np.issubdtype(dt, np.number) or dt == np.bool_):
@@ -71,13 +72,6 @@ def _cat1(parts):
     return (mod.concatenate if _xp(parts[0]) is None else getattr(mod, "cat", None) or mod.concat)(parts, 1)
 
 
-def _dtype_slack(*arrays):
-    """Unit roundoff of the working precision relative to float64 (the rounding
-    bounds of the core verifier are stated for float64)."""
-    dt = np.result_type(*[np.asarray(a).real.dtype for a in arrays], np.float32)
-    return float(np.finfo(dt).eps) / float(np.finfo(np.float64).eps)
-
-
 def _merge_certificates(certs, k=FREIVALDS_K, seed=FREIVALDS_SEED):
     """One verdict for a batch: accept iff every member accepts; worst ratio per check."""
     ratios = {}
@@ -102,12 +96,11 @@ def _certify_polar(X, factor, V, s, weights=None, *, k=FREIVALDS_K, seed=FREIVAL
     weight is one and the witness spans the row space); the checks are
     s ≥ −τ, VᴴV = I and X̂(V r) = Û(V(s ∘ r)) on k Gaussian probes."""
     X, factor, V, s = (np.asarray(_host(a)) for a in (X, factor, V, s))
-    slack = _dtype_slack(X, factor, V)
     if weights is not None:
         w = np.asarray(_host(weights), dtype=np.float64)
         if not (np.all(w == 1.0) and V.shape[1] == min(X.shape)):
             X = ((X @ V) * w.astype(X.real.dtype)) @ V.conj().T
-    return freivalds(X, factor, V, s, k=k, seed=seed, slack=slack)
+    return freivalds(X, factor, V, s, k=k, seed=seed)
 
 
 def _polar_args(denoise, solver, rank, power_iterations, rtol):
@@ -433,10 +426,10 @@ def _certify_joint_diag(H, U, d, off_claimed, tol, *, k=FREIVALDS_K, seed=FREIVA
     UH = U.conj().T
     scale = max(float(np.max(np.abs(d))) if d.size else 0.0, float(np.max(np.abs(H))), 1e-300)
     eps = float(np.finfo(np.result_type(U.real.dtype, np.float32)).eps)
-    slack = _dtype_slack(U)
+    u = unit_roundoff(U)
     orth = freivalds_identity(lambda r: UH @ (U @ r), lambda r: r, n, inner=n,
                               lhs_bound=lambda ar: aU.T @ (aU @ ar), rhs_bound=lambda ar: ar,
-                              k=k, rng=rng, slack=slack)
+                              k=k, rng=rng, u=u)
     stat_tol = max(100.0 * float(tol), 64.0 * n * eps)
     stat, est = 0.0, []
     for _ in range(int(k)):
@@ -449,13 +442,22 @@ def _certify_joint_diag(H, U, d, off_claimed, tol, *, k=FREIVALDS_K, seed=FREIVA
             Mdr = UH @ (H[mm] @ (U @ (d[mm] * r)))
             Sr += d[mm] * Mr - Mdr
             e2 += float(np.sum(np.abs(Mr - d[mm] * r) ** 2))
-        stat = max(stat, float(np.linalg.norm(Sr)) / (stat_tol * float(np.linalg.norm(r)) * scale ** 2 * Mn))
+        stat = max(stat, float(np.linalg.norm(Sr)) / scale / scale / (stat_tol * float(np.linalg.norm(r)) * Mn))
         est.append(e2)
     mean = float(np.mean(est))
-    hi = off_claimed ** 2 * (1.0 + 6.0 * math.sqrt(2.0 / k)) + (4.0 * (n + 2) * U_RO * slack * scale) ** 2 * n * Mn
+    hi = off_claimed ** 2 * (1.0 + 6.0 * math.sqrt(2.0 / k)) + (4.0 * (n + 2) * u * scale) ** 2 * n * Mn
     ratios = {"orthogonality": orth, "stationarity": stat, "residual": mean / max(hi, 1e-300)}
     return FreivaldsCertificate(accept=all(v <= 1.0 for v in ratios.values()), ratios=ratios,
                                 k=int(k), seed=int(seed))
+
+
+def _require_entries(x, name):
+    """OperatorAccessError for callables / matrix-free operators where the verb needs entries."""
+    items = x if isinstance(x, (list, tuple)) else (x,)
+    for a in items:
+        if callable(a) or (hasattr(a, "matvec") and not hasattr(a, "__array__")):
+            raise OperatorAccessError(f"{name} needs explicit matrices (entries), not a callable or "
+                                      "matrix-free operator")
 
 
 def joint_diag(ops, *, unitary=False, tol=1e-9, max_iter=100):
@@ -480,7 +482,16 @@ def joint_diag(ops, *, unitary=False, tol=1e-9, max_iter=100):
                      + Hutchinson residual band, k = 30 Gaussian probes
 
     Non-convergence is reported in these fields, never raised or warned.
+    A batch of stacks (..., K, n, n) is diagonalised stack by stack: the basis is
+    (..., n, n), the diagonals (..., K, n), off_F / converged / stalled are arrays
+    of the batch shape and the certificate accepts iff every stack is accepted.
+    A callable or matrix-free operator (or a list holding one) raises
+    ``OperatorAccessError``: the sweeps need the entries.
     """
+    _require_entries(ops, "joint_diag")
+    shape = tuple(getattr(ops, "shape", ()))
+    if len(shape) > 3:                       # batched stacks (..., K, n, n): one run per stack
+        return _joint_diag_batched(ops, shape, unitary, tol, max_iter)
     trace = {}
     U, D = _joint_diag_run(ops, unitary, tol, max_iter, trace=trace)
     Hh = _hermitian_parts(ops, unitary)
@@ -496,6 +507,22 @@ def joint_diag(ops, *, unitary=False, tol=1e-9, max_iter=100):
     stalled = bool(alarm is not None and stop != "tol")
     cert = _certify_joint_diag(Hh, Uh, d, off_F, tol)
     return JointDiagResult(U, D, off_F=off_F, converged=bool(converged), stalled=stalled, certificate=cert)
+
+
+def _joint_diag_batched(ops, shape, unitary, tol, max_iter):
+    """Batched joint_diag: basis (..., n, n), diagonals (..., K, n), per-stack off_F / converged /
+    stalled arrays (batch shape) and one certificate (accept iff every stack is accepted)."""
+    batch = shape[:-3]
+    flat = ops.reshape((-1,) + shape[-3:])
+    res = [joint_diag(flat[i], unitary=unitary, tol=tol, max_iter=max_iter) for i in range(flat.shape[0])]
+    mod = _ns(flat)
+    U = mod.stack([r.basis for r in res]).reshape(batch + tuple(res[0].basis.shape))
+    D = mod.stack([r.diagonals for r in res]).reshape(batch + tuple(res[0].diagonals.shape))
+    off = np.array([r.off_F for r in res]).reshape(batch)
+    conv = np.array([r.converged for r in res], dtype=bool).reshape(batch)
+    stl = np.array([r.stalled for r in res], dtype=bool).reshape(batch)
+    cert = _merge_certificates([r.certificate for r in res])
+    return JointDiagResult(U, D, off_F=off, converged=conv, stalled=stl, certificate=cert)
 
 
 # ───────────────────────────────────────────────────────────────── dilation

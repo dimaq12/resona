@@ -31,6 +31,7 @@ from .._core.errors import InvalidArgument, NonFiniteInput, ShapeError, Unsuppor
 __all__ = ["SpectralAmbientMetric", "run_ravine", "shiryaev_roberts_alarm"]
 
 _EPS = float(np.finfo(float).eps)
+_TINY = float(np.finfo(float).tiny)
 
 
 class SpectralAmbientMetric:
@@ -210,6 +211,20 @@ def _initial_step(f0, g0, x0):
     return nx if nx > 0.0 else 1.0
 
 
+def _stagnated(f_start, f_now, f_lower, tol):
+    """No decrease of f_best by more than tol·gap over the window.
+
+    The gap is f_best − f_lower when a lower bound is known; otherwise it is
+    estimated by |f_best| plus the window's own progress, so the test is
+    relative to the value reached and still fires (Δ = 0) when f_best = 0."""
+    delta = f_start - f_now
+    if f_lower is not None:
+        gap = abs(f_now - f_lower)
+    else:
+        gap = abs(f_now) + delta
+    return delta <= tol * max(gap, _TINY)
+
+
 def _phase(func, d, x, f, g, h, metric, rule, budget, state, stag_tol, window, block, allow_restart):
     """One r-algorithm run with a fixed step rule.  Returns (x, f, g, h, reason) where reason is
     'zero_subgradient' | 'ftol' | 'stagnation' | 'max_iter' | 'max_calls' | 'restart'."""
@@ -273,6 +288,9 @@ def _phase(func, d, x, f, g, h, metric, rule, budget, state, stag_tol, window, b
         gt = metric.BT(g)
         ngt = float(np.linalg.norm(gt))
         if ngt == 0.0:
+            # a zero subgradient at a point worse than the best one seen is a Clarke point of a
+            # nonconvex f (a saddle or a maximum), not the answer
+            state["zero_at_best"] = not (f > state["f_best"])
             return x, f, g, h, "zero_subgradient"
         dx = metric.Bv(gt) / ngt
         # step collapsed below the resolution of x: a fixed point to working precision
@@ -287,10 +305,23 @@ def _phase(func, d, x, f, g, h, metric, rule, budget, state, stag_tol, window, b
                 state["stalled_now"] = True
                 if allow_restart:
                     return x, f, g, h, "restart"
-        if stag_tol > 0.0 and len(hist) > window:
-            scale = max(abs(state["f0"]), abs(state["f_best"]))
-            if hist[-1 - window] - hist[-1] <= stag_tol * scale:
-                return x, f, g, h, ("restart" if allow_restart else "stagnation")
+        if stag_tol > 0.0 and len(hist) > window and _stagnated(hist[-1 - window], hist[-1],
+                                                                state["f_lower"], stag_tol):
+            return x, f, g, h, ("restart" if allow_restart else "stagnation")
+
+
+def lower_bound_of(func):
+    """A known lower bound f_lower ≤ inf f advertised by the oracle (attribute ``lower_bound``)."""
+    lb = getattr(func, "lower_bound", None)
+    if lb is None:
+        return None
+    try:
+        lb = float(lb)
+    except (TypeError, ValueError):
+        raise InvalidArgument(f"nonsmooth_ravine: func.lower_bound must be a real number, got {lb!r}")
+    if not math.isfinite(lb):
+        raise InvalidArgument("nonsmooth_ravine: func.lower_bound must be finite")
+    return lb
 
 
 def run_ravine(func, x0, *, memory_rank, alpha, step_rule, stagnation_tol, max_iter, max_calls,
@@ -308,7 +339,8 @@ def run_ravine(func, x0, *, memory_rank, alpha, step_rule, stagnation_tol, max_i
         raise NonFiniteInput("nonsmooth_ravine: func(x0) is not finite")
     if h0 is None:
         h0 = _initial_step(f, g, x)
-    state = dict(f0=f, f_best=f, x_best=x.copy(), stalled=False, stalled_now=False)
+    state = dict(f0=f, f_best=f, x_best=x.copy(), stalled=False, stalled_now=False,
+                 f_lower=lower_bound_of(func))
     window = max(20, 2 * int(memory_rank))
     block = 25
     metric = SpectralAmbientMetric(d, memory_rank, alpha)
@@ -330,6 +362,7 @@ def run_ravine(func, x0, *, memory_rank, alpha, step_rule, stagnation_tol, max_i
         f, g, _ = _call(func, x, d)
         budget.calls += 1
     return dict(x_best=state["x_best"], f_best=state["f_best"], stop_reason=reason, stalled=state["stalled"],
+                zero_at_best=state.get("zero_at_best", True),
                 budget=budget, h_scale=h0, metric=metric, rule=rule)
 
 

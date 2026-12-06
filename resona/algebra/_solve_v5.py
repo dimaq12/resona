@@ -1,5 +1,5 @@
 """
-resona.solve — precision where the defect lives: clustered roots & eigenvalue polish.
+resona.algebra — precision where the defect lives: clustered roots & eigenvalue polish.
 
 Near an order-q root/eigenvalue cluster (an Arnold A_{q-1} stratum) double
 precision SILENTLY keeps only ~16/q correct digits (the catastrophe law of
@@ -11,7 +11,7 @@ operational partner of that theory:
   recompute in mpmath.  Fixes ALGORITHM loss on an EXACT problem.
 
 • `rayleigh_polish` — shifted inverse iteration + Rayleigh quotient (cubic):
-  polish one eigenvalue from a Ritz seed (`resona.of`) to machine precision,
+  polish one eigenvalue from a Ritz seed (`operator.probe`) to machine precision,
   dense or matrix-free.
 
 • `joint_diag` — approximate joint diagonalization of a family of matrices by

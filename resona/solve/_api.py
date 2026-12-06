@@ -108,6 +108,9 @@ def polynomial_roots_exact(coeffs, target_digits=15, cluster_tol="auto") -> Root
                        isolating_intervals=[t[2] for t in allr], engine=engine)
 
 
+_GOLDEN = 0.6180339887498949
+
+
 def nonsmooth_ravine(func, x0, *, memory_rank=32, alpha=2.0, step_rule="ralgb5", stagnation_tol=1e-10,
                      max_iter=1500, max_calls=None, verify_quasidiff=False, kink_tol=1e-10) -> RavineResult:
     """Minimise a nonsmooth function along ravines (space-dilation r-algorithm, limited memory).
@@ -134,12 +137,15 @@ def nonsmooth_ravine(func, x0, *, memory_rank=32, alpha=2.0, step_rule="ralgb5",
     with ``'cos'`` from the best point, keeping the learned metric.
 
     Stops: 'zero_subgradient' (the transformed subgradient vanished),
-    'ftol' (the step fell below the resolution of x), 'stagnation' (the best
-    value improved by less than ``stagnation_tol·max(|f(x0)|, |f_best|)`` over
-    a window of max(20, 2·memory_rank) iterations; 0 disables it),
+    'ftol' (the step fell below the resolution of x), 'stagnation' (over a
+    window of max(20, 2·memory_rank) iterations the best value decreased by
+    no more than ``stagnation_tol·gap``; 0 disables it), where the gap is
+    f_best − f_lower when the oracle advertises a lower bound as an attribute
+    ``func.lower_bound``, and otherwise |f_best| plus the window's own
+    progress, so the test is relative to the value reached, not to f(x0)),
     'max_iter' (r-algorithm iterations) or 'max_calls' (oracle calls).
-    ``converged`` is True only for 'zero_subgradient' / 'ftol' not refuted by
-    the quasidifferential check; stagnation and the Shiryaev–Roberts flag
+    ``converged`` is True only for 'zero_subgradient' (at the best point
+    seen) / 'ftol' not refuted by the quasidifferential check; stagnation and the Shiryaev–Roberts flag
     ``stalled`` are diagnostics and never mark convergence.
 
     ``verify_quasidiff=True`` tests the Demyanov–Rubinov condition
@@ -159,7 +165,7 @@ def nonsmooth_ravine(func, x0, *, memory_rank=32, alpha=2.0, step_rule="ralgb5",
 
     import numpy as np
 
-    from ._quasidiff import dr_inclusion, refute_by_quotients
+    from ._quasidiff import dr_inclusion, refute_by_quotients_ladder
     from ._ravine import _Budget, _call, check_inputs, run_ravine
 
     x0, memory_rank, alpha, stagnation_tol, max_iter, max_calls, kink_tol = check_inputs(
@@ -199,8 +205,9 @@ def nonsmooth_ravine(func, x0, *, memory_rank=32, alpha=2.0, step_rule="ralgb5",
                 return None
             budget.calls += 1
             return _call(func, y, d)[0]
-        res = refute_by_quotients(fun, x, f, g, t, kink_tol)
-        return dict(refuted=res["refuted"], witness=res["witness"], cert_level="refute_only", rate=res["rate"])
+        res = refute_by_quotients_ladder(fun, x, f, g, t, kink_tol)
+        return dict(refuted=res["refuted"], witness=res["witness"], cert_level="refute_only", rate=res["rate"],
+                    _step=res["step"])
 
     if verify_quasidiff:
         qd = check(run["x_best"])
@@ -209,8 +216,17 @@ def nonsmooth_ravine(func, x0, *, memory_rank=32, alpha=2.0, step_rule="ralgb5",
             # step scale, which a point with f'(x; d*) < 0 does not reveal) and minimise again
             x = run["x_best"]
             f_prev, x_prev = run["f_best"], x
-            t = math.sqrt(_EPS) * max(float(np.linalg.norm(x)), run["h_scale"])
             w = qd["witness"]
+            t = qd.pop("_step", None) or math.sqrt(_EPS) * max(float(np.linalg.norm(x)), run["h_scale"])
+            # no decrease at this step: the scale of the descent region is smaller; walk down first
+            for _ in range(64):
+                if not budget.calls_left():
+                    break
+                f1 = _call(func, x + t * w, d)[0]
+                budget.calls += 1
+                if f1 < f_prev or t < 1e-300 * max(float(np.linalg.norm(x)), 1e-300):
+                    break
+                t *= 2.0 ** -16
             ft = None
             for _ in range(200):
                 if not budget.calls_left():
@@ -222,13 +238,18 @@ def nonsmooth_ravine(func, x0, *, memory_rank=32, alpha=2.0, step_rule="ralgb5",
                 if ft is None and not f2 < f_prev:
                     break
                 t, ft = 2.0 * t, f2
-            run = run_ravine(func, x + t * w, h0=t, **kw)
+            # first step shorter than the escape and not a dyadic fraction of it, so the
+            # r-algorithm cannot step straight back onto the refuted point
+            run = run_ravine(func, x + t * w, h0=t * _GOLDEN, **kw)
             stalled = stalled or run["stalled"]
             if f_prev < run["f_best"]:
                 run["x_best"], run["f_best"] = x_prev, f_prev
             qd = check(run["x_best"])
+    if qd is not None:
+        qd.pop("_step", None)
     reason = run["stop_reason"]
-    converged = reason in ("zero_subgradient", "ftol") and not (qd is not None and qd["refuted"])
+    converged = (reason in ("zero_subgradient", "ftol") and run.get("zero_at_best", True)
+                 and not (qd is not None and qd["refuted"]))
     return RavineResult(x=run["x_best"], f=float(run["f_best"]), iterations=budget.iters, calls=budget.calls,
                         stop_reason=reason, converged=bool(converged), stalled=bool(stalled), quasidiff=qd,
                         memory_floats=int(run["metric"].memory_floats))
@@ -385,7 +406,7 @@ def rayleigh_polish(A, sigma, *, N=None, max_iter=6, tol=0.0, v0=None, seed=0, s
         arr = np.asarray(A)
         if arr.ndim != 2:
             raise ShapeError(f"rayleigh_polish needs one square matrix (no batch axes), got shape {arr.shape}")
-    lam, info = _rayleigh_run(A, sigma, N, max_iter, v0, seed, tol, symmetric, stacklevel=3)
+    lam, info = _rayleigh_run(A, sigma, N, max_iter, v0, seed, tol, symmetric, stacklevel=3, scale_free=True)
     scale = info["scale"]
     resid = info["residual"] / scale if scale > 0 else (0.0 if info["residual"] == 0 else float("inf"))
     converged = bool(resid <= max(float(tol), 256 * _EPS))

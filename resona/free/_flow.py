@@ -1,5 +1,5 @@
 """
-resona.flow — free convolution as the complex Burgers flow; defect = shock = edge.
+resona.free — free convolution as the complex Burgers flow; defect = shock = edge.
 
 Free heat flow  μ_t = μ_0 ⊞ semicircle(variance t)  is the inviscid complex
 BURGERS equation for the Cauchy transform,  ∂_t G + G ∂_z G = 0.  Its
@@ -23,7 +23,7 @@ def burgers_density(spectral, t: float, xs, eta: float = 1e-3, g0=None) -> np.nd
     """Density of the free-heat-flowed measure μ_t = μ_0 ⊞ semicircle(t), on xs.
 
     (t is the semicircle VARIANCE; equivalently A + √t·GOE.)  A shock = band edge.
-    Thin alias of `subordination.averaged_dos(spectral, √t, xs)` — the flow face
+    Thin alias of `free.averaged_density(spectral, √t, xs)` — the flow face
     of the same fixed point.  `g0` warm-starts a t-sweep (see `shock_time`).
     """
     return _sub.averaged_dos(spectral, np.sqrt(max(t, 0.0)), xs, eta=eta, g0=g0)

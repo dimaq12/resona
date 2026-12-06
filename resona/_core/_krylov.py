@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from .errors import DomainError, InvalidArgument, NonFiniteInput
+
 __all__ = ["brentq", "linear_sum_assignment", "minres", "gmres", "block_cg",
            "eigsh", "eigs_shift_invert", "hessenberg"]
 
@@ -32,7 +34,7 @@ def brentq(f, a: float, b: float, xtol: float = 2e-12, rtol: float = 4 * np.finf
     if fb == 0:
         return b
     if fa * fb > 0:
-        raise ValueError("brentq: f(a) and f(b) must have different signs")
+        raise DomainError("brentq: f(a) and f(b) must have different signs")
     c, fc = a, fa
     d = e = b - a
     for _ in range(maxiter):
@@ -301,7 +303,7 @@ def eigsh(op, N: int, k: int = 1, which: str = "SA", v0=None, tol: float = 1e-10
     exact Rayleigh–Ritz (no extra matvecs) and at most k rounds run."""
     k = int(k)
     if k >= N:
-        raise ValueError("eigsh needs k < N")
+        raise InvalidArgument("eigsh needs k < N")
     m = min(N, int(ncv)) if ncv is not None else min(N, max(2 * k + 16, 36))
     m = max(m, min(N, k + 2))
     info = {}
@@ -412,7 +414,7 @@ def _eigsh_run(op, N, k, which, v0, tol, maxiter, m, ceiling=None, margin=0.0, s
                     q = q - V[:, :j] @ (H(V[:, :j]) @ q)
                 nq = _norm(q)
             if not np.isfinite(nq):
-                raise ValueError("operator produced non-finite values")
+                raise NonFiniteInput("operator produced non-finite values")
             q = q / nq
             if pending is not None:                              # linearity: A(q0/‖q0‖) from the probe
                 Aq = _astype(pending, dt) / (nq0 * nq)
@@ -424,7 +426,7 @@ def _eigsh_run(op, N, k, which, v0, tol, maxiter, m, ceiling=None, margin=0.0, s
         Vj, AVj = (V, AV) if j == m else (V[:, :j], AV[:, :j])
         T = _host(H(Vj) @ AVj); T = 0.5 * (T + T.conj().T)
         if not np.all(np.isfinite(T)):
-            raise ValueError("operator produced non-finite values")
+            raise NonFiniteInput("operator produced non-finite values")
         if info is not None and outer == 0:
             info["T0"] = T
         th, Y = np.linalg.eigh(T)

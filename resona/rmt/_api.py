@@ -5,13 +5,14 @@ import math
 
 import numpy as np
 
-from .._core._backend import _asarray, _host, _xp
-from .._core.errors import DomainError, InvalidArgument, ModeNotSupported, NonFiniteInput, ShapeError
+from .._core._backend import _asarray, _host, _put, _xp
+from .._core.errors import (DomainError, InvalidArgument, ModeNotSupported, NonFiniteInput,
+                            OperatorAccessError, ShapeError, UnsupportedType)
 from .._core.records import MPDecomposition
 from ._beta import beta_from
 from ._cost import mp_shrink, mp_spikes
 from ._ensembles import dyson_eigenvalues, save_spikes
-from ._precision import rie_precision
+from ._precision import reciprocal_precision, rie_precision
 from ._records import CleanCovarianceResult, ConditionalSpikes, SpikeModel
 from ._rie import rie_clean, rie_clean_additive
 
@@ -28,8 +29,15 @@ def shrink_singular(X, *, method="optshrink", center=False, noise_sigma=None):
     shrinkage law; ``noise_sigma`` the entry-wise noise standard deviation
     (unit of X; read from the MP bulk when None); ``center`` removes column
     means first.  Batched (..., m, n) input; shape, dtype and device of X are
-    kept."""
+    kept.  A callable or matrix-free operator raises ``OperatorAccessError``
+    (shrinkage needs the singular vectors of an explicit matrix)."""
+    _require_entries(X, "shrink_singular")
     return mp_shrink(X, mode=method, center=center, sigma=noise_sigma)
+
+
+def _require_entries(x, name):
+    if callable(x) or (hasattr(x, "matvec") and not hasattr(x, "__array__")):
+        raise OperatorAccessError(f"{name} needs an explicit array, not a callable or matrix-free operator")
 
 
 def _backend_name(X):
@@ -59,10 +67,14 @@ def marchenko_pastur(X, *, center=False) -> MPDecomposition:
     return MPDecomposition.from_fit(sv, X.shape, r.spikes, r.gd_rank, r.edge, r.sigma2)
 
 
-def _clean_vector(lam, aspect_ratio, mode, inverse, preserve_trace, noise_sigma, loo, eta):
+def _clean_vector(lam, aspect_ratio, mode, inverse, preserve_trace, noise_sigma, loo, eta,
+                  precision="reciprocal"):
     """Cleaned eigenvalues of one spectrum and whether the trace was renormalised."""
-    if inverse:
+    if inverse and precision == "zeta":
         return np.asarray(rie_precision(lam, float(aspect_ratio), eta=eta, loo=loo)), False
+    if inverse:
+        return reciprocal_precision(lam, float(aspect_ratio), eta=eta, loo=loo,
+                                    preserve_trace=preserve_trace is not False)
     if mode == "multiplicative":
         pt = True if preserve_trace is None else bool(preserve_trace)
         return np.asarray(rie_clean(lam, aspect_ratio, eta=eta, loo=loo, preserve_trace=pt)), pt
@@ -70,40 +82,66 @@ def _clean_vector(lam, aspect_ratio, mode, inverse, preserve_trace, noise_sigma,
 
 
 def clean_covariance(C, aspect_ratio=None, *, mode="multiplicative", inverse=False,
-                     preserve_trace=None, noise_sigma=None, loo=True, eta=None) -> CleanCovarianceResult:
+                     preserve_trace=None, noise_sigma=None, loo=True, eta=None,
+                     precision="reciprocal") -> CleanCovarianceResult:
     """Rotation-invariant cleaning of a sample covariance.
 
     clean_covariance(C, aspect_ratio=None, *, mode='multiplicative', inverse=False,
-                     preserve_trace=None, noise_sigma=None, loo=True, eta=None)
+                     preserve_trace=None, noise_sigma=None, loo=True, eta=None,
+                     precision='reciprocal')
 
-    ``C``: eigenvalues (..., n) or symmetric matrices (..., n, n), chosen by the
-    trailing shape: a square trailing pair is a matrix (it must be symmetric),
+    ``C``: eigenvalues (..., n) or Hermitian (real symmetric or complex)
+    matrices (..., n, n), chosen by the trailing shape: a square trailing pair
+    is a matrix (it must be Hermitian),
     anything else a stack of eigenvalue vectors.  Batches are cleaned one
     spectrum at a time and returned with the batch shape.
 
     ``mode`` is the noise model: 'multiplicative' (sample covariance, needs
     ``aspect_ratio`` q = N/T) or 'additive' (C = A + noise, needs
-    ``noise_sigma``, unit [C]).  ``inverse=True`` returns the direct precision
-    estimate ζ_i = (1 − q + 2qλ_i Re g(λ_i − iη))/λ_i (unit [C]⁻¹;
-    multiplicative only, q < 1, C positive definite) and, for matrix input,
-    Ξ_inv = V diag(ζ) Vᵀ.  It is not the inverse of the cleaned covariance:
-    1/ξ is biased low (Jensen), and the naive 1/λ diverges at the hard edge.
-    ``preserve_trace=None`` renormalises Σξ = Σλ for the direct
-    multiplicative estimate and never for the precision.  ``loo``
+    ``noise_sigma``, unit [C]).
+
+    ``inverse=True`` returns a precision estimate (unit [C]⁻¹; multiplicative
+    only, q < 1, C positive definite) and, for matrix input, Ξ_inv = V diag(ζ) Vᴴ.
+    ``precision`` selects the estimator:
+
+    'reciprocal' (default)  ζ_i = 1/ξ_i, the reciprocal of the direct
+                            (leave-one-out, trace-preserving) cleaned eigenvalues,
+                            floored at ξ ≥ λ_min so ζ ≤ 1/λ_min.  On spiked and
+                            two-level Wisharts it has the lower error against the
+                            oracle uᵢᵀΣ⁻¹uᵢ for q ≳ 0.5 (e.g. MSE 0.021 vs 0.053 at
+                            N/T = 200/400, 0.046 vs 2.45 at 300/330).
+    'zeta'                  the direct precision formula
+                            ζ_i = (1 − q + 2qλ_i Re g(λ_i − iη))/λ_i, floored at
+                            1/λ_max.  It is better only at small q (≲ 0.25), where the
+                            reciprocal is biased low (Jensen); near the hard edge the
+                            finite-η Re g degrades it.
+
+    Both beat the naive 1/λ by one to two orders of magnitude in MSE.
+
+    ``preserve_trace=None`` renormalises Σξ = Σλ for the direct multiplicative
+    estimate, including the ξ that 'reciprocal' inverts; ``preserve_trace=False``
+    skips it.  The 'zeta' precision is never renormalised.  ``loo``
     (multiplicative) selects the leave-one-out Stieltjes read; ``eta`` is the
     resolvent shift (unit [C]; default N^{-1/2} in bulk units).
 
-    Laws: Ξ(αC) = αΞ(C), Ξ_inv(αC) = Ξ_inv(C)/α, Ξ(QCQᵀ) = QΞ(C)Qᵀ.
-    Guards: inverse with aspect_ratio ≥ 1 → DomainError; additive with inverse
-    → ModeNotSupported; inverse with preserve_trace=True → InvalidArgument;
-    non-finite C → NonFiniteInput; a non-symmetric square matrix → ShapeError.
+    Laws: Ξ(αC) = αΞ(C), Ξ_inv(αC) = Ξ_inv(C)/α, Ξ(QCQᴴ) = QΞ(C)Qᴴ.
+    A device array (e.g. a torch tensor) is cleaned on the host and the
+    results are returned in its namespace and on its device.
+    Guards: a callable or matrix-free C → OperatorAccessError; n < 2 →
+    ShapeError; inverse with aspect_ratio ≥ 1 → DomainError; additive with inverse
+    → ModeNotSupported; inverse with precision='zeta' and preserve_trace=True →
+    InvalidArgument; an unknown precision → InvalidArgument; non-finite C →
+    NonFiniteInput; a non-symmetric square matrix → ShapeError.
     """
     if mode not in ("multiplicative", "additive"):
         raise InvalidArgument(f"mode must be 'multiplicative' or 'additive', got {mode!r}")
     if inverse and mode == "additive":
         raise ModeNotSupported("inverse=True is defined for mode='multiplicative' only")
-    if inverse and preserve_trace is True:
-        raise InvalidArgument("preserve_trace=True does not apply to the precision estimate (inverse=True)")
+    if precision not in ("reciprocal", "zeta"):
+        raise InvalidArgument(f"precision must be 'reciprocal' or 'zeta', got {precision!r}")
+    if inverse and precision == "zeta" and preserve_trace is True:
+        raise InvalidArgument("preserve_trace=True does not apply to the 'zeta' precision estimate "
+                              "(use precision='reciprocal' to invert a trace-preserving estimate)")
     if mode == "multiplicative":
         if aspect_ratio is None:
             raise InvalidArgument("mode='multiplicative' needs aspect_ratio (q = N/T)")
@@ -114,32 +152,49 @@ def clean_covariance(C, aspect_ratio=None, *, mode="multiplicative", inverse=Fal
             raise DomainError("inverse=True needs aspect_ratio < 1 (the sample covariance is singular)")
     elif noise_sigma is None:
         raise InvalidArgument("mode='additive' needs noise_sigma")
-    A = np.asarray(_host(C) if not isinstance(C, (list, tuple)) else C, dtype=float)
+    _require_entries(C, "clean_covariance")
+    A = np.asarray(_host(C) if not isinstance(C, (list, tuple)) else C)
+    if A.dtype == object or not (np.issubdtype(A.dtype, np.number) or A.dtype == np.bool_):
+        raise UnsupportedType(f"clean_covariance needs a numeric array, got dtype {A.dtype}")
+    A = A.astype(complex if np.iscomplexobj(A) else float)
     if A.ndim == 0:
-        raise ShapeError("C must be eigenvalues (..., n) or symmetric matrices (..., n, n)")
+        raise ShapeError("C must be eigenvalues (..., n) or Hermitian matrices (..., n, n)")
     if not np.isfinite(A).all():
         raise NonFiniteInput("C contains non-finite entries")
     is_matrix = A.ndim >= 2 and A.shape[-1] == A.shape[-2]
     if is_matrix:
-        dev = np.abs(A - np.swapaxes(A, -1, -2)).max() if A.size else 0.0
+        AH = np.swapaxes(A, -1, -2).conj()
+        dev = np.abs(A - AH).max() if A.size else 0.0
         if dev > 1e-10 * max(float(np.abs(A).max()) if A.size else 0.0, np.finfo(float).tiny):
-            raise ShapeError("a square C is read as a symmetric matrix and this one is not symmetric "
+            raise ShapeError("a square C is read as a Hermitian matrix and this one is not Hermitian "
                              "(to clean a stack of n eigenvalue vectors of length n, pass them one at a time)")
-        lam_all, V = np.linalg.eigh(0.5 * (A + np.swapaxes(A, -1, -2)))
+        lam_all, V = np.linalg.eigh(0.5 * (A + AH))
     else:
+        if np.iscomplexobj(A):
+            if np.abs(A.imag).max(initial=0.0) > 0.0:
+                raise DomainError("eigenvalues of a covariance are real; got complex values")
+            A = A.real
         lam_all, V = A, None
+    if lam_all.shape[-1] < 2:
+        raise ShapeError("clean_covariance needs n >= 2 eigenvalues (a 1×1 covariance has no bulk to "
+                         "deconvolve)")
     batch = lam_all.shape[:-1]
     flat = lam_all.reshape(-1, lam_all.shape[-1])
     rows, pts = [], []
     for lam in flat:
-        xi, pt = _clean_vector(lam, aspect_ratio, mode, inverse, preserve_trace, noise_sigma, loo, eta)
+        xi, pt = _clean_vector(lam, aspect_ratio, mode, inverse, preserve_trace, noise_sigma, loo, eta,
+                               precision)
         rows.append(xi)
         pts.append(pt)
     xi = np.stack(rows).reshape(lam_all.shape) if rows else lam_all.copy()
     if not batch:
         xi = xi.reshape(lam_all.shape)
-    M = None if V is None else (V * xi[..., None, :]) @ np.swapaxes(V, -1, -2)
-    applied = bool(pts[0]) if pts else (preserve_trace is not False and mode == "multiplicative" and not inverse)
+    M = None if V is None else (V * xi[..., None, :]) @ np.swapaxes(V, -1, -2).conj()
+    applied = bool(pts[0]) if pts else (preserve_trace is not False and mode == "multiplicative"
+                                        and not (inverse and precision == "zeta"))
+    if _xp(C) is not None:                   # device input: results go back to its device and namespace
+        xi = _put(np.ascontiguousarray(xi), C)
+        M = None if M is None else _put(np.ascontiguousarray(M), C)
     return CleanCovarianceResult(xi, M, applied, bool(inverse))
 
 

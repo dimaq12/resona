@@ -12,9 +12,9 @@ from ._api import (shrink_singular, spikes, marchenko_pastur, clean_covariance, 
                    dyson_ensemble, conditional_covariance_spikes)
 from ._beta import beta_spectrum as beta_levels, beta_from as fit_beta_levels
 from ._cost import level_spacing_ratio, mp_rank, rmt_class as classify_ensemble, weyl_exponent
-from ._records import SpikeModel, CleanCovarianceResult
+from ._records import SpikeModel, CleanCovarianceResult, ConditionalSpikes
 
 __all__ = ["marchenko_pastur", "MPDecomposition", "spikes", "SpikeModel", "mp_rank", "shrink_singular",
            "clean_covariance", "CleanCovarianceResult", "level_spacing_ratio", "classify_ensemble",
            "weyl_exponent", "beta_levels", "fit_beta_levels", "levels", "dyson_ensemble",
-           "conditional_covariance_spikes"]
+           "conditional_covariance_spikes", "ConditionalSpikes"]

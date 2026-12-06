@@ -48,8 +48,12 @@ def caustic_nodes_weights(spectrum):
     for a in (nodes, weights):
         if not isinstance(a, (list, tuple, float, int)) and not is_numpy(a):
             raise BackendMismatch("caustic_time runs on host data; move device tensors to numpy first")
-    lam = np.asarray(nodes, dtype=float).ravel()
-    w = np.asarray(weights, dtype=float).ravel()
+    lam = np.asarray(nodes, dtype=float)
+    w = np.asarray(weights, dtype=float)
+    if lam.ndim > 1 or w.ndim > 1:
+        raise ShapeError(f"caustic_time reads one measure: nodes and weights must be 1-D, got shapes "
+                         f"{lam.shape} and {w.shape} (loop over a batch of measures)")
+    lam, w = lam.ravel(), w.ravel()
     if lam.shape != w.shape:
         raise ShapeError(f"nodes and weights differ in length: {lam.size} vs {w.size}")
     if not (np.isfinite(lam).all() and np.isfinite(w).all()):

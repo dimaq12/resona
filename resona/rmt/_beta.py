@@ -1,5 +1,5 @@
 """
-resona.beta — the Beta-law spectral closure: support + 2 moments → full spectrum.
+resona.rmt — the Beta-law spectral closure: support + 2 moments → full spectrum.
 
 A local / structured operator's eigenvalue density is SMOOTH (a central-limit
 effect over its many local terms).  On a bounded support [E0, Emax] the

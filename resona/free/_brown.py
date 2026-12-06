@@ -1,8 +1,8 @@
 """
-resona.brown — the COMPOSE / plane-READ verb for the non-Hermitian corner: the
+resona.free — the COMPOSE / plane-READ verb for the non-Hermitian corner: the
 BROWN MEASURE (Haagerup–Larsen / Girko).
 
-`cloud` (resona.cloud) gives the Arnoldi Ritz cloud of a non-normal operator —
+`operator.probe(..., hermitian=False)` gives the Arnoldi Ritz cloud of a non-normal operator —
 labelled as an UNRELIABLE read (the Ritz values sit in the numerical
 range, not on the spectrum; the gap IS the pseudospectrum).  This module gives
 the RELIABLE 2-D law that the cloud only hints at: the BROWN MEASURE μ_A, the
@@ -31,7 +31,7 @@ MATRIX-FREE S(z)
     S(z) = (1/2N) · Tr log( (A − zI)*(A − zI) ),
 
 a matrix-free log-det of the Hermitian PSD operator (A−z)*(A−z) — exactly
-resona's SLQ Tr(log(·)) territory (`resona.of(matvec, N).trace(np.log)`).
+resona's SLQ Tr(log(·)) territory (`operator.probe(matvec, N).trace(np.log)`).
 
 We REALIFY the complex operator (A−z) to a real operator on R^{2N}: a complex
 vector w = u + i v is carried as [u; v] ∈ R^{2N}, and the *complex* action
@@ -44,7 +44,7 @@ eigenvalues are the N values σ_i² EACH DOUBLED, so
 and therefore  S(z) = Tr_log / (4N).  μ_A then follows from a 5-point numerical
 Laplacian of S on a complex grid.
 
-(The same realified operator `_realified_AHA` also drives `resona.defect.sigma_min`.)
+(The same realified operator `_realified_AHA` also drives `defect.smallest_singular_value`.)
 
 A REGULARISER η.  Right on supp μ_A the smallest singular value σ_min(A−z) → 0,
 so log σ is singular and the SLQ estimate is ill-conditioned.  We optionally

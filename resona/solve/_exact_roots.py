@@ -117,7 +117,7 @@ def _to_dyadic(x):
     x = Fr(x)
     e = max(0, (x.denominator - 1).bit_length())
     if x.denominator != 1 << e:
-        raise ArithmeticError("not dyadic")
+        raise PrecisionLoss("not dyadic")
     return x.numerator, e
 
 
@@ -325,6 +325,17 @@ def _discs_disjoint(c, r2, n1):
     return True
 
 
+def _discs_tight(W, dps):
+    """Every inclusion radius (n−1)·|wᵢ| is at most 10^-(dps/2) of |centre|: the centres carry the
+    requested digits, not only isolation (exact rational comparison)."""
+    cen, r2, n1 = W
+    eps2 = Fr(1, 10 ** (2 * (dps // 2)))
+    for c, rr in zip(cen, r2):
+        if rr * n1 * n1 > eps2 * (c[0] * c[0] + c[1] * c[1]):
+            return False
+    return True
+
+
 def _weierstrass(q_asc, z):
     """Exact Gerschgorin–Weierstrass discs for approximations z (list of (re, im) Fractions).
 
@@ -358,6 +369,15 @@ def _mp_approx(q_high, dps):
     try:
         mp.mp.dps = dps
         cs = _mp_coeffs(mp, q_high)
+        # root-finding is scale dependent (absolute stopping rules): rescale x = 2^e·y so the
+        # Fujiwara bound max_k |c_k/c_0|^(1/k) of the roots is O(1); powers of two are exact
+        e = 0
+        lead = abs(cs[0])
+        mags = [(abs(c) / lead) ** (mp.mpf(1) / k) for k, c in enumerate(cs) if k and c != 0]
+        if mags and lead != 0:
+            e = int(mp.ceil(mp.log(max(mags), 2)))
+        sc = mp.ldexp(mp.mpf(1), e)
+        cs = [c / sc ** k for k, c in enumerate(cs)]
         try:
             z = mp.polyroots(cs[::-1], maxsteps=max(200, 6 * deg), extraprec=2 * dps, asc=True)
         except (_no_convergence(mp), TypeError):
@@ -368,7 +388,7 @@ def _mp_approx(q_high, dps):
             z = _aberth(mp, cs, [mp.mpc(complex(x)) for x in z0], 200 + 20 * deg, dps)
         out = []
         for x in z:
-            x = mp.mpc(x)
+            x = mp.mpc(x) * sc
             out.append((_mpf_to_fr(mp, x.real), _mpf_to_fr(mp, x.imag)))
         return out
     finally:
@@ -620,7 +640,7 @@ def _complex_roots(Q_high, qa, reals, m, dps, out):
                 continue
             z = [((a + b) / 2, Fr(0)) for a, b in reals] + upper + [(t[0], -t[1]) for t in upper]
         W = _weierstrass(qa, z)
-        if W is not None and _discs_disjoint(W[0], W[1], W[2]):
+        if W is not None and _discs_disjoint(W[0], W[1], W[2]) and _discs_tight(W, dps):
             cen, r2, n1 = W
             for i, (c, rr) in enumerate(zip(cen, r2)):
                 if reals and i < len(reals) and all(cc[1] == 0 for cc in qa):

@@ -1,5 +1,5 @@
 """
-resona.lift — the LIFT: make a nonlinear / composed map LINEAR in a lifted basis.
+resona.dynamics — the LIFT: make a nonlinear / composed map LINEAR in a lifted basis.
 
 "A shock / nonlinearity is a SUM OF LINEARITIES."  Three concrete lifts:
 

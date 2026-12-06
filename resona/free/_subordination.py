@@ -1,5 +1,5 @@
 """
-resona.subordination — the resolvent-branch engine: disorder averaging & free
+resona.free — the resolvent-branch engine: disorder averaging & free
 addition with a semicircle, in CLOSED FORM (no realization loop, no eig).
 
 The disorder-averaged resolvent g(z) = ⟨Tr (z − H)⁻¹⟩/N of  H = A + σ·W  (W a
@@ -163,7 +163,7 @@ def averaged_dos(spectral, sigma: float, xs, eta: float = 1e-3, g0=None):
     """
     g = pastur_grid(spectral, np.asarray(xs, float) + 1j * eta, sigma ** 2, g0=g0)
     return np.maximum(-g.imag / np.pi, 0.0)
-    # (the moment version μ_A ⊞ semicircle is just resona.lift.free_convolution
+    # (the moment version μ_A ⊞ semicircle is just free.boxplus
     #  with a semicircle, or read off as m₂ = m₂(A) + σ² — no separate function.)
 
 

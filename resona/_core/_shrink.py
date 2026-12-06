@@ -13,6 +13,8 @@ from typing import NamedTuple, Sequence
 
 import numpy as np
 
+from .errors import InvalidArgument, NonFiniteInput
+
 _LEGGAUSS_64 = np.polynomial.legendre.leggauss(64)
 
 
@@ -38,7 +40,7 @@ def _mp_median(beta: float) -> float:
     Memoised on float(β): `mp_spikes` asks for the same few ratios on every call."""
     beta = float(beta)
     if not 0.0 < beta <= 1.0:
-        raise ValueError(f"the Marchenko–Pastur ratio β must lie in (0, 1], got {beta}")
+        raise InvalidArgument(f"the Marchenko–Pastur ratio β must lie in (0, 1], got {beta}")
     return _mp_median_cached(beta)
 
 
@@ -76,7 +78,7 @@ def _mp_fit(lam: np.ndarray, d: int, D: int, rel_floor: float) -> MPSpikes:
     and the read is σ̂² = 0, edge = eps_floor, spikes = gd_rank = #{λ > eps_floor}."""
     lam = np.maximum(np.sort(np.asarray(lam, dtype=np.float64)), 0.0)
     if not np.all(np.isfinite(lam)):
-        raise ValueError("the data matrix contains non-finite entries")
+        raise NonFiniteInput("the data matrix contains non-finite entries")
     floor = rel_floor * float(lam[-1])
     beta = d / D
     r, seen = 0, set()

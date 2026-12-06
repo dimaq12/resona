@@ -1,5 +1,5 @@
 """
-resona.free — free probability: free cumulants, freeness, cross-moments.
+resona.rmt — free probability: free cumulants, freeness, cross-moments.
 
 The canonical coordinates of the response algebra are the FREE cumulants κ_n
 (Voiculescu / Speicher).  They linearize composition: κ_n(A⊞B) = κ_n(A) + κ_n(B),

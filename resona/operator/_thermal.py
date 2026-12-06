@@ -1,5 +1,5 @@
 """
-resona.thermal — finite-temperature quantum reads on top of `apply`.
+resona.operator — finite-temperature quantum reads on top of `apply`.
 
 Quantum typicality: ONE random vector evolved in imaginary time,
 |ψ_β⟩ = e^{−βH/2}|r⟩, already carries thermal expectation values with error

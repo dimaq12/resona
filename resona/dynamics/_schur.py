@@ -18,6 +18,8 @@ from fractions import Fraction
 
 import numpy as np
 
+from .._core.errors import PrecisionLoss
+
 __all__ = ["schur_cohn", "schur_stable_exact", "charpoly_exact", "SCHUR_EXACT_MAX_DIM"]
 
 #: largest real dimension decided exactly (≈ 1 s at 24); the big-integer work grows like n⁵
@@ -99,7 +101,7 @@ def charpoly_exact(M):
         tr = sum(A[i].dot(Mk[:, i]) for i in range(n))
         q, rem = divmod(-tr, k)
         if rem:                                  # cannot happen for an integer matrix
-            raise ArithmeticError("Faddeev–LeVerrier division was not exact")
+            raise PrecisionLoss("Faddeev–LeVerrier division was not exact")
         c[n - k] = q
     # det(zI − A) = Σ c_k z^k with A = 2^e M  ⇒  det(zI − M) = Σ c_k 2^{−e(n−k)} z^k
     return [Fraction(int(c[k]), 1 << (e * (n - k))) for k in range(n + 1)]

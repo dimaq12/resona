@@ -1,5 +1,5 @@
 """
-resona.cloud_flow — the MOVE verb for the NON-HERMITIAN corner.
+resona.dynamics — the MOVE verb for the NON-HERMITIAN corner.
 
 The biorthogonal spectral Jacobian and complex eigenvalue flow.  Where
 `resona.wkernel` owns the Hermitian sensitivity  ∂λ_i/∂k_j = v_iᵀ B_j v_i
@@ -19,7 +19,7 @@ eigenvectors (the biorthogonal pair):
     u_i^* A = λ_i u_i^*    (left  eigenvector, i.e. A^H u_i = conj(λ_i) u_i)
 
 For a Hermitian A this collapses to u_i = v_i and  u_i^* v_i = 1, recovering
-`resona.wkernel.wkernel` exactly.
+`dynamics.response_kernel_from_eigenbasis` exactly.
 
 THE NEW PHYSICS — exceptional points.  The denominator  u_i^* v_i  is the
 (unnormalized) PHASE RIGIDITY.  At an EXCEPTIONAL POINT two eigenvalues and
@@ -29,7 +29,7 @@ distance ε to the EP).  That blow-up is not a bug: it is the defining feature
 of a defective spectrum, and `phase_rigidity` / `exceptional_point` locate it
 matrix-free.
 
-Limits (read `resona.cloud` first).  Arnoldi Ritz vectors for a
+Limits (read `operator.NonHermitianSpectrum` first).  Arnoldi Ritz vectors for a
 non-normal operator are NOT reliable far from convergence — the cloud sits in
 the numerical range, not on the spectrum.  For TARGETED interior eigenvalues
 we therefore use shift-invert Arnoldi (`resona._krylov.eigs_shift_invert`)
@@ -235,7 +235,7 @@ def cloud_wkernel(A0, Bs, targets, k=None, matrix_free: bool = False,
     A(k) = A0 + Σ_j k_j B_j.
 
     The biorthogonal (left+right eigenvector) generalization of
-    `resona.wkernel.wkernel`; reduces to it exactly when A is Hermitian.
+    `dynamics.response_kernel_from_eigenbasis`; reduces to it exactly when A is Hermitian.
 
     A0, Bs   : the linear family.
     targets  : complex values; W is computed for the eigenvalues nearest them.
@@ -268,7 +268,7 @@ def cloud_wkernel(A0, Bs, targets, k=None, matrix_free: bool = False,
 def cloud_track(A0, Bs, path, modes, matrix_free: bool = False, sigma=None,
                 return_rigidity: bool = False):
     """Follow chosen COMPLEX eigenvalues λ(k) along a parameter path — the
-    non-Hermitian analogue of `resona.wkernel.track`.
+    non-Hermitian analogue of `dynamics.track_branches`.
 
     At each path point we re-solve the eigenproblem near the CURRENT λ values
     (continuation in the complex plane): the eigenvalue is tracked by nearest

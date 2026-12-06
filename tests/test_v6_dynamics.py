@@ -450,3 +450,41 @@ def test_singular_shift_invert_keeps_the_linalg_error():
     M = sp.csr_matrix(np.diag([1.0, 2.0, 3.0]))
     with pytest.raises(np.linalg.LinAlgError):                         # 5.2.1 contract, still a ValueError
         _band_solver(M, 2.0, 3)
+
+
+# ----------------------------------------------------------------------------- inverse-weight floor
+def _wide_noisy(seed, n=100, T=60, sigma_rel=1.0, lams=(0.97, 0.9, 0.8, 0.7)):
+    """A stable 4-mode system in a wide, short record with noise as large as the mean |signal|."""
+    rng = np.random.default_rng(seed)
+    Q = np.linalg.qr(rng.standard_normal((n, len(lams))))[0]
+    z = rng.standard_normal(len(lams)) * 3 + 5
+    S = Q @ np.array([z * np.asarray(lams) ** t for t in range(T)]).T
+    return S + sigma_rel * float(np.mean(np.abs(S))) * rng.standard_normal(S.shape)
+
+
+def test_denoised_inverse_weights_are_floored_at_one_half():
+    from resona.dynamics._koopman import _MIN_INVERSE_WEIGHT
+    assert _MIN_INVERSE_WEIGHT == 0.5
+    hit = 0
+    for seed in range(8):
+        r = dynamics.koopman(_wide_noisy(seed), affine=False, denoise="optshrink")
+        w = np.asarray(r.certificate.weights)
+        assert w.size == r.rank and np.all(w >= 0.5) and np.all(w <= 1.0)
+        hit += int(np.any(w == 0.5))
+        assert r.certificate.accept
+    assert hit >= 4                       # the floor is active in this regime
+
+
+def test_plain_truncation_is_better_for_heavy_noise_in_wide_short_records():
+    """Documented regime: n ≫ T, noise ≈ mean|signal|.  The 1/w correction over-corrects the
+    attenuation and pushes multipliers of a stable system out of the unit disc; truncation at
+    the same rank (denoise=False, rank=r_mp) keeps them inside."""
+    unstable_denoised, unstable_truncated = 0, 0
+    for seed in range(8):
+        X = _wide_noisy(seed)
+        d = dynamics.koopman(X, affine=False, denoise="optshrink")
+        t = dynamics.koopman(X, affine=False, rank=d.r_mp)
+        assert t.rank == d.rank
+        unstable_denoised += int(d.spectral_radius > 1.0)
+        unstable_truncated += int(t.spectral_radius > 1.0)
+    assert unstable_truncated == 0 and unstable_denoised >= 3

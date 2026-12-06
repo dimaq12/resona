@@ -1,4 +1,9 @@
-"""Direct rotation-invariant estimator of the precision matrix Σ⁻¹.
+"""Rotation-invariant estimators of the precision matrix Σ⁻¹.
+
+Two estimators are provided: the reciprocal 1/ξ of the direct cleaned
+covariance eigenvalues (``reciprocal_precision``), and the direct formula ζ
+below (``rie_precision``).  Measured against the oracle uᵢᵀΣ⁻¹uᵢ on two-level
+Wisharts, 1/ξ has the lower error for q ≳ 0.5 and ζ for q ≲ 0.25.
 
 For a sample covariance E = XXᵀ/T with q = N/T < 1 and eigenpairs (λ_i, u_i),
 the rotation-invariant estimator of uᵢᵀ Σ⁻¹ uᵢ is
@@ -20,8 +25,9 @@ from __future__ import annotations
 import numpy as np
 
 from .._core.errors import DomainError, InvalidArgument
+from ._rie import rie_clean
 
-__all__ = ["rie_precision"]
+__all__ = ["rie_precision", "reciprocal_precision"]
 
 
 def rie_precision(lam, q, eta=None, loo=True):
@@ -53,3 +59,23 @@ def rie_precision(lam, q, eta=None, loo=True):
     # Ξ_inv positive definite and scale-covariant
     zeta = np.maximum(zeta, 1.0 / float(x.max()))
     return zeta / s
+
+
+def reciprocal_precision(lam, q, eta=None, loo=True, preserve_trace=True):
+    """Precision eigenvalues 1/ξ (unit [λ]⁻¹) from the direct cleaned spectrum.
+
+    ξ = the rotation-invariant cleaned eigenvalues (leave-one-out read,
+    renormalised to Σξ = Σλ when ``preserve_trace``), raised to at least
+    λ_min(E) before inversion: uᵀΣu ≥ λ_min(Σ) and the bottom sample eigenvalue
+    is biased downwards, so 1/ξ ≤ 1/λ_min.  Scale-covariant like ξ.
+    Returns (ζ, preserve_trace_applied)."""
+    lam = np.asarray(lam, float)
+    if lam.size == 0:
+        return lam.copy(), bool(preserve_trace)
+    if not (lam > 0).all():
+        raise DomainError("inverse=True needs a positive-definite spectrum (all eigenvalues > 0)")
+    if eta is not None and not (np.isfinite(eta) and eta > 0):
+        raise InvalidArgument(f"eta must be positive; got {eta}")
+    xi = np.asarray(rie_clean(lam, q, eta=eta, loo=loo, preserve_trace=bool(preserve_trace)), float)
+    xi = np.maximum(xi, float(lam.min()))
+    return 1.0 / xi, bool(preserve_trace)

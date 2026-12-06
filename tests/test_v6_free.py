@@ -239,11 +239,20 @@ def test_caustic_lens_law_with_legacy_on_normalised_measures():
     """old flow.shock_time(μ, caustic=True) ≡ free.caustic_time(Δ_F μ).t_c where 5.2.1 succeeds."""
     from resona._legacy._functor import call_translated
     flow = _legacy_flow()
+    n_none = 0
     for lam, w in random_measures()[:24]:
-        old = flow.shock_time((lam, w), 1e9, caustic=True)
-        new = call_translated("flow.shock_time", (lam, w), 1e9, caustic=True)
-        assert new.t_c == pytest.approx(old, rel=1e-13)
-        assert free.caustic_time((lam, w)).t_c == pytest.approx(old, rel=1e-13)
+        # 5.2.1 defaults (t_max=4.0): Δ_F injects the old horizon
+        old = flow.shock_time((lam, w), caustic=True)
+        new = call_translated("flow.shock_time", (lam, w), caustic=True)
+        if old is None:                       # value map: 5.2.1 None ↔ 6.0 (inf, not gapless)
+            n_none += 1
+            assert new.t_c == math.inf and not new.gapless
+        else:
+            assert new.t_c == pytest.approx(old, rel=1e-13)
+            assert free.caustic_time((lam, w)).t_c == pytest.approx(old, rel=1e-13)
+        # an explicit horizon is forwarded unchanged
+        old9 = flow.shock_time((lam, w), 1e9, caustic=True)
+        assert call_translated("flow.shock_time", (lam, w), 1e9, caustic=True).t_c == pytest.approx(old9, rel=1e-13)
     # beyond the horizon: 5.2.1 None ↔ 6.0 inf (not gapless)
     meas = (np.array([-1.0, 1.0]), np.array([0.5, 0.5]))
     assert flow.shock_time(meas, 0.5, caustic=True) is None

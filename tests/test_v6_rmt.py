@@ -27,79 +27,120 @@ def _oracle_precision(C, S):
 
 
 # ----------------------------------------------------------------------------- precision (inverse=True)
+def _mse(a, b):
+    return float(np.mean((a - b) ** 2))
+
+
+@pytest.mark.parametrize("precision", ["reciprocal", "zeta"])
 @pytest.mark.parametrize("N, T, min_gain", [(200, 800, 20.0), (200, 400, 40.0), (300, 330, 150.0)])
-def test_inverse_beats_naive_inversion(N, T, min_gain):
-    """MSE of ζ against the oracle uᵢᵀΣ⁻¹uᵢ is 28–270× below the naive 1/λ."""
+def test_inverse_beats_naive_inversion(N, T, min_gain, precision):
+    """MSE of both precision estimators against the oracle uᵢᵀΣ⁻¹uᵢ is 20–10⁴× below the naive 1/λ."""
     C, S = _two_level(N, T, seed=N + T)
     lam, U, orc = _oracle_precision(C, S)
-    z = rmt.clean_covariance(lam, N / T, inverse=True).eigenvalues
-    gain = np.mean((1.0 / lam - orc) ** 2) / np.mean((z - orc) ** 2)
-    assert gain > min_gain
+    z = rmt.clean_covariance(lam, N / T, inverse=True, precision=precision).eigenvalues
+    assert _mse(1.0 / lam, orc) / _mse(z, orc) > min_gain
 
 
-def test_inverse_is_not_the_reciprocal_of_the_cleaned_covariance():
-    """The precision is estimated directly, not as V diag(1/ξ) Vᵀ; both beat 1/λ."""
-    N, T = 200, 800
+def test_inverse_default_is_the_reciprocal_of_the_cleaned_covariance():
+    N, T = 200, 400
     C, S = _two_level(N, T, seed=11)
     lam, U, orc = _oracle_precision(C, S)
     q = N / T
-    z = rmt.clean_covariance(lam, q, inverse=True).eigenvalues
+    z = rmt.clean_covariance(lam, q, inverse=True)
     xi = rmt.clean_covariance(lam, q).eigenvalues
-    assert not np.allclose(z, 1.0 / xi, rtol=1e-3)
-    naive = np.mean((1.0 / lam - orc) ** 2)
-    assert np.mean((z - orc) ** 2) < naive / 20 and np.mean((1.0 / xi - orc) ** 2) < naive / 20
-    assert np.mean((z - orc) ** 2) < np.mean((1.0 / xi - orc) ** 2)
+    assert z.preserve_trace_applied is True and z.inverse is True
+    assert np.allclose(z.eigenvalues, 1.0 / np.maximum(xi, lam.min()), rtol=1e-14)
+    zf = rmt.clean_covariance(lam, q, inverse=True, preserve_trace=False)
+    xf = rmt.clean_covariance(lam, q, preserve_trace=False).eigenvalues
+    assert zf.preserve_trace_applied is False
+    assert np.allclose(zf.eigenvalues, 1.0 / np.maximum(xf, lam.min()), rtol=1e-14)
+    # the trace-preserving inversion is the default and is allowed explicitly
+    zt = rmt.clean_covariance(lam, q, inverse=True, preserve_trace=True).eigenvalues
+    assert np.array_equal(zt, z.eigenvalues)
 
 
-def test_inverse_matrix_estimates_the_precision():
+@pytest.mark.parametrize("N, T", [(200, 400), (200, 300), (300, 330)])
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_reciprocal_beats_zeta_at_large_aspect_ratio(N, T, seed):
+    """q ≥ 0.5: 1/ξ has the lower MSE against the oracle precision."""
+    C, S = _two_level(N, T, seed=seed + 100)
+    lam, U, orc = _oracle_precision(C, S)
+    q = N / T
+    rec = rmt.clean_covariance(lam, q, inverse=True, precision="reciprocal").eigenvalues
+    zeta = rmt.clean_covariance(lam, q, inverse=True, precision="zeta").eigenvalues
+    assert _mse(rec, orc) < 0.75 * _mse(zeta, orc)
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_zeta_beats_reciprocal_at_small_aspect_ratio(seed):
+    """q = 0.25: the direct ζ formula has the lower MSE (1/ξ is biased low, Jensen)."""
+    N, T = 200, 800
+    C, S = _two_level(N, T, seed=seed + 200)
+    lam, U, orc = _oracle_precision(C, S)
+    rec = rmt.clean_covariance(lam, 0.25, inverse=True, precision="reciprocal").eigenvalues
+    zeta = rmt.clean_covariance(lam, 0.25, inverse=True, precision="zeta").eigenvalues
+    assert _mse(zeta, orc) < _mse(rec, orc)
+    assert not np.allclose(zeta, rec, rtol=1e-3)
+
+
+@pytest.mark.parametrize("precision", ["reciprocal", "zeta"])
+def test_inverse_matrix_estimates_the_precision(precision):
     N, T = 120, 360
     C, S = _two_level(N, T, seed=3)
     P = np.linalg.inv(C)
-    r = rmt.clean_covariance(S, N / T, inverse=True)
-    assert r.inverse is True and r.preserve_trace_applied is False
+    r = rmt.clean_covariance(S, N / T, inverse=True, precision=precision)
+    assert r.inverse is True and r.preserve_trace_applied is (precision == "reciprocal")
     assert np.linalg.norm(r.matrix - P) < 0.5 * np.linalg.norm(np.linalg.inv(S) - P)
     assert np.allclose(r.matrix, r.matrix.T)
     assert np.linalg.eigvalsh(r.matrix).min() > 0
 
 
-def test_inverse_is_unbiased_for_white_noise():
+@pytest.mark.parametrize("precision", ["reciprocal", "zeta"])
+def test_inverse_is_nearly_unbiased_for_white_noise(precision):
     N, T = 400, 1600
     X = np.random.default_rng(4).standard_normal((N, T))
     lam = np.linalg.eigvalsh(X @ X.T / T)
-    z = rmt.clean_covariance(lam, N / T, inverse=True).eigenvalues
-    assert abs(np.mean(z) - 1.0) < 0.03
+    z = rmt.clean_covariance(lam, N / T, inverse=True, precision=precision).eigenvalues
+    assert abs(np.mean(z) - 1.0) < 0.05
     assert np.std(z) < 0.2 * np.std(1.0 / lam)
 
 
-def test_inverse_dimensional_scale_law_matrix():
+@pytest.mark.parametrize("precision", ["reciprocal", "zeta"])
+def test_inverse_dimensional_scale_law_matrix(precision):
     """Ξ_inv(10·C) = Ξ_inv(C)/10 (unit [C]⁻¹)."""
     N, T = 80, 200
     _, S = _two_level(N, T, seed=5)
-    a = rmt.clean_covariance(S, N / T, inverse=True).matrix
-    b = rmt.clean_covariance(10.0 * S, N / T, inverse=True).matrix
+    a = rmt.clean_covariance(S, N / T, inverse=True, precision=precision).matrix
+    b = rmt.clean_covariance(10.0 * S, N / T, inverse=True, precision=precision).matrix
     assert np.allclose(b, a / 10.0, rtol=1e-10, atol=1e-12 * np.abs(a).max())
 
 
+@pytest.mark.parametrize("precision", ["reciprocal", "zeta"])
 @pytest.mark.parametrize("alpha", [1e-6, 0.37, 10.0, 4e5])
-def test_inverse_scale_law_eigenvalues(alpha):
+def test_inverse_scale_law_eigenvalues(alpha, precision):
     N, T = 60, 150
     _, S = _two_level(N, T, seed=6)
     lam = np.linalg.eigvalsh(S)
-    z = rmt.clean_covariance(lam, N / T, inverse=True).eigenvalues
-    za = rmt.clean_covariance(alpha * lam, N / T, inverse=True).eigenvalues
-    assert np.allclose(za * alpha, z, rtol=1e-12)
-    # explicit eta scales with C
-    z1 = rmt.clean_covariance(lam, N / T, inverse=True, eta=0.05).eigenvalues
-    z2 = rmt.clean_covariance(alpha * lam, N / T, inverse=True, eta=0.05 * alpha).eigenvalues
-    assert np.allclose(z2 * alpha, z1, rtol=1e-12)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        z = rmt.clean_covariance(lam, N / T, inverse=True, precision=precision).eigenvalues
+        za = rmt.clean_covariance(alpha * lam, N / T, inverse=True, precision=precision).eigenvalues
+        assert np.allclose(za * alpha, z, rtol=1e-12)
+        # explicit eta scales with C
+        z1 = rmt.clean_covariance(lam, N / T, inverse=True, eta=0.05, precision=precision).eigenvalues
+        z2 = rmt.clean_covariance(alpha * lam, N / T, inverse=True, eta=0.05 * alpha,
+                                  precision=precision).eigenvalues
+        assert np.allclose(z2 * alpha, z1, rtol=1e-12)
 
 
 def test_inverse_positive_near_the_hard_edge():
     N, T = 300, 320
     _, S = _two_level(N, T, seed=7)
     lam = np.linalg.eigvalsh(S)
-    z = rmt.clean_covariance(lam, N / T, inverse=True).eigenvalues
+    z = rmt.clean_covariance(lam, N / T, inverse=True, precision="zeta").eigenvalues
     assert (z > 0).all() and z.min() >= 1.0 / lam.max() * (1 - 1e-12)
+    r = rmt.clean_covariance(lam, N / T, inverse=True).eigenvalues
+    assert (r > 0).all() and r.max() <= 1.0 / lam.min() * (1 + 1e-12)
 
 
 def test_clean_covariance_guards():
@@ -109,7 +150,13 @@ def test_clean_covariance_guards():
     with pytest.raises(E.DomainError):
         rmt.clean_covariance(lam, 1.0, inverse=True)
     with pytest.raises(E.InvalidArgument):
-        rmt.clean_covariance(lam, 0.5, inverse=True, preserve_trace=True)
+        rmt.clean_covariance(lam, 0.5, inverse=True, preserve_trace=True, precision="zeta")
+    with pytest.raises(E.InvalidArgument):
+        rmt.clean_covariance(lam, 0.5, inverse=True, precision="cholesky")
+    with pytest.raises(E.DomainError):
+        rmt.clean_covariance(lam, 1.0, inverse=True, precision="zeta")
+    with pytest.raises(E.DomainError):
+        rmt.clean_covariance(np.r_[lam, -1.0], 0.5, inverse=True, precision="zeta")
     with pytest.raises(E.InvalidArgument):
         rmt.clean_covariance(lam)
     with pytest.raises(E.InvalidArgument):

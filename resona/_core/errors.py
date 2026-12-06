@@ -24,6 +24,11 @@ Iterative non-convergence is not an error: results report ``converged``,
 
 ``UnsupportedType`` is also a ``TypeError`` and ``PrecisionLoss`` also an
 ``ArithmeticError``, the built-in classes the corresponding 5.x raise sites used.
+
+One raise site deliberately stays outside the taxonomy: the banded shift-invert
+solve of ``dynamics.biorthogonal_eigs(matrix_free=True)`` (and of the routines
+built on it) raises ``numpy.linalg.LinAlgError`` when M − σI is exactly
+singular, a numerical event during iteration rather than a bad input.
 """
 from __future__ import annotations
 

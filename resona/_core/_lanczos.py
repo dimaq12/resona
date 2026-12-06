@@ -11,6 +11,7 @@ from typing import Any, Callable, NamedTuple, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
+from .errors import DomainError, InvalidArgument, OperatorAccessError, ShapeError
 Operator = Any
 Func = Union[Callable[[np.ndarray], np.ndarray], str]
 ArrayLike = Any
@@ -523,7 +524,7 @@ def _resolve_f(f):
         return f, None
     if f in _FAMS:
         return _FAMS[f][0], f
-    raise ValueError(f"unknown f family {f!r}; use a callable or one of {list(_FAMS)}")
+    raise InvalidArgument(f"unknown f family {f!r}; use a callable or one of {list(_FAMS)}")
 
 
 def _gauss_value(al, be, f):
@@ -549,22 +550,22 @@ def _bracket(al, be, fam, support):
     """Certified [lo, hi] for ∫f dμ of ONE unit-mass tridiagonal measure."""
     func, side, which = _FAMS[fam]
     if len(al) < 3:
-        raise ValueError("certified bounds need k >= 3 Lanczos steps")
+        raise ShapeError("certified bounds need k >= 3 Lanczos steps")
     g, th_lo, th_hi = _gauss_value(al, be, func)
     a, b = (support if support is not None else (None, None))
     if which == "a":
         if a is None:
-            raise ValueError(f"f={fam!r} needs support=(a, ...) with a <= λ_min "
+            raise OperatorAccessError(f"f={fam!r} needs support=(a, ...) with a <= λ_min "
                              "(e.g. a known shift/regularizer)")
         if a >= th_lo or (fam in ("log", "sqrt", "inv") and a <= 0):
-            raise ValueError(f"support endpoint a={a} is not strictly below the "
+            raise DomainError(f"support endpoint a={a} is not strictly below the "
                              f"observed spectrum (Ritz min {th_lo:.6g}) and positive")
         r = _radau_value(al, be, func, a)
     else:
         if b is None:
-            raise ValueError(f"f={fam!r} needs support=(..., b) with b >= λ_max")
+            raise OperatorAccessError(f"f={fam!r} needs support=(..., b) with b >= λ_max")
         if b <= th_hi:
-            raise ValueError(f"support endpoint b={b} is not strictly above the "
+            raise DomainError(f"support endpoint b={b} is not strictly above the "
                              f"observed spectrum (Ritz max {th_hi:.6g})")
         r = _radau_value(al, be, func, b)
     return (min(g, r), max(g, r))
@@ -583,7 +584,7 @@ def _lanczos_at(matvec, v, k):
     if xp is None:
         nv2 = float(np.real(np.vdot(v, v)))
         if nv2 < 1e-30:
-            raise ValueError("probe/seed vector is (near) zero")
+            raise DomainError("probe/seed vector is (near) zero")
         if np.iscomplexobj(v) or is_c:
             al, be = _lanczos_herm(matvec, np.asarray(v, complex), k)
         else:
@@ -596,7 +597,7 @@ def _lanczos_at(matvec, v, k):
         v = xp.as_complex(v)
     nv2 = xp.norm(v) ** 2
     if nv2 < 1e-30:
-        raise ValueError("probe/seed vector is (near) zero")
+        raise DomainError("probe/seed vector is (near) zero")
     al, be = _lanczos_xp(matvec, v, k, xp)
     _check_finite(al, be)
     return al, be, nv2
@@ -627,7 +628,7 @@ def _gauss_from_moments(moments):
             beta[k - 1] = R[k, k] / R[k - 1, k - 1]
         theta, S = _eigh_tridiag(alpha, beta)
         return theta, S[0, :] ** 2
-    raise ValueError("moments do not determine a positive measure")
+    raise DomainError("moments do not determine a positive measure")
 
 
 # ── APPLY (matrix function on a vector — the universal solve/evolve engine) ───
@@ -659,11 +660,11 @@ def apply(matvec: Operator, f: Func, v: ArrayLike, k: int = 48,
     one block Lanczos (BLAS-3), otherwise each column is applied in turn.
 
     If v is a torch/cupy/array-API array, the whole Krylov loop runs on its
-    device and the result is returned there (float32 caveat: see `Spectral.of`).
+    device and the result is returned there (float32 caveat: see `operator.probe`).
     `matvec` may be a callable, LinearOperator, sparse matrix, or ndarray.
     """
     if k < 1:
-        raise ValueError("k must be >= 1")
+        raise InvalidArgument("k must be >= 1")
     if hasattr(matvec, "shape"):        # LinearOperator / sparse / ndarray
         matvec, _ = _as_operator(matvec)
     xp = _xp(v)
@@ -674,7 +675,7 @@ def apply(matvec: Operator, f: Func, v: ArrayLike, k: int = 48,
         return _apply_block(matvec, f, v, k, hermitian)
     nv = np.linalg.norm(v)
     if nv < 1e-15:
-        raise ValueError("probe/seed vector is (near) zero")
+        raise DomainError("probe/seed vector is (near) zero")
     N = len(v)
 
     if hermitian and (np.iscomplexobj(v) or _is_complex_operator(matvec, N)):
@@ -731,7 +732,7 @@ def _apply_block(matvec, f, V, k, hermitian):
     N, p = V.shape
     norms = np.linalg.norm(V, axis=0)
     if np.any(norms < 1e-15):
-        raise ValueError("probe/seed vector is (near) zero")
+        raise DomainError("probe/seed vector is (near) zero")
     real_sym = (hermitian and not np.iscomplexobj(V) and p > 1
                 and not _is_complex_operator(matvec, N)
                 and _supports_block(matvec, N))
@@ -787,7 +788,7 @@ def _slq_harvest(matvec, N=None, k=48, probes=8, seed=0, engine="lanczos", defla
     ``operator.HermitianSpectrum.of`` for the parameters): `probes` random
     vectors, `k` Lanczos steps each, pooled into one Gauss measure."""
     if k < 1:
-        raise ValueError("k must be >= 1")
+        raise InvalidArgument("k must be >= 1")
     _count("probes", probes)
     _count("deflate", deflate, 0)
     matvec, N = _as_operator(_snapshot(matvec), N)
@@ -800,9 +801,9 @@ def _slq_harvest(matvec, N=None, k=48, probes=8, seed=0, engine="lanczos", defla
     mv, atoms, scale, proj = matvec, None, 1.0, None
     if deflate:
         if engine != "lanczos":
-            raise ValueError("deflate requires the lanczos engine")
+            raise InvalidArgument("deflate requires the lanczos engine")
         if is_c:
-            raise ValueError("deflate: real symmetric operators only (for now)")
+            raise DomainError("deflate: real symmetric operators only (for now)")
         lam, W = _topk_pairs(matvec, N, deflate, seed=seed, xp=xp, ref=ref)
         proj = lambda X: X - W @ (W.T @ X)
         mv = lambda X: proj(matvec(proj(X)))
@@ -810,13 +811,13 @@ def _slq_harvest(matvec, N=None, k=48, probes=8, seed=0, engine="lanczos", defla
     certifiable = True
     if engine == "kpm":
         if is_c:
-            raise ValueError("engine='kpm': real symmetric operators only")
+            raise DomainError("engine='kpm': real symmetric operators only")
         block = (_supports_block(mv, N) if xp is None
                  else _supports_block_xp(mv, N, xp, ref))
         tridiags = _kpm_tridiags(mv, N, k, probes, rng, block, xp=xp, ref=ref)
         certifiable = False                # KPM recurrences describe the
     elif engine != "lanczos":              # SMOOTHED measure — no theorems
-        raise ValueError(f"unknown engine {engine!r}: 'lanczos' or 'kpm'")
+        raise InvalidArgument(f"unknown engine {engine!r}: 'lanczos' or 'kpm'")
     elif not reorth or chunk < probes:
         tridiags = _harvest_chunked(mv, N, k, probes, chunk, rng, is_c, xp, ref, proj, reorth)
         certifiable = reorth

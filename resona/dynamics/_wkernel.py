@@ -1,5 +1,5 @@
 """
-resona.wkernel — the spectral Jacobian  W[i,j] = ∂λ_i/∂k_j  (Hellmann–Feynman).
+resona.dynamics — the spectral Jacobian  W[i,j] = ∂λ_i/∂k_j  (Hellmann–Feynman).
 
 The conjugate of the matrix-free response.  For a parametric operator
 A(k) = A0 + Σ_j k_j B_j, perturbation theory gives the EXACT first-order

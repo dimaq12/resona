@@ -11,7 +11,7 @@ operational partner of that theory:
   recompute in mpmath.  Fixes ALGORITHM loss on an EXACT problem.
 
 • `rayleigh_polish` — shifted inverse iteration + Rayleigh quotient (cubic):
-  polish one eigenvalue from a Ritz seed (`resona.of`) to machine precision,
+  polish one eigenvalue from a Ritz seed (`operator.probe`) to machine precision,
   dense or matrix-free.
 
 • `joint_diag` — approximate joint diagonalization of a family of matrices by
@@ -535,7 +535,7 @@ def rayleigh_polish(A, sigma: float, N: int | None = None, iters: int = 6,
 
     Shifted inverse iteration with Rayleigh-quotient updates — cubic convergence
     for symmetric operators.  `A` is a dense/sparse matrix (real symmetric or
-    complex Hermitian; λ = Re vᴴAv) OR a matvec callable (then pass N).  Seed `sigma` from `resona.of(...).nodes` (the Ritz values).
+    complex Hermitian; λ = Re vᴴAv) OR a matvec callable (then pass N).  Seed `sigma` from `operator.probe(...).nodes` (the Ritz values).
 
     The target is the eigenvalue NEAREST `sigma`.  `iters` is a strict cap on
     the total number of shifted linear solves.  The first 2 steps (1 step when
@@ -585,8 +585,11 @@ def rayleigh_polish(A, sigma: float, N: int | None = None, iters: int = 6,
     return _rayleigh_run(A, sigma, N, iters, v0, seed, tol, symmetric, stacklevel=3)[0]
 
 
-def _rayleigh_run(A, sigma, N, iters, v0, seed, tol, symmetric, stacklevel=2):
-    """Body of rayleigh_polish; returns (lam, info) with info = {solves, scale, residual}."""
+def _rayleigh_run(A, sigma, N, iters, v0, seed, tol, symmetric, stacklevel=2, scale_free=False):
+    """Body of rayleigh_polish; returns (lam, info) with info = {solves, scale, residual}.
+
+    ``scale_free=True`` measures every threshold against u = max(|σ|, ‖A v₀‖) instead of the
+    absolute 1 of the 5.x code, so λ(αA, ασ) = α·λ(A, σ) at any scale α > 0."""
     if int(iters) != iters or iters < 0:
         raise InvalidArgument(f"rayleigh_polish needs an integer iters >= 0, got {iters!r}")
     if not tol >= 0:
@@ -685,7 +688,7 @@ def _rayleigh_run(A, sigma, N, iters, v0, seed, tol, symmetric, stacklevel=2):
         return bound, w / nw
 
     def farther_than_certified(lam, bound):
-        return abs(lam - sigma) > bound + 1e-3 * bound + 1e-13 * max(1.0, abs(lam), abs(sigma))
+        return abs(lam - sigma) > bound + 1e-3 * bound + 1e-13 * max(unit, abs(lam), abs(sigma))
 
     # ── the single loop.  `iters` caps the TOTAL number of shifted solves.
     n_anchor = 2 if iters >= 4 else 1       # steps held at the fixed shift sigma
@@ -700,11 +703,12 @@ def _rayleigh_run(A, sigma, N, iters, v0, seed, tol, symmetric, stacklevel=2):
     in_basin = False                        # contraction-rate basin test passed
     Av = np.asarray(mv(v))
     stats["scale"] = max(stats["scale"], float(np.linalg.norm(Av)))
+    unit = max(abs(sigma), stats["scale"], 1e-300) if scale_free else 1.0
     Vs, AVs = ([v], [Av]) if symmetric else (None, None)
     for _ in range(iters - 1 if left else iters):
         # the pair is already exact to rounding: the shifted operator is
         # singular, another solve can only fail — stop here
-        if np.linalg.norm(Av - lam * v) <= 1e-14 * max(1.0, abs(lam)):
+        if np.linalg.norm(Av - lam * v) <= 1e-14 * max(unit, abs(lam)):
             break
         if not state["checked"]:
             _check_hermitian(A, mv, N, dense)
@@ -735,7 +739,7 @@ def _rayleigh_run(A, sigma, N, iters, v0, seed, tol, symmetric, stacklevel=2):
             switched, anchored = False, n_anchor - 1
             continue
         v, Av = vn, Avn
-        if tol and abs(theta - lam) <= tol * max(1.0, abs(theta)):
+        if tol and abs(theta - lam) <= tol * max(unit, abs(theta)):
             lam = theta
             break
         if not switched:
@@ -761,7 +765,7 @@ def _rayleigh_run(A, sigma, N, iters, v0, seed, tol, symmetric, stacklevel=2):
             # adjoint that is singular to rounding can return a vector that is not
             AHu = np.asarray(rmv(u))
             u_rel = float(np.linalg.norm(AHu - lam * u)) / max(
-                1.0, abs(lam), float(np.linalg.norm(AHu)))
+                unit, abs(lam), float(np.linalg.norm(AHu)))
             if not u_rel <= 1e-3:
                 left_failed = u_rel
                 u = None
@@ -780,7 +784,7 @@ def _rayleigh_run(A, sigma, N, iters, v0, seed, tol, symmetric, stacklevel=2):
     nAv = float(np.linalg.norm(Av))
     stats["residual"] = float(np.linalg.norm(Av - lam * v))
     stats["scale"] = max(stats["scale"], nAv)
-    rel = stats["residual"] / max(1.0, abs(lam), nAv)
+    rel = stats["residual"] / max(unit, abs(lam), nAv)
     if not rel <= 1e-3:
         warnings.warn(
             f"rayleigh_polish did not converge to a real eigenpair: relative "

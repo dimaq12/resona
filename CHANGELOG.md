@@ -3,6 +3,85 @@
 All notable changes to resona.  The discipline throughout: every number below
 is printed by a test or a gallery stand, not asserted by hand.
 
+## [6.0.0] — 2026-12-06
+A redesign of the public surface: seven subsystems (`operator`, `free`, `rmt`,
+`algebra`, `dynamics`, `defect`, `solve`) around one shared kernel
+`resona._core`. Every 5.2.1 name keeps working, with unchanged behaviour, behind a
+`DeprecationWarning` that names its replacement. See the migration table in the README.
+Local suite: 1364 passed / 181 skipped / 1 xfailed (no GPU, no torch).
+
+### Changed
+- **Layout.** A subsystem imports only `_core`, never another subsystem; a test enforces
+  the import star. Backend dispatch, Lanczos/Arnoldi, `cgs2`, the Freivalds certificate
+  and the small exact kernels (`brentq`, `hessenberg`, `linear_sum_assignment`) are
+  implemented once in `_core`.
+- **Names.** Every entry point is a verb or a noun of its subsystem:
+  - `of` → `operator.probe`, and `cloud` → `operator.probe(hermitian=False)`;
+  - `rie_clean` / `rie_clean_additive` → `rmt.clean_covariance`;
+  - `mp_spikes` → `rmt.spikes`, and `mp_shrink` → `rmt.shrink_singular`;
+  - `polar` / `joint_diag` → `algebra`;
+  - `catastrophe_solve` → `solve.polynomial_roots_exact`;
+  - `lift.koopman` → `dynamics.koopman`, and `wkernel` / `cloud_flow` → `dynamics.*`;
+  - `sigma_min` → `defect.smallest_singular_value`.
+  The full map is in `resona._legacy._functor` and has 124 entries.
+- **Errors.** Deliberate failures raise `ResonaError` (a `ValueError`) with one of eleven
+  mutually exclusive codes. `UnsupportedType` is also a `TypeError`, and `PrecisionLoss`
+  is also an `ArithmeticError`. There is one documented exception:
+  `numpy.linalg.LinAlgError` from the banded shift-invert solve of
+  `dynamics.biorthogonal_eigs(matrix_free=True)` on an exactly singular shift.
+- **`rmt.clean_covariance(inverse=True)`** has a new keyword,
+  `precision='reciprocal' | 'zeta'`, defaulting to `'reciprocal'`. The default is the
+  reciprocal of the cleaned covariance, floored at λ_min, with its trace preserved.
+  `'zeta'` is the 5.x inverse-RIE estimator. Frobenius MSE of the precision matrix,
+  reciprocal / zeta / naive inverse:
+  - N/T = 1/2: 0.020 / 0.042;
+  - N/T = 2/3: 0.025 / 0.125;
+  - N/T = 0.91: 0.058 / 3.2;
+  - N/T = 1/4, where zeta stays slightly better: 0.0117 / 0.0105 / 0.284.
+- **`solve.nonsmooth_ravine`**: the stagnation test is relative to the remaining gap,
+  meaning progress below `stagnation_tol·(f_best − f_lower)`. Previously it was relative
+  to f(x₀). `f_lower` is read from an optional `lower_bound` attribute of the objective;
+  without one it is estimated from |f_best|.
+  - With default settings, the Eremin max-type function (κ = 10⁵, r = 25, d = 2000) now
+    reaches f − f* ≈ 2.5·10⁻¹⁰ in about 1 s; under the old rule it needed hand-tuned settings.
+  - A zero subgradient at a point worse than the best one found no longer reports
+    convergence.
+
+### Added
+- Certificates on the new results:
+  - `algebra.polar` and `algebra.joint_diag` carry a Freivalds certificate with
+    eigen-witness `(V, s)`. Its rounding bound is taken from the operands' dtype, so a
+    correct float32 factor is accepted at float32 roundoff.
+  - `operator.probe(certify=True)` attaches a `KrylovCert`.
+  - `solve.polynomial_roots_exact` returns `RootsResult.certifies`.
+  - `solve.nonsmooth_ravine(verify_quasidiff=True)` refutes Clarke points that are not
+    minima.
+- Batched stacks `(..., m, n)` in `algebra.polar`, `algebra.joint_diag`,
+  `rmt.shrink_singular` and `rmt.clean_covariance`; each member equals the unbatched call.
+- `rmt.clean_covariance` accepts complex Hermitian matrices and returns device arrays for
+  device input.
+- `defect.smallest_singular_value` accepts rectangular operators: dense, or matrix-free
+  with `rmatvec`.
+- `rmt.ConditionalSpikes`, `algebra.ProcrustesResult` and `algebra.StreamingSVDResult`
+  are exported.
+- `tools/cuda_zero_copy_check.py`: a device pass-through check of polar, probe and
+  clean_covariance on a torch tensor (CUDA or CPU torch).
+
+### Fixed
+- `solve.rayleigh_polish`: the residual and stopping thresholds are relative to the
+  operator's scale. A zero matrix or a shift of 10⁻³¹ is handled like the unit-scale
+  case. The legacy path is unchanged.
+- `solve.polynomial_roots_exact`: power-of-two rescaling before the extended-precision
+  root finder, plus a tightness test on the isolating discs. Complex roots at scale 10⁻³⁰
+  were off by 1.8·10⁻⁶ relative; they are now exact.
+- `algebra.joint_diag`: a zero or 1×1 stack no longer divides by zero.
+- Inputs that were previously accepted silently, or that crashed with a raw NumPy error,
+  now raise typed errors:
+  - batched input to `free.caustic_time` and to `defect.smallest_singular_value`
+    (`ShapeError`);
+  - a callable passed to a dense-only routine (`OperatorAccessError`);
+  - a 1×1 covariance (`ShapeError`).
+
 ## [5.2.1] — 2026-12-05
 Numerical and scale fixes; no API change (same names, signatures and return
 types; new optional keywords only at the end: `minres(atol=0.0)` and the

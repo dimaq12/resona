@@ -23,6 +23,13 @@ class Spectral(HermitianSpectrum):
     ``s.shock_time`` → ``free.shock_time`` / ``free.caustic_time``, ``s.levels`` → ``rmt.levels``,
     ``s.condition(polish=True)`` → ``solve.rayleigh_polish`` on the edges."""
 
+    def trace(self, f, with_err: bool = False):
+        """Tr f(A) = N · Σ w·f(node); ``with_err=True`` → (value, stderr).
+
+        The 5.x signature: the certified bracket is read with `trace_certified`
+        (``trace(certified=True)`` is a 6.0 spelling and raises TypeError here)."""
+        return HermitianSpectrum.trace(self, f, with_err=with_err)
+
     def boxplus(self, other: "Spectral", order: int = 6, as_spectral: bool = False):
         """A ⊞ B — free additive convolution at the MEASURE level: moments of the
         sum from the two spectra alone, no joint matvec (κ_n add).  Exact when

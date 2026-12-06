@@ -1,5 +1,5 @@
 """
-resona.cost — the Extraction Law: how hard is the answer to extract?
+resona.solve — the Extraction Law: how hard is the answer to extract?
 
 The answer pre-exists in the resolvent field G(z)=(z−A)⁻¹; a solver only EXTRACTS
 from it.  The cost of extracting to accuracy ε near a query z follows

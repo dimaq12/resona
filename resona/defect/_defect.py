@@ -126,11 +126,68 @@ def _adjoint(A, N, rmatvec, seed=0):
     return A
 
 
+def _put_rect_eye(m, n, like):
+    """The m×n identity I_{m×n} on like's device and dtype."""
+    from .._core._backend import _put, _xp
+    E = np.eye(m, n)
+    return E if _xp(like) is None else _put(E, like)
+
+
+def _output_dim(A, N):
+    """Length of A(x) for a host matvec (None for a device operator: square only)."""
+    from .._core._backend import _probe_operator
+    _, xp, _ = _probe_operator(A, N)
+    if xp is not None:
+        return None
+    return int(np.asarray(A(np.zeros(N))).shape[0])
+
+
+def _rect_sigma_min(A, z, n, m, rmatvec, k, seed):
+    """σ_min(A − z·I_{m×n}) of a host matrix-free A: Cⁿ → Cᵐ, m ≠ n, through the
+    smaller Gram operator (BᴴB on Cⁿ for m > n, BBᴴ on Cᵐ for m < n), realified."""
+    from .._core._krylov import _eigsh_random_start
+    rmv = rmatvec
+    if rmv is None:
+        cand = getattr(A, "rmatvec", None)
+        if cand is None and getattr(A, "H", None) is not None:
+            cand = getattr(A.H, "matvec", None)
+        rmv = cand if callable(cand) else None
+    if rmv is None:
+        raise OperatorAccessError(f"sigma_min of a rectangular ({m}×{n}) matrix-free operator needs its "
+                                  "adjoint: pass rmatvec")
+    zc = complex(z)
+    p = min(m, n)
+
+    def B(w):                                    # Cⁿ → Cᵐ:  (A − z·I_{m×n}) w
+        out = np.array(A(w), dtype=complex)
+        out[:p] -= zc * w[:p]
+        return out
+
+    def BH(u):                                   # Cᵐ → Cⁿ:  (A − z·I_{m×n})ᴴ u
+        out = np.array(rmv(u), dtype=complex)
+        out[:p] -= zc.conjugate() * u[:p]
+        return out
+
+    first, second, d = (B, BH, n) if m > n else (BH, B, m)
+
+    def op(x):
+        if x.ndim == 2:
+            return np.column_stack([op(c) for c in x.T])
+        y = second(first(x[:d] + 1j * x[d:]))
+        return np.concatenate([y.real, y.imag])
+
+    v0 = np.random.default_rng(seed).standard_normal(2 * d)
+    lam, _ = _eigsh_random_start(op, 2 * d, "SA", v0, tol=1e-12, ncv=min(max(k, 36), 2 * d), maxiter=60)
+    return float(np.sqrt(max(float(lam[0]), 0.0)))
+
+
 def sigma_min(A, z, N: int | None = None, rmatvec: Callable | None = None,
               k: int = 96, seed: int = 0) -> float:
     """Smallest singular value of (A − zI).
 
-    A : square ndarray (exact, via SVD) OR a matvec callable (then pass N and,
+    A : 2-D ndarray (exact, via SVD; for an m×n matrix the shift is z·I_{m×n}
+    and the value is the min(m, n)-th singular value) OR a matvec callable
+    (a rectangular matvec Cᴺ → Cᵐ needs ``rmatvec``) (then pass N and,
     for a NON-symmetric operator, `rmatvec` for A*x — σ_min needs both actions).
     An operator object with its own adjoint (``A.rmatvec`` / ``A.H``, e.g. a
     scipy ``LinearOperator``) supplies it automatically; a bare callable
@@ -144,7 +201,13 @@ def sigma_min(A, z, N: int | None = None, rmatvec: Callable | None = None,
     from .._core._backend import _asarray, _astype, _eye, _put, _probe_operator, _svdvals
     if not callable(A):
         M = _astype(_asarray(A), _cdt(A))                    # a device matrix: SVD on its device
-        M = M - z * _eye(M.shape[0], M)
+        if len(M.shape) != 2:
+            raise ShapeError(f"sigma_min needs one 2-D matrix (no batch axes), got shape {tuple(M.shape)}")
+        m, n = M.shape
+        if m == n:
+            M = M - z * _eye(n, M)
+        else:                                               # rectangular: A − z·I_{m×n}
+            M = M - z * _put_rect_eye(m, n, M)
         return float(_svdvals(M)[-1])
     if N is None:
         raise OperatorAccessError("sigma_min(matvec, ...) needs N")
@@ -155,6 +218,9 @@ def sigma_min(A, z, N: int | None = None, rmatvec: Callable | None = None,
         raise InvalidArgument(f"k (Lanczos basis size) must be positive; got {k}")
     from .._core._backend import _realified_AHA
     from .._core._krylov import _eigsh_random_start
+    m_out = _output_dim(A, N)
+    if m_out is not None and m_out != N:
+        return _rect_sigma_min(A, z, N, m_out, rmatvec, int(k), seed)
     rmatvec = _adjoint(A, N, rmatvec, seed)
     AHA = _realified_AHA(A, rmatvec, N, z)          # one complex A and one A* call per step (C-linear)
     rng = np.random.default_rng(seed)

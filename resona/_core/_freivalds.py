@@ -23,7 +23,7 @@ import numpy as np
 
 from ._backend import _host
 
-__all__ = ["freivalds", "freivalds_identity", "FreivaldsCertificate", "FREIVALDS_K", "FREIVALDS_SEED"]
+__all__ = ["freivalds", "freivalds_identity", "unit_roundoff", "FreivaldsCertificate", "FREIVALDS_K", "FREIVALDS_SEED"]
 
 U_RO = float(np.finfo(float).eps) / 2
 FREIVALDS_K = 30
@@ -47,6 +47,19 @@ class FreivaldsCertificate:
         return bool(self.accept)
 
 
+def unit_roundoff(*arrays) -> float:
+    """Unit roundoff u = eps/2 of the working precision of ``arrays``.
+
+    The precision is the widest real floating type among the operands (at
+    least single precision); integer operands count as float64.
+    """
+    dts = [np.asarray(_host(a)).real.dtype for a in arrays]
+    dt = np.result_type(*dts, np.float32) if dts else np.float64
+    if not np.issubdtype(dt, np.floating):
+        dt = np.float64
+    return float(np.finfo(dt).eps) / 2
+
+
 def _ratio(res, tau):
     return res / max(tau, 1e-300)
 
@@ -54,13 +67,15 @@ def _ratio(res, tau):
 def freivalds_identity(lhs: Callable, rhs: Callable, dim: int, *, inner: int,
                        lhs_bound: Optional[Callable] = None, rhs_bound: Optional[Callable] = None,
                        k: int = FREIVALDS_K, seed: int = FREIVALDS_SEED, slack: float = 1.0,
-                       rng=None) -> float:
+                       rng=None, u: float = U_RO) -> float:
     """Worst ratio ‖L r − R r‖ / τ over k Gaussian probes r ∈ R^dim.
 
     ``lhs(r)``, ``rhs(r)`` apply the two sides; ``lhs_bound(|r|)``,
     ``rhs_bound(|r|)`` apply their entry-wise absolute values (|L||r|, |R||r|)
     and fix the rigorous rounding bound; when omitted the bound falls back to
-    4(inner + 2)·u·(‖L r‖ + ‖R r‖).  A ratio ≤ 1 accepts.
+    4(inner + 2)·u·(‖L r‖ + ‖R r‖).  ``u`` is the unit roundoff of the
+    arithmetic the two sides were computed in (float64 by default; pass
+    ``unit_roundoff(*operands)`` for single precision).  A ratio ≤ 1 accepts.
     """
     rng = np.random.default_rng(seed) if rng is None else rng
     worst = 0.0
@@ -70,10 +85,10 @@ def freivalds_identity(lhs: Callable, rhs: Callable, dim: int, *, inner: int,
         res = float(np.linalg.norm(lr - rr))
         if lhs_bound is not None and rhs_bound is not None:
             ar = np.abs(r)
-            tau = slack * 4.0 * (inner + 2) * U_RO * float(np.linalg.norm(
+            tau = slack * 4.0 * (inner + 2) * u * float(np.linalg.norm(
                 np.asarray(lhs_bound(ar)) + np.asarray(rhs_bound(ar))))
         else:
-            tau = slack * 4.0 * (inner + 2) * U_RO * (float(np.linalg.norm(lr)) + float(np.linalg.norm(rr)))
+            tau = slack * 4.0 * (inner + 2) * u * (float(np.linalg.norm(lr)) + float(np.linalg.norm(rr)))
         worst = max(worst, _ratio(res, tau))
     return worst
 
@@ -90,11 +105,14 @@ def freivalds(X, factor, V, s, *, k: int = FREIVALDS_K, seed: int = FREIVALDS_SE
     ``orthogonality``  Vᴴ(V r) = r
     ``identity``       X(V r) = factor(V(s ∘ r))
 
+    The rounding bounds use the unit roundoff of the operands' precision, so
+    a correct single-precision factor is accepted at its own accuracy.
     O(k·(m + n)·r) work.  Host arrays; device arrays are read to the host.
     A planted sign flip of one singular pair makes P indefinite: the honest
     witness then fails ``psd`` and a forged one (|s|) fails ``identity``.
     """
     X, Q, V, s = (np.asarray(_host(a)) for a in (X, factor, V, s))
+    u = unit_roundoff(X, Q, V)
     s = np.asarray(s).real.astype(float)
     m = X.shape[0]
     n = V.shape[0]
@@ -103,14 +121,14 @@ def freivalds(X, factor, V, s, *, k: int = FREIVALDS_K, seed: int = FREIVALDS_SE
     aX, aQ, aV, a_s = np.abs(X), np.abs(Q), np.abs(V), np.abs(s)
     scale = float(a_s.max()) if s.size else 0.0
     neg = float(max(0.0, -float(s.min()))) if s.size else 0.0
-    psd = _ratio(neg, slack * 4.0 * (m + 2) * U_RO * max(scale, 1e-300)) if neg > 0 else 0.0
+    psd = _ratio(neg, slack * 4.0 * (m + 2) * u * max(scale, 1e-300)) if neg > 0 else 0.0
     orth = freivalds_identity(lambda r: V.conj().T @ (V @ r), lambda r: r, r_dim, inner=n,
                               lhs_bound=lambda ar: aV.T @ (aV @ ar), rhs_bound=lambda ar: ar,
-                              k=k, slack=slack, rng=rng)
+                              k=k, slack=slack, rng=rng, u=u)
     ident = freivalds_identity(lambda r: X @ (V @ r), lambda r: Q @ (V @ (s * r)), r_dim, inner=m + n,
                                lhs_bound=lambda ar: aX @ (aV @ ar),
                                rhs_bound=lambda ar: aQ @ (aV @ (a_s * ar)),
-                               k=k, slack=slack, rng=rng)
+                               k=k, slack=slack, rng=rng, u=u)
     ratios = {"psd": psd, "orthogonality": orth, "identity": ident}
     return FreivaldsCertificate(accept=all(v <= 1.0 for v in ratios.values()), ratios=ratios,
                                 k=int(k), seed=int(seed))

@@ -26,7 +26,12 @@ def koopman(snapshots, *, dt=1.0, affine=True, denoise=False, rank=None, rtol=1e
     'optshrink') replaces X₀ by its shrinkage estimate, η = w ∘ s with the
     weights of the chosen shrinker (floored at 1/2 in the inverse, so a
     barely kept, noise-dominated mode is not amplified into a spurious
-    multiplier); r_mp is the number of modes the shrinker keeps.
+    multiplier); r_mp is the number of modes the shrinker keeps.  In the
+    heavy-noise, wide-record regime (many features, few snapshots, noise
+    comparable to the mean signal) the 1/w correction over-corrects the
+    attenuation and can push the multipliers of a stable system out of the
+    unit disc; plain truncation (``denoise=False, rank=r_mp``) is the better
+    choice there.
     ``rtol`` is the relative singular-value cut s > rtol·s₁; ``rank`` caps the
     signal rank, so r = min(r_rtol, rank, r_mp).  ``dt`` turns multipliers
     into rates = log(multipliers)/dt.

@@ -1,7 +1,7 @@
 """
 resona.operator — the response transform: matrix-free operator spectroscopy.
 
-`Spectral.of(A)` takes an operator (black-box matvec) to its spectral measure
+`operator.probe(A)` takes an operator (black-box matvec) to its spectral measure
 (stochastic Lanczos / Gauss quadrature) — matrix-free — and every spectral
 functional is read from it.  The Fourier analogy, stated precisely: as the
 characteristic function's logarithm makes convolution of INDEPENDENT variables
@@ -10,7 +10,7 @@ operators additive / multiplicative (R_{A⊞B} = R_A + R_B, S_{A⊠B} = S_A·S_B
 solved by Biane–Pastur subordination — so A+B and A·B are read unformed.
 
 One object.  Three verbs:
-    s = Spectral.of(matvec, N)     # PROBE   — harvest the field   (like fft)
+    s = probe(matvec, N)            # PROBE   — harvest the field   (like fft)
     s + t   ;   s @ t              # COMPOSE — A+B, A·B  (never formed, never eig'd)
     s.trace(f) ; s.density(x) ; s.extreme() ; s.moment(p)   # READ   (like ifft)
 
@@ -189,7 +189,7 @@ class HermitianSpectrum:
 
         `matvec` may equally be a scipy LinearOperator, a sparse matrix, or a
         dense array — then N is read off `.shape` and may be omitted
-        (``resona.of(L)``).  A bare callable still needs N.  An explicit dense
+        (``operator.probe(L)``).  A bare callable still needs N.  An explicit dense
         array (numpy, torch, cupy) is copied once on its own device, so the
         returned object is immune to later in-place changes of the caller's
         array (``A *= 2``); callables and operator objects are kept as given.
@@ -305,9 +305,6 @@ class HermitianSpectrum:
         other).
         """
         if certified is not False or support is not None:
-            if type(self).__module__.startswith("resona._legacy"):      # the 5.x class keeps its 2.0 contract
-                raise TypeError("trace() got an unexpected keyword argument 'certified'; "
-                                "use trace_certified")
             if certified is not True:
                 if certified is not False:
                     raise InvalidArgument(f"certified must be True or False, got {certified!r}")
@@ -692,7 +689,7 @@ def local_spectrum(matvec: Operator, v: ArrayLike, k: int = 48
 
     One Lanczos from v → Ritz nodes + first-component² weights.  This is the
     vector-resolved response; with v = e_i it is the LOCAL density of states
-    (LDOS) at site i.  ``Spectral.of`` averages this over random v (→ the trace);
+    (LDOS) at site i.  ``operator.probe`` averages this over random v (→ the trace);
     here you choose v.  Returns (nodes, weights), weights summing to ‖v‖²-norm 1.
     """
     if k < 1:
@@ -768,7 +765,7 @@ def from_measure(nodes: ArrayLike, weights: ArrayLike, k: Optional[int] = None,
     Run Lanczos on diag(nodes) from the start vector √weights — the exact
     inverse of the e₀-MEASURE read (the Stieltjes / Gauss-quadrature
     construction: `from_measure(*local_spectrum(J, e0))` recovers (α, β)).
-    `Spectral.of`'s random-probe average recovers the NODES of J but pushes
+    `operator.probe`'s random-probe average recovers the NODES of J but pushes
     weights toward 1/N — it is not the inverse for non-uniform weights;
     `local_spectrum` is.  Recovers a
     well-conditioned / smooth operator to ~machine precision; the long recurrence

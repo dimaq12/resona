@@ -16,6 +16,8 @@ from typing import Any, Callable, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
+from .errors import InvalidArgument, NonFiniteInput, OperatorAccessError, ShapeError
+
 Operator = Any
 Func = Union[Callable[[np.ndarray], np.ndarray], str]
 ArrayLike = Any
@@ -29,7 +31,7 @@ def _check_finite(*arrays):
     """Refuse NaN / Inf in harvested recurrence coefficients (host arrays)."""
     for a in arrays:
         if a is not None and not np.all(np.isfinite(np.asarray(a))):
-            raise ValueError("operator produced non-finite values")
+            raise NonFiniteInput("operator produced non-finite values")
 
 
 def _supports_block(matvec, N):
@@ -495,16 +497,16 @@ def _as_operator(A, N=None):
     matrix) is refused with a ValueError naming the shape."""
     if callable(A) and not hasattr(A, "shape"):
         if N is None:
-            raise ValueError("a bare matvec callable needs N (the dimension); "
+            raise OperatorAccessError("a bare matvec callable needs N (the dimension); "
                              "operator objects (LinearOperator / sparse / "
                              "ndarray) carry it in .shape")
         return A, int(N)
     shp = tuple(int(d) for d in A.shape)
     if len(shp) != 2 or shp[0] != shp[1]:
-        raise ValueError(f"expected a 2-D square matrix, got shape {shp}")
+        raise ShapeError(f"expected a 2-D square matrix, got shape {shp}")
     n = shp[0]
     if N is not None and int(N) != n:
-        raise ValueError(f"N={N} contradicts the operator's shape {A.shape}")
+        raise ShapeError(f"N={N} contradicts the operator's shape {A.shape}")
     if hasattr(A, "matvec"):
         return A.matvec, n
     mv = lambda v, A=A: A @ v
@@ -516,13 +518,13 @@ def _as_operator(A, N=None):
 def _positive(name, value):
     """Refuse a non-positive (or NaN) real parameter with a clear message."""
     if not (np.ndim(value) == 0 and float(value) > 0.0):
-        raise ValueError(f"{name} must be positive; got {value!r}")
+        raise InvalidArgument(f"{name} must be positive; got {value!r}")
 
 
 def _count(name, value, lo=1):
     """Refuse an integer parameter below ``lo``."""
     if int(value) < lo:
-        raise ValueError(f"{name} must be >= {lo}; got {value!r}")
+        raise InvalidArgument(f"{name} must be >= {lo}; got {value!r}")
 
 
 def _snapshot(A):
@@ -547,7 +549,7 @@ def _fingerprint(pair):
     y = _asarray(y)
     ny = _norm(y)
     if not np.isfinite(ny):
-        raise ValueError("operator produced non-finite values")
+        raise NonFiniteInput("operator produced non-finite values")
     try:
         yc = _copy(y)
     except Exception:                       # minimal array types: arithmetic makes the copy

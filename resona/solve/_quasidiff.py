@@ -26,6 +26,8 @@ from __future__ import annotations
 
 import itertools
 
+import math
+
 import numpy as np
 
 __all__ = ["min_norm_point", "dr_inclusion", "refute_by_quotients"]
@@ -166,6 +168,29 @@ def dr_inclusion(lower, upper, rtol=1e-9, seed=0):
     return dict(stationary=bool(stationary), rate=-worst, witness=witness, complete=complete)
 
 
+def refute_by_quotients_ladder(fun, x, f0, g, t, kink_tol, n_dirs=32, seed=0, ratio=2.0 ** -16, rungs=64):
+    """Scale-free Dini refutation: the quotient test at steps t, t·ratio, t·ratio², …
+
+    A step longer than the distance to the next kink can hide a descent
+    direction (the probe lands beyond the kink); the ladder walks the step down
+    while some probe still rises above its rounding noise and stops at the first
+    refutation, when every probe is flat (a smooth stationary point read below
+    its curvature) or after ``rungs`` rungs.  Later rungs reuse −g/‖g‖ and four
+    random pairs.  Returns the dict of ``refute_by_quotients`` plus ``step``."""
+    total = 0
+    tj = float(t)
+    for j in range(int(rungs)):
+        res = refute_by_quotients(fun, x, f0, g, tj, kink_tol, n_dirs=n_dirs if j == 0 else 4, seed=seed + j)
+        total += res["n_probes"]
+        res["n_probes"], res["step"] = total, tj
+        if res["refuted"] or not res.get("rising", False) or res.get("exhausted", False):
+            return res
+        tj *= ratio
+        if tj <= 0.0 or not math.isfinite(tj) or tj < 1e-300 * max(float(np.linalg.norm(x)), 1e-300):
+            return res
+    return res
+
+
 def refute_by_quotients(fun, x, f0, g, t, kink_tol, n_dirs=32, seed=0):
     """Dini refutation from a pair oracle: (f(x + t d) − f(x))/t on −g/‖g‖ and ±n_dirs random units.
 
@@ -182,14 +207,16 @@ def refute_by_quotients(fun, x, f0, g, t, kink_tol, n_dirs=32, seed=0):
         v = rng.standard_normal(d)
         v /= np.linalg.norm(v)
         dirs += [v, -v]
-    best, wit, n = 0.0, None, 0
+    best, wit, n, rising, exhausted = 0.0, None, 0, False, False
     for v in dirs:
         f1 = fun(x + t * v)
         n += 1
         if f1 is None:
+            exhausted = True
             break
         drop = f1 - f0
         noise = 8.0 * _EPS * max(abs(f0), abs(f1)) + kink_tol * ng * t
         if drop < -noise and drop / t < best:
             best, wit = drop / t, v
-    return dict(refuted=wit is not None, rate=best, witness=wit, n_probes=n)
+        rising = rising or drop > noise
+    return dict(refuted=wit is not None, rate=best, witness=wit, n_probes=n, rising=rising, exhausted=exhausted)

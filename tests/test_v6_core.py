@@ -271,7 +271,8 @@ def test_public_names_resolve():
 LOCKED = {
     "algebra.polar": "(X, *, denoise=False, solver='auto', rank=None, power_iterations=1, rtol=None)",
     "rmt.clean_covariance": "(C, aspect_ratio=None, *, mode='multiplicative', inverse=False, "
-                            "preserve_trace=None, noise_sigma=None, loo=True, eta=None)",
+                            "preserve_trace=None, noise_sigma=None, loo=True, eta=None, "
+                            "precision='reciprocal')",
     "dynamics.koopman": "(snapshots, *, dt=1.0, affine=True, denoise=False, rank=None, rtol=1e-10)",
     "free.caustic_time": "(spectrum, *, t_max=None)",
     "free.shock_time": "(spectral, *, t_max=4.0, eta=0.002)",
@@ -380,7 +381,7 @@ def test_clean_covariance_guards():
     with pytest.raises(E.DomainError):
         resona.rmt.clean_covariance(lam, 1.5, inverse=True)
     with pytest.raises(E.InvalidArgument):
-        resona.rmt.clean_covariance(lam, 0.5, inverse=True, preserve_trace=True)
+        resona.rmt.clean_covariance(lam, 0.5, inverse=True, preserve_trace=True, precision="zeta")
     C = np.diag(lam)
     r = resona.rmt.clean_covariance(C, 0.3)
     assert r.matrix.shape == (10, 10) and np.allclose(np.linalg.eigvalsh(r.matrix), np.sort(r.eigenvalues))

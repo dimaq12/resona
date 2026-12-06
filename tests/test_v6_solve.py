@@ -89,7 +89,7 @@ def _clarke(cls, d=50, seed=0):
 # ----------------------------------------------------------------------------- the headline regressions
 def test_eremin_ravine_kappa_1e5_r25_d2000_reaches_1e_minus_8():
     P = Eremin(2000, r=25, kappa=1e5, seed=0)
-    res = solve.nonsmooth_ravine(P, np.zeros(2000), stagnation_tol=0.0)
+    res = solve.nonsmooth_ravine(P, np.zeros(2000))                # all defaults
     assert res.f < 1e-8
     assert np.max(np.abs(P.A @ (res.x - P.xs))) < 1e-9          # on the kink walls
     assert res.iterations <= 1500 and res.calls >= res.iterations
@@ -179,6 +179,33 @@ def test_stagnation_detector_never_marks_convergence():
     assert res.converged is False
     loose = solve.nonsmooth_ravine(P, np.zeros(300), stagnation_tol=1e-2)
     assert loose.stop_reason == "stagnation" and not loose.converged and loose.iterations < res.iterations
+
+
+def test_stagnation_is_relative_to_the_gap_not_to_f_x0():
+    """The window test compares the progress with the remaining gap |f_best − f_lower| (or
+    |f_best| + progress), so a large f(x0) no longer stops the run early."""
+    from resona.solve._ravine import _stagnated
+    assert not _stagnated(1e-3, 9e-4, None, 1e-10)          # old rule (scale |f(x0)|=2e6) stopped here
+    assert _stagnated(1.0, 1.0, None, 1e-10)                 # no progress at all
+    assert _stagnated(0.0, 0.0, None, 1e-10)                 # f_best = 0 exactly: Δ = 0 stops
+    assert not _stagnated(100.0 + 2e-8, 100.0 + 1e-8, None, 1e-10)
+    assert _stagnated(100.0 + 2e-8, 100.0 + 1e-8, 100.0, 1.5)   # known lower bound: gap 1e-8
+
+
+def test_known_lower_bound_is_used_by_the_stagnation_test():
+    class Bounded(Eremin):
+        lower_bound = 0.0
+    P = Bounded(300, r=25, kappa=1e5, seed=1)
+    res = solve.nonsmooth_ravine(P, np.zeros(300))
+    assert res.f < 1e-8 and not res.converged
+    tight = solve.nonsmooth_ravine(P, np.zeros(300), stagnation_tol=1e-3)
+    assert tight.stop_reason == "stagnation" and not tight.converged
+    assert tight.iterations <= res.iterations
+
+    class Broken(Eremin):
+        lower_bound = float("nan")
+    with pytest.raises(E.InvalidArgument):
+        solve.nonsmooth_ravine(Broken(30, r=6, seed=1), np.zeros(30))
 
 
 def test_shiryaev_roberts_is_a_diagnostic_flag_only():

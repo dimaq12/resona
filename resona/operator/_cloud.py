@@ -1,10 +1,10 @@
 """
-resona.cloud — the non-Hermitian probe: a complex Ritz CLOUD.
+operator.probe(..., hermitian=False) — the non-Hermitian probe: a complex Ritz CLOUD.
 
 THE WARNING COMES FIRST.  For a non-normal operator, Ritz values are NOT
 eigenvalue estimates in the Hermitian sense: they live in the numerical range
 and can sit far from any eigenvalue — that distance IS the pseudospectrum
-phenomenon (see `resona.defect.pseudospectrum_radius`, the ε^{1/q} bloom).
+phenomenon (see `defect.pseudospectral_radius`, the ε^{1/q} bloom).
 This module therefore ships a deliberately SMALL object: probe + read only.
 There is no compose — free probability for non-normal operators without
 extra structure does not exist, and we do not fake it.
@@ -268,7 +268,7 @@ class Cloud:
         the transient-growth dial.  ω(A) ≥ spectral abscissa, with a gap
         exactly when the operator is non-normal (then transients grow even
         though every eigenvalue decays).  For eigenvalue-level stability of a
-        non-normal operator use `defect.pseudospectrum_radius`."""
+        non-normal operator use `defect.pseudospectral_radius`."""
         return float(np.max(self.nodes.real))
 
     def __repr__(self):
