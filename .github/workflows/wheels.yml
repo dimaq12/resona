@@ -39,6 +39,7 @@ jobs:
         env:
           CIBW_BUILD: "cp311-*"
           CIBW_SKIP: "*-musllinux_* *-win32 *_i686"
+          CIBW_MANYLINUX_X86_64_IMAGE: "manylinux_2_28"   # numpy ships binary wheels (OpenBLAS) for 2_28, not 2014
           CIBW_TEST_REQUIRES: "pytest"
           CIBW_ENVIRONMENT: "CI=true OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1"
           CIBW_TEST_COMMAND: "python -c \"import resona._accel\" && pytest {project}/tests -q -k \"not wall_clock_budget\""
