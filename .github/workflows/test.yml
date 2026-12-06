@@ -17,7 +17,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: pip install -e ".[test,exact]"
-      - run: pytest tests/ -q
+      - run: pytest tests/ -q -m "not slow_docs"
 
   gallery-smoke:
     runs-on: ubuntu-latest

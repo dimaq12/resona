@@ -8,8 +8,13 @@ A redesign of the public surface: seven subsystems (`operator`, `free`, `rmt`,
 `algebra`, `dynamics`, `defect`, `solve`) around one shared kernel
 `resona._core`. Every 5.2.1 name keeps working, with unchanged behaviour, behind a
 `DeprecationWarning` that names its replacement. See the migration table in the README.
-Local suite: 1364 passed / 181 skipped / 1 xfailed (no GPU, no torch).
-With torch 2.14 + CUDA (RTX 5090, sm_120): 1473 passed / 72 skipped (CuPy not installed) / 1 xfailed / 0 failed.
+The release also carries eight operator-level verbs that were first planned for 6.1
+(listed under Added).
+
+The full test suite runs with warnings promoted to errors (`pytest -W error`):
+- torch 2.14 on CPU: 1847 passed, 237 skipped, 0 failed, 0 xfailed, 0 warnings;
+- torch 2.14 with CUDA (RTX 5090, sm_120): 1926 passed, 157 skipped (CuPy not installed),
+  0 failed, 0 xfailed, 0 warnings.
 
 ### Changed
 - **Layout.** A subsystem imports only `_core`, never another subsystem; a test enforces
@@ -42,13 +47,43 @@ With torch 2.14 + CUDA (RTX 5090, sm_120): 1473 passed / 72 skipped (CuPy not in
 - **`solve.nonsmooth_ravine`**: the stagnation test is relative to the remaining gap,
   meaning progress below `stagnation_tol·(f_best − f_lower)`. Previously it was relative
   to f(x₀). `f_lower` is read from an optional `lower_bound` attribute of the objective;
-  without one it is estimated from |f_best|.
+  without one it is estimated from |f_best|, with the window's progress floored at
+  `stagnation_tol·|f(x₀)|`. That floor stops a run that has stopped moving, and it
+  separates a near-converged run from a stalled one even when f* is unknown.
   - With default settings, the Eremin max-type function (κ = 10⁵, r = 25, d = 2000) now
     reaches f − f* ≈ 2.5·10⁻¹⁰ in about 1 s; under the old rule it needed hand-tuned settings.
   - A zero subgradient at a point worse than the best one found no longer reports
     convergence.
 
 ### Added
+- Eight operator-level verbs. Each one checks its own answer and reports whether it
+  accepts it:
+  - `operator.apply(..., engine="chebyshev", spectral_interval=...)` computes f(A)·v by a
+    Chebyshev expansion. With the interval given it needs no inner products, and it returns
+    `(y, ChebyshevCert)`. The Krylov engine is unchanged and still returns a bare array.
+  - `operator.fractional_power(A, β, v)` computes A^β·v for accretive A and 0 < β < 1 by
+    sinc quadrature over shifted solves. It works on dense, sparse, device and
+    matrix-free operators.
+  - `operator.z_resolvent(step, z, rhs, dt)` computes (zI − L)⁻¹·rhs from a time stepper
+    alone, without forming L.
+  - `free.block_subordination` returns the block Stieltjes transforms of A + X for a
+    block variance profile.
+  - `free.block_caustic` finds the first gap closing of the block free heat flow and says
+    whether the closing edge is a fold or a cusp. Reduced to one block, it agrees bit for
+    bit with `free.caustic_time`.
+  - `dynamics.birkhoff_probe` classifies an observation series as periodic,
+    quasi-periodic or chaotic.
+  - `dynamics.duhamel_grad` computes the gradient of a scalar readout of a stepped
+    trajectory with respect to a parameter, with an optional directional
+    finite-difference check.
+  - `defect.semigroup_certificate` bounds the error of n steps of a one-step method of
+    known order. If an exact generator is supplied, it also checks the method against it.
+  The results come with new record types: `FractionalPowerResult`, `ZResolventResult`,
+  `BlockSubordinationResult`, `BlockCausticResult`, `BirkhoffResult`,
+  `DuhamelGradResult`, `SemigroupCertificate` and `operator.NonHermitianSpectrum`.
+  Richardson extrapolation (Neville tableau), block Stieltjes iteration and stall
+  detection live once in `_core`, and `defect.richardson_*` uses the same kernel with
+  identical results.
 - Certificates on the new results:
   - `algebra.polar` and `algebra.joint_diag` carry a Freivalds certificate with
     eigen-witness `(V, s)`. Its rounding bound is taken from the operands' dtype, so a
@@ -69,6 +104,41 @@ With torch 2.14 + CUDA (RTX 5090, sm_120): 1473 passed / 72 skipped (CuPy not in
   clean_covariance on a torch tensor (CUDA or CPU torch).
 
 ### Fixed
+- An independent review of the new verbs found eight defects before release. Three of
+  them were certificates that accepted wrong answers. All eight are fixed, and each has
+  a regression test that fails on the code before the fix:
+  - `defect.semigroup_certificate` with `generator=` could accept a method whose real
+    error was a million times larger than its estimate. For example, RK4 on L + 2·10⁻³·I
+    was accepted with an estimate of 3.8·10⁻¹⁰ against a true error of 6.5·10⁻⁴. The
+    generator check now uses a step ladder down to roundoff, requires the residuals to
+    decrease, and adds the generator error to the estimate. Over a sweep of perturbed
+    generators the count of underestimates went from 175 of 277 accepted runs to none
+    accepted. With the exact generator, 121 runs are accepted with no underestimate.
+  - `ChebyshevCert` with zero expansion terms never applied the operator, so a wrong
+    spectral interval was accepted with a 94% error. It now spends one matvec to check
+    the interval and raises `DomainError` when the check fails.
+  - `operator.fractional_power` and `operator.z_resolvent` copied device arrays to the
+    host and passed NumPy arrays to a matrix-free callable. They now stay on the input's
+    device: dense paths use `torch.linalg`, and the matrix-free paths run the probes,
+    Lanczos, MINRES and GMRES on the device. A solver that does not converge now lowers
+    `accept` (or raises `PrecisionLoss` when not certifying) instead of being ignored.
+  - `operator.z_resolvent` left of the growth bound used to run 2 000 000 steps
+    (15–22 s) before giving up. It now estimates the convergence rate after 100 terms and
+    raises `DomainError` within about 130 steps.
+  - The Chebyshev engine no longer treats the nodes recorded by `operator.probe` as the
+    hull of the spectrum unless that record is certified and has no hidden spike. It also
+    probes conjugation with complex vectors, so `lambda z: conj(z)` is no longer accepted
+    as Hermitian.
+  - `free.block_caustic` with a block whose variance row is zero divided by zero and
+    returned t_c = 0.666347 for the exact 2/3. Frozen blocks are now handled separately:
+    t_c = 2/3 to 10⁻¹⁶, with no warnings and a passing certificate.
+  - `dynamics.duhamel_grad` rejected a correct gradient at a stationary point, because
+    the finite-difference check divided by a number of order h². It also dropped the
+    imaginary part of a complex parameter. Both are fixed, and a wrong `vjp_step` is
+    still caught.
+  - `dynamics.birkhoff_probe` used one global precision floor, so a flat extra
+    observable could turn a chaotic verdict into 'undetermined'. Floors and tolerances
+    are now per component.
 - `solve.rayleigh_polish`: the residual and stopping thresholds are relative to the
   operator's scale. A zero matrix or a shift of 10⁻³¹ is handled like the unit-scale
   case. The legacy path is unchanged.

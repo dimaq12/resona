@@ -174,7 +174,7 @@ def birkhoff_probe(trajectory, *, max_period=None, rtol=None) -> BirkhoffResult:
         floor = np.where(live, 16 * _EPS * amax / np.where(live, sd, 1.0), np.inf)
     resolved = live & (floor < _PRECISION_CEILING)
     rtol_i = np.maximum(rtol, floor)
-    tol = np.where(live, rtol_i * sd, 16 * _EPS * amax)
+    tol = np.where(live, np.where(live, rtol_i, 0.0) * sd, 16 * _EPS * amax)
     period = _find_period(x, mp, tol)
     if not np.any(resolved):
         drift_rel = float(np.max(drift[live]))

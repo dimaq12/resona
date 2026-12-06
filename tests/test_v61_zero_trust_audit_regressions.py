@@ -463,3 +463,27 @@ def test_x2_f8_nearly_constant_feature_does_not_hide_a_torus():
     tor = _x2_np.vstack([_x2_np.cos(th) + 0.3 * _x2_np.sin(2 * th), _x2_np.sin(th)])
     r = _x2_dyn.birkhoff_probe(_x2_np.vstack([tor, 1.0 + 1e-12 * _x2_np.sin(0.1 * k)]))
     assert r.orbit_class == "quasi_periodic" and abs(r.rotation_number - (1 - phi)) < 1e-9
+
+
+# ---------------------------------------------------------------------------
+# F8 follow-up: a strictly constant row next to a live one
+# ---------------------------------------------------------------------------
+
+import numpy as _x3_np
+
+
+def test_x3_birkhoff_constant_row_beside_live_row_is_warning_free():
+    """A row with std exactly 0 carries an infinite precision floor; its tolerance must be the
+    data floor, not inf·0 = nan (which warned under -W error and fed nan into the period search)."""
+    import warnings
+    from resona import dynamics
+    phi = (5 ** 0.5 - 1) / 2
+    t = _x3_np.arange(512)
+    x = _x3_np.vstack([_x3_np.cos(2 * _x3_np.pi * phi * t), _x3_np.ones(512)])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        r = dynamics.birkhoff_probe(x)
+        r_alone = dynamics.birkhoff_probe(x[:1])
+    assert r.orbit_class == r_alone.orbit_class == "quasi_periodic"
+    assert _x3_np.isfinite(r.drift_rel) and _x3_np.isfinite(r.rtol_effective)
+

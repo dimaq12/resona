@@ -27,7 +27,7 @@ dependencies = ["numpy>=1.22"]
 
 [project.optional-dependencies]
 test = ["pytest>=7"]
-exact = ["mpmath>=1.2"]   # resona.solve.catastrophe_solve (extended-precision roots)
+exact = ["mpmath>=1.2"]   # resona.solve.polynomial_roots_exact (extended-precision roots)
 
 [project.urls]
 Homepage = "https://github.com/dimaq12/resona"
