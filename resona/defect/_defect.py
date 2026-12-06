@@ -31,6 +31,8 @@ from typing import Callable, Sequence
 
 import numpy as np
 
+from .._core._backend import _cdt
+
 __all__ = ["defect", "richardson", "richardson_limit", "sigma_min", "normality", "hard_points",
            "pseudospectrum_radius", "pseudospectrum", "defect_jump", "generator_read",
            "defect_phase", "generator_read_converged", "defect_barycentres"]
@@ -76,12 +78,6 @@ def richardson_limit(values: Sequence, ns: Sequence, p0: float = 1.0):
     return T[L - 1][L - 1]
 
 
-def _cdt(A):
-    """complex128 on the host (as always); a device matrix keeps its precision."""
-    from .spectral import _dtype_of, _xp
-    return complex if _xp(A) is None else np.result_type(_dtype_of(A), np.complex64)
-
-
 def _adjoint(A, N, rmatvec, seed=0):
     """The adjoint action x ↦ A*·x for a matrix-free operator.
 
@@ -94,7 +90,7 @@ def _adjoint(A, N, rmatvec, seed=0):
     relative: the test reads the same for A and c·A at any scale c); a clearly
     non-Hermitian matvec is refused instead of being used as its own adjoint
     (which silently returns the σ_min / ‖[A, A*]‖ of a different operator)."""
-    from .spectral import _host, _probe_operator, _put
+    from .._core._backend import _host, _probe_operator, _put
     if rmatvec is not None:
         return rmatvec
     _, xp, ref = _probe_operator(A, N)
@@ -143,7 +139,7 @@ def sigma_min(A, z, N: int | None = None, rmatvec: Callable | None = None,
     by thick-restart Lanczos (`k` = basis size per restart) to tol 1e-12; a
     RuntimeWarning is raised if it stops short.
     """
-    from .spectral import _asarray, _astype, _eye, _put, _probe_operator, _svdvals
+    from .._core._backend import _asarray, _astype, _eye, _put, _probe_operator, _svdvals
     if not callable(A):
         M = _astype(_asarray(A), _cdt(A))                    # a device matrix: SVD on its device
         M = M - z * _eye(M.shape[0], M)
@@ -155,8 +151,8 @@ def sigma_min(A, z, N: int | None = None, rmatvec: Callable | None = None,
         raise ValueError(f"N must be a positive integer; got {N}")
     if int(k) <= 0:
         raise ValueError(f"k (Lanczos basis size) must be positive; got {k}")
-    from .brown import _realified_AHA
-    from ._krylov import _eigsh_random_start
+    from .._core._backend import _realified_AHA
+    from .._core._krylov import _eigsh_random_start
     rmatvec = _adjoint(A, N, rmatvec, seed)
     AHA = _realified_AHA(A, rmatvec, N, z)          # one complex A and one A* call per step (C-linear)
     rng = np.random.default_rng(seed)
@@ -195,7 +191,7 @@ def normality(A, N: int | None = None, rmatvec: Callable | None = None,
     Returns (value, stderr) — the energy and the spread of the group means / √groups.
     A STOCHASTIC estimate; never labelled exact.  The =0-iff-normal property is exact.
     """
-    from .spectral import _asarray, _astype, _norm, _supports_block, _supports_block_xp, _probe_operator
+    from .._core._backend import _asarray, _astype, _norm, _supports_block, _supports_block_xp, _probe_operator
     if int(probes) <= 0:
         raise ValueError(f"probes must be positive; got {probes}")
     if int(groups) <= 0:
@@ -237,8 +233,8 @@ def normality(A, N: int | None = None, rmatvec: Callable | None = None,
 def _omega2_curvature(family, ks, N, probes, seed):
     """E=None branch of `hard_points`: |d²Ω₂/dk²| from one block matvec and
     the two spectral edges per k — no resolvent, no CG, no energy."""
-    from ._krylov import eigsh
-    from .spectral import _asarray, _colstack, _device_ref, _put
+    from .._core._krylov import eigsh
+    from .._core._backend import _asarray, _colstack, _device_ref, _put
     if len(ks) < 11:
         raise ValueError("hard_points(E=None) needs ≥ 11 scan points (curvature + smoothing)")
     Z = None
@@ -330,7 +326,7 @@ def hard_points(family: Callable, ks, B, N: int | None = None, E: float | str | 
     if E is None:
         return _omega2_curvature(family, np.atleast_1d(np.asarray(ks, float)), N,
                                  max(int(probes), 1), seed)
-    from .spectral import _asarray, _colstack, _device_ref, _host, _put
+    from .._core._backend import _asarray, _colstack, _device_ref, _host, _put
     if isinstance(E, str):
         if E != "auto":
             raise ValueError(f"E must be a float, None or 'auto'; got {E!r}")
@@ -347,7 +343,7 @@ def hard_points(family: Callable, ks, B, N: int | None = None, E: float | str | 
             HZ = _colstack([_asarray(Hm(Zr[:, j])) for j in range(Zr.shape[1])])
             E = float((Zr * HZ).sum()) / Zr.size
     import warnings
-    from ._krylov import block_cg
+    from .._core._krylov import block_cg
     rng = np.random.default_rng(seed)
     ks = np.atleast_1d(np.asarray(ks, float))
     Bmv = B if callable(B) else (lambda v: B @ v)
@@ -403,9 +399,9 @@ def _box_unit(A, N, z0, eps) -> float:
     ‖Av‖ for one random unit v with a matvec; |z0|, then eps, when A is
     zero).  A power of two keeps the bisection bit-exact under A → 2^j·A and
     equals 1 for an O(1) operator."""
-    from .spectral import _host, _norm, _probe_operator, _put
+    from .._core._backend import _host, _norm, _probe_operator, _put
     if not callable(A):
-        from .spectral import _asarray
+        from .._core._backend import _asarray
         M = _asarray(A)
         n = int(M.shape[0])
         size = float(_norm(M)) / np.sqrt(max(n, 1))
@@ -482,7 +478,7 @@ def pseudospectrum(A, zs, eps: float, N: int | None = None,
                    rmatvec: Callable | None = None, k: int = 96) -> np.ndarray:
     """Boolean mask of the ε-pseudospectrum  Λ_ε = { z : σ_min(A − zI) < eps }
     over an array of complex grid points zs."""
-    from .spectral import _astype, _eye, _svdvals, _to, _xp
+    from .._core._backend import _astype, _eye, _svdvals, _to, _xp
     if not eps > 0.0:
         raise ValueError(f"eps must be positive; got {eps}")
     zs = np.asarray(zs)

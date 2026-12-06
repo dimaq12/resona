@@ -1,0 +1,116 @@
+"""Randomised O(k·n²) verification of factorisation identities (Freivalds).
+
+A claimed identity L = R between two matrix products is tested on k Gaussian
+probes r: the residual ‖L r − R r‖ is compared with the a-priori rounding
+bound of evaluating both sides, τ = 4(d + 2)·u·‖|L||r| + |R||r|‖ (d the inner
+dimension, u the unit roundoff), computed with absolute values at the same
+O(n²) cost.  In exact arithmetic a Gaussian probe misses a nonzero defect with
+probability zero; in floating point a defect below τ is invisible by
+construction, and τ is reported with the verdict.
+
+``freivalds`` certifies a polar-type factorisation X̂ = Û P̂ through the
+eigen-witness (V, s) of P̂ = V diag(s) Vᴴ: Freivalds alone cannot certify
+P̂ ⪰ 0, the witness can —
+
+    s ≥ −τ_s,   VᴴV = I,   X̂(V r) = Û(V(s ∘ r)).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Callable, Optional
+
+import numpy as np
+
+from ._backend import _host
+
+__all__ = ["freivalds", "freivalds_identity", "FreivaldsCertificate", "FREIVALDS_K", "FREIVALDS_SEED"]
+
+U_RO = float(np.finfo(float).eps) / 2
+FREIVALDS_K = 30
+FREIVALDS_SEED = 20261206
+
+
+@dataclass(frozen=True)
+class FreivaldsCertificate:
+    """Verdict of a randomised identity check.
+
+    ``accept``  every check passed; ``ratios`` maps each check to its worst
+    residual / rounding-bound ratio (≤ 1 passes); ``k`` probes; ``seed``.
+    """
+
+    accept: bool
+    ratios: dict = field(default_factory=dict)
+    k: int = FREIVALDS_K
+    seed: int = FREIVALDS_SEED
+
+    def __bool__(self):
+        return bool(self.accept)
+
+
+def _ratio(res, tau):
+    return res / max(tau, 1e-300)
+
+
+def freivalds_identity(lhs: Callable, rhs: Callable, dim: int, *, inner: int,
+                       lhs_bound: Optional[Callable] = None, rhs_bound: Optional[Callable] = None,
+                       k: int = FREIVALDS_K, seed: int = FREIVALDS_SEED, slack: float = 1.0,
+                       rng=None) -> float:
+    """Worst ratio ‖L r − R r‖ / τ over k Gaussian probes r ∈ R^dim.
+
+    ``lhs(r)``, ``rhs(r)`` apply the two sides; ``lhs_bound(|r|)``,
+    ``rhs_bound(|r|)`` apply their entry-wise absolute values (|L||r|, |R||r|)
+    and fix the rigorous rounding bound; when omitted the bound falls back to
+    4(inner + 2)·u·(‖L r‖ + ‖R r‖).  A ratio ≤ 1 accepts.
+    """
+    rng = np.random.default_rng(seed) if rng is None else rng
+    worst = 0.0
+    for _ in range(int(k)):
+        r = rng.standard_normal(dim)
+        lr, rr = np.asarray(lhs(r)), np.asarray(rhs(r))
+        res = float(np.linalg.norm(lr - rr))
+        if lhs_bound is not None and rhs_bound is not None:
+            ar = np.abs(r)
+            tau = slack * 4.0 * (inner + 2) * U_RO * float(np.linalg.norm(
+                np.asarray(lhs_bound(ar)) + np.asarray(rhs_bound(ar))))
+        else:
+            tau = slack * 4.0 * (inner + 2) * U_RO * (float(np.linalg.norm(lr)) + float(np.linalg.norm(rr)))
+        worst = max(worst, _ratio(res, tau))
+    return worst
+
+
+def freivalds(X, factor, V, s, *, k: int = FREIVALDS_K, seed: int = FREIVALDS_SEED,
+              slack: float = 1.0) -> FreivaldsCertificate:
+    """Certify X = factor · (V diag(s) Vᴴ) with P = V diag(s) Vᴴ ⪰ 0.
+
+    ``X``, ``factor``: (m, n); ``V``: (n, r) eigen-witness columns; ``s``: (r,)
+    eigenvalues of P.  Three checks, each with the a-priori rounding bound of
+    its own evaluation:
+
+    ``psd``            min(s) ≥ −4(m + 2)·u·max|s|
+    ``orthogonality``  Vᴴ(V r) = r
+    ``identity``       X(V r) = factor(V(s ∘ r))
+
+    O(k·(m + n)·r) work.  Host arrays; device arrays are read to the host.
+    A planted sign flip of one singular pair makes P indefinite: the honest
+    witness then fails ``psd`` and a forged one (|s|) fails ``identity``.
+    """
+    X, Q, V, s = (np.asarray(_host(a)) for a in (X, factor, V, s))
+    s = np.asarray(s).real.astype(float)
+    m = X.shape[0]
+    n = V.shape[0]
+    r_dim = V.shape[1]
+    rng = np.random.default_rng(seed)
+    aX, aQ, aV, a_s = np.abs(X), np.abs(Q), np.abs(V), np.abs(s)
+    scale = float(a_s.max()) if s.size else 0.0
+    neg = float(max(0.0, -float(s.min()))) if s.size else 0.0
+    psd = _ratio(neg, slack * 4.0 * (m + 2) * U_RO * max(scale, 1e-300)) if neg > 0 else 0.0
+    orth = freivalds_identity(lambda r: V.conj().T @ (V @ r), lambda r: r, r_dim, inner=n,
+                              lhs_bound=lambda ar: aV.T @ (aV @ ar), rhs_bound=lambda ar: ar,
+                              k=k, slack=slack, rng=rng)
+    ident = freivalds_identity(lambda r: X @ (V @ r), lambda r: Q @ (V @ (s * r)), r_dim, inner=m + n,
+                               lhs_bound=lambda ar: aX @ (aV @ ar),
+                               rhs_bound=lambda ar: aQ @ (aV @ (a_s * ar)),
+                               k=k, slack=slack, rng=rng)
+    ratios = {"psd": psd, "orthogonality": orth, "identity": ident}
+    return FreivaldsCertificate(accept=all(v <= 1.0 for v in ratios.values()), ratios=ratios,
+                                k=int(k), seed=int(seed))

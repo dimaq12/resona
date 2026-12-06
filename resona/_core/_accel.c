@@ -1,4 +1,4 @@
-/* resona._accel — optional ISO C99 kernels (pure-numpy fallbacks exist for every one).
+/* resona._core._accel — optional ISO C99 kernels (pure-numpy fallbacks exist for every one).
  *
  *   golub_welsch(alpha, beta, lens, theta_out, w_out)
  *       Gauss nodes θ and first-component weights w = (S[0, :])² of a batch of Jacobi
