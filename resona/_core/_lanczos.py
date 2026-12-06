@@ -633,7 +633,8 @@ def _gauss_from_moments(moments):
 
 # ── APPLY (matrix function on a vector — the universal solve/evolve engine) ───
 def apply(matvec: Operator, f: Func, v: ArrayLike, k: int = 48,
-          hermitian: bool = True) -> ArrayLike:
+          hermitian: bool = True, *, engine: str = "krylov", spectral_interval=None,
+          rtol: Optional[float] = None, certify: bool = True):
     """f(A) · v, matrix-free — the universal engine (not just spectra).
 
     Any scalar function of an operator applied to a vector, from matvecs only:
@@ -662,7 +663,55 @@ def apply(matvec: Operator, f: Func, v: ArrayLike, k: int = 48,
     If v is a torch/cupy/array-API array, the whole Krylov loop runs on its
     device and the result is returned there (float32 caveat: see `operator.probe`).
     `matvec` may be a callable, LinearOperator, sparse matrix, or ndarray.
+
+    f may also be the pair ``('exp', s)`` for f(λ) = e^{sλ}, s complex
+    (e^{−itA}·v is ``('exp', -1j*t)``, e^{tA}·v is ``('exp', t)``).
+
+    engine='krylov' (default): the projection above; returns the array.
+    engine='chebyshev': Chebyshev propagation of e^{sA}·v for a Hermitian A —
+        f must be ``('exp', s)`` and hermitian True (``k`` and ``hermitian``
+        belong to the Krylov engine).  The recurrence spends matvecs and
+        axpys only, no inner product.  Returns ``(y, ChebyshevCert)``.
+        ``spectral_interval``  (a, b) ⊇ σ(A), a ``HermitianSpectrum`` (widened by its
+                               Krylov residual) or None (Lanczos extremes widened
+                               by their residuals and 10⁻³ of the width)
+        ``rtol``               truncation target relative to max_{[a,b]}|e^{sλ}|·‖v‖
+                               (default 16·ε; ``ChebyshevCert.error_bound`` adds the
+                               rounding floor)
+        ``certify``            True: probe self-adjointness of a matrix-free operator
+                               and check ‖T_K v‖ ≤ (1 + √ε)‖v‖ after the loop
+        Errors: InvalidArgument (hermitian=False, f not ('exp', s)), NotHermitian
+        (dense non-Hermitian A), DemandViolated (matrix-free probe fails),
+        DomainError (spectrum escapes the interval), PrecisionLoss (e^{sλ}
+        overflows on the interval).
+    ``spectral_interval`` and ``rtol`` belong to the Chebyshev engine and are
+    refused under engine='krylov'.
     """
+    if engine not in ("krylov", "chebyshev"):
+        raise InvalidArgument(f"engine must be 'krylov' or 'chebyshev'; got {engine!r}")
+    if certify not in (True, False):
+        raise InvalidArgument(f"certify must be True or False, got {certify!r}")
+    exp_pair = isinstance(f, tuple) and len(f) == 2 and isinstance(f[0], str) and f[0] == "exp"
+    if engine == "chebyshev":
+        if hermitian not in (True, False) or not hermitian:
+            raise InvalidArgument("engine='chebyshev' requires hermitian=True "
+                                  "(use engine='krylov' for a general operator)")
+        if not exp_pair:
+            raise InvalidArgument("engine='chebyshev' needs f=('exp', s) for f(λ) = e^{sλ}")
+        from ._chebyshev import chebyshev_propagate
+        return chebyshev_propagate(matvec, f[1], v, spectral_interval=spectral_interval,
+                                   rtol=rtol, certify=certify)
+    if spectral_interval is not None or rtol is not None:
+        raise InvalidArgument("spectral_interval and rtol belong to engine='chebyshev'")
+    if exp_pair:
+        try:
+            s_exp = complex(f[1])
+        except (TypeError, ValueError):
+            raise InvalidArgument(f"f=('exp', s) needs a number s; got {f[1]!r}")
+        s_exp = s_exp.real if s_exp.imag == 0.0 else s_exp
+        f = lambda x, s_exp=s_exp: np.exp(s_exp * np.asarray(x))   # noqa: E731
+    elif isinstance(f, tuple):
+        raise InvalidArgument(f"f must be a callable or ('exp', s); got {f!r}")
     if k < 1:
         raise InvalidArgument("k must be >= 1")
     if hasattr(matvec, "shape"):        # LinearOperator / sparse / ndarray

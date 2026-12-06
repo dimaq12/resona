@@ -1,0 +1,506 @@
+"""Chebyshev propagation y = e^{sA}·v for a Hermitian operator A.
+
+On a spectral interval [a, b] ⊇ σ(A) write λ = c + r·x with c = (a + b)/2,
+r = (b − a)/2.  The Jacobi–Anger expansion
+
+    e^{sλ} = e^{sc} · e^{w x},   w = s·r,   e^{w x} = Σ_k ε_k I_k(w) T_k(x)   (ε_0 = 1, ε_k = 2)
+
+turns e^{sA}·v into a sum of Chebyshev vectors T_k(X)·v, X = (A − cI)/r, which
+obey the three-term recurrence T_{k+1} = 2X·T_k − T_{k−1}.  The loop holds four
+vectors and issues matvecs and axpys only: no inner product, no reduction, so
+on a device it never synchronises with the host.  ``I_k(−iz) = (−i)^k J_k(z)``
+covers the unitary case e^{−itA} = ('exp', −1j·t).
+
+The coefficients come from a Miller backward recurrence (NumPy only), scaled
+by e^{−w'} with w' = ±w, Re w' ≥ 0, so that |g_k| ≤ (|w|/2)^k / k!.  The term
+count K is the smallest one whose computed tail plus the rigorous factorial
+tail beyond the computed range is at most ``rtol``.
+
+The default interval is read from two restarted-Lanczos runs (smallest and
+largest eigenpair, ``_core._krylov.eigsh``) widened by their residual norms
+and by 10⁻³ of the width.  With ``certify=True`` the norm ‖T_K(X)v‖ is compared
+with ‖v‖ after the loop: |T_K| ≤ 1 on [−1, 1], so a growth beyond 1 + √ε means
+the spectrum leaves the interval and the call raises ``DomainError``.
+"""
+from __future__ import annotations
+
+import math
+import warnings
+from dataclasses import dataclass
+from typing import Any, Optional, Tuple
+
+import numpy as np
+
+from ._backend import _as_operator, _complexified, _xp
+from .errors import (DemandViolated, DomainError, InvalidArgument, NonFiniteInput, NotHermitian,
+                     PrecisionLoss, ShapeError)
+
+__all__ = ["ChebyshevCert", "chebyshev_propagate", "bessel", "bessel_scaled", "chebyshev_terms",
+           "factorial_tail", "airy_terms", "default_spectral_interval"]
+
+EPS = float(np.finfo(float).eps)
+LOG_REALMAX = math.log(np.finfo(float).max)
+
+
+@dataclass(frozen=True)
+class ChebyshevCert:
+    """Self-certificate of a Chebyshev propagation (second output of
+    ``operator.apply(..., engine='chebyshev')``).
+
+    ``K``                      number of Chebyshev terms used
+    ``tail_bound``             Σ_{K<k≤Kmax} 2|g_k| + Σ_{k>Kmax} 2(|w|/2)^k/k!, the truncation
+                               error relative to max_{[a,b]}|e^{sλ}|·‖v‖ (recomputable from
+                               ``bessel_scaled(w, Kmax)``)
+    ``rounding_bound``         2(K+1)·√n·ε·Σ 2|g_k|: the floor no ``rtol`` can go below
+    ``error_bound``            tail_bound + rounding_bound (same relative scale)
+    ``spectral_interval``      the interval (a, b) used
+    ``interval_ok``            ‖T_K(X)v‖ ≤ (1 + √ε)‖v‖ after the loop (None with certify=False)
+    ``interval_ratio``         the measured ‖T_K(X)v‖ / ‖v‖ (None with certify=False)
+    ``inner_products``         inner products inside the recurrence (always 0)
+    ``final_norms``            reductions after the loop: 2 with certify (‖v‖, ‖T_K v‖), else 0
+    ``setup_inner_products``   inner products spent before the loop: the self-adjointness
+                               probe of a matrix-free operator (2) and, when the interval
+                               is computed, the Lanczos runs (counted as 2 per matvec)
+    ``matvecs``                operator applications inside the recurrence (= K)
+    ``setup_matvecs``          operator applications before the loop (probe + interval)
+    ``airy_K``                 Debye–Airy estimate |w| + 2^{-1/3}(1.5 ln(1/rtol))^{2/3}|w|^{1/3}
+                               of K (diagnostic)
+    ``z``                      |w| = |s|·r, the dimensionless size of the exponent
+    ``rtol``                   the truncation target
+    ``accept``                 tail_bound ≤ rtol and interval_ok is not False
+    """
+
+    K: int
+    tail_bound: float
+    rounding_bound: float
+    error_bound: float
+    spectral_interval: Tuple[float, float]
+    interval_ok: Optional[bool]
+    interval_ratio: Optional[float]
+    inner_products: int
+    final_norms: int
+    setup_inner_products: int
+    matvecs: int
+    setup_matvecs: int
+    airy_K: float
+    z: float
+    rtol: float
+    accept: bool
+
+    def __bool__(self):
+        return bool(self.accept)
+
+
+# ── Bessel coefficients (Miller backward recurrence, NumPy only) ──────────────
+def bessel_scaled(w, kmax: int):
+    """Scaled modified Bessel values of a real or complex argument.
+
+    Returns ``(g, shift)`` with ``e^{w x} = e^{shift} Σ_k ε_k g_k T_k(x)``:
+    ``shift = w'`` and ``g_k = e^{−w'} I_k(w') (±1)^k``, where w' = w when
+    Re w ≥ 0 and w' = −w otherwise (I_k(−w) = (−1)^k I_k(w)).  The backward
+    recurrence I_{k−1} = I_{k+1} + (2k/w') I_k starts well above max(kmax, |w|)
+    and is normalised by the generating identity Σ ε_k I_k(w') = e^{w'}.
+    A real w keeps the whole computation real."""
+    kmax = int(kmax)
+    if kmax < 0:
+        raise InvalidArgument("kmax must be >= 0")
+    w = complex(w)
+    real = (w.imag == 0.0)
+    flip = w.real < 0
+    wp = -w if flip else w
+    aw = abs(wp)
+    dt = float if real else complex
+    if aw == 0.0:
+        g = np.zeros(kmax + 1, dt)
+        g[0] = 1.0
+        return g, (0.0 if real else 0j)
+    wv = wp.real if real else wp
+    start = int(max(kmax, aw) + 30 + 4 * math.sqrt(max(kmax, aw)))
+    start += start % 2
+    f = np.zeros(start + 2, dt)
+    f[start] = 1e-300
+    for k in range(start, 0, -1):
+        f[k - 1] = f[k + 1] + (2.0 * k / wv) * f[k]
+        if abs(f[k - 1]) > 1e250:
+            f[k - 1:] *= 1e-250
+    S = f[0] + 2.0 * f[1:].sum()
+    g = f[:kmax + 1] / S
+    if flip:
+        g = g * (-1.0) ** np.arange(kmax + 1)
+    return g, wv
+
+
+def bessel(kmax: int, x, kind: str = "I"):
+    """Bessel values of orders 0..kmax at a real or complex x, NumPy only.
+
+    ``kind='I'``: modified I_k(x); ``kind='J'``: J_k(x) = i^k I_k(−i x).
+    Computed as e^{shift}·g_k from ``bessel_scaled`` (overflows for huge Re x,
+    where only the scaled values are meaningful)."""
+    if kind not in ("I", "J"):
+        raise InvalidArgument("kind must be 'I' or 'J'")
+    x = complex(x)
+    arg = x if kind == "I" else -1j * x
+    g, sh = bessel_scaled(arg, kmax)           # g_k = e^{-shift} I_k(arg), sign folded in
+    out = g * np.exp(sh)
+    if kind == "J":
+        out = (1j ** np.arange(int(kmax) + 1)) * out
+    return out.real if x.imag == 0.0 else out
+
+
+def factorial_tail(z: float, K: int, terms: int = 400) -> float:
+    """Rigorous Σ_{k>K} 2 (z/2)^k / k!, summed in log space."""
+    z = float(z)
+    if z == 0.0:
+        return 0.0
+    tot = 0.0
+    for k in range(int(K) + 1, int(K) + 1 + terms):
+        lt = math.log(2.0) + k * math.log(z / 2.0) - math.lgamma(k + 1)
+        if lt < -800:
+            break
+        if lt > 700:
+            return math.inf
+        tot += math.exp(lt)
+    return tot
+
+
+def airy_terms(z: float, rtol: float) -> float:
+    """Debye–Airy estimate of the term count: z + 2^{-1/3}(1.5 ln(1/rtol))^{2/3} z^{1/3}."""
+    return float(z + 2 ** (-1 / 3) * (1.5 * math.log(1 / rtol)) ** (2 / 3) * z ** (1 / 3))
+
+
+def chebyshev_terms(w, rtol: float):
+    """(K, g[:K+1], shift, tail, kmax): the smallest K whose tail is ≤ rtol.
+
+    tail[K] = Σ_{K<k≤kmax} 2|g_k| + Σ_{k>kmax} 2(|w|/2)^k/k!; when no K ≤ kmax
+    qualifies, K = kmax and the tail is reported as computed."""
+    z = abs(complex(w))
+    kmax = int(math.ceil(1.4 * z + 60))
+    g, shift = bessel_scaled(w, kmax)
+    rig = factorial_tail(z, kmax)
+    a = 2.0 * np.abs(g)
+    tail = np.concatenate([np.cumsum(a[::-1])[::-1][1:], [0.0]]) + rig
+    ok = np.nonzero(tail <= rtol)[0]
+    K = int(ok[0]) if len(ok) else kmax
+    return K, g[:K + 1], shift, float(tail[K]), kmax
+
+
+# ── operand handling ─────────────────────────────────────────────────────────
+def _resolve_conj(x):
+    if hasattr(x, "is_conj") and hasattr(x, "resolve_conj"):
+        try:
+            if x.is_conj():
+                return x.resolve_conj()
+        except Exception:                      # pragma: no cover - exotic tensor types
+            pass
+    return x
+
+
+def _eps_of(x):
+    xp = _xp(x)
+    if xp is None:
+        dt = np.asarray(x).dtype
+    else:
+        dt = xp.npdt(x.dtype)
+    try:
+        return float(np.finfo(np.result_type(dt, np.float32)).eps)
+    except (TypeError, ValueError):
+        return EPS
+
+
+def _norm(x):
+    xp = _xp(x)
+    if xp is None:
+        return float(np.linalg.norm(x))
+    return xp.norm(x)
+
+
+def _colnorms(x):
+    """Column norms of a 2-D block (host floats); 1-D → [‖x‖]."""
+    if len(x.shape) == 1:
+        return np.array([_norm(x)])
+    xp = _xp(x)
+    if xp is None:
+        return np.linalg.norm(x, axis=0)
+    return xp.colnorms(x)
+
+
+def _dense_defect(A):
+    """‖A − Aᴴ‖_F / ‖A‖_F of a dense numpy matrix, else None."""
+    if not isinstance(A, np.ndarray) or A.ndim != 2 or A.shape[0] != A.shape[1]:
+        return None
+    nA = float(np.linalg.norm(A))
+    if nA == 0.0:
+        return 0.0
+    return float(np.linalg.norm(A - A.conj().T)) / nA
+
+
+def _adjoint_probe(mv, N, like=None, seed=20261206):
+    """Relative defect |⟨y, Ax⟩ − ⟨Ay, x⟩| / (‖Ax‖‖y‖ + ‖Ay‖‖x‖) with two random
+    vectors (complex when the operator maps to C^N).  Two matvecs, two inner products."""
+    rng = np.random.default_rng(seed)
+    x = rng.standard_normal(N)
+    y = rng.standard_normal(N)
+    xp = None if like is None else _xp(like)
+    if xp is not None:
+        x, y = xp.asarray(x, like=like), xp.asarray(y, like=like)
+    try:
+        Ax, Ay = mv(x), mv(y)
+    except Exception:                          # an operator that refuses real vectors
+        x = x * (1.0 + 0j) if xp is None else xp.as_complex(x)
+        y = y * (1.0 + 0j) if xp is None else xp.as_complex(y)
+        Ax, Ay = mv(x), mv(y)
+    if xp is None:
+        Ax, Ay = np.asarray(Ax), np.asarray(Ay)
+        lhs, rhs = complex(np.vdot(y, Ax)), complex(np.vdot(Ay, x))
+        den = float(np.linalg.norm(Ax) * np.linalg.norm(y) + np.linalg.norm(Ay) * np.linalg.norm(x))
+    else:
+        lhs, rhs = xp.vdot(y, Ax), xp.vdot(Ay, x)
+        den = xp.norm(Ax) * xp.norm(y) + xp.norm(Ay) * xp.norm(x)
+    if not (np.isfinite(lhs) and np.isfinite(rhs)):
+        raise NonFiniteInput("operator produced non-finite values")
+    return (abs(lhs - rhs) / den) if den > 0 else 0.0
+
+
+class _Counter:
+    def __init__(self, mv):
+        self.mv = mv
+        self.n = 0
+
+    def __call__(self, x):
+        self.n += 1
+        return self.mv(x)
+
+
+def _host_vec(x):
+    xp = _xp(x)
+    return np.asarray(x) if xp is None else xp.host(x)
+
+
+def default_spectral_interval(matvec, N: int, like=None, tol: float = 1e-8):
+    """(a, b, matvecs): extreme Ritz values of ``_core._krylov.eigsh`` (SA and LA)
+    widened by their residual norms ‖Ax − θx‖ and by 10⁻³·(b − a).
+
+    N = 1 reads the single eigenvalue from one matvec; N ≤ 3 reads all of them
+    from N matvecs.  A zero spread is widened by 10⁻³·max|λ| (1 for A = 0)."""
+    from ._krylov import eigsh
+    mv = _Counter(matvec)
+    N = int(N)
+    if N <= 3:
+        cols = []
+        for j in range(N):
+            e = np.zeros(N)
+            e[j] = 1.0
+            if like is not None and _xp(like) is not None:
+                e = _xp(like).asarray(e, like=like)
+            cols.append(_host_vec(mv(e)))
+        M = np.column_stack(cols)
+        lam = np.linalg.eigvalsh(0.5 * (M + M.conj().T))
+        lo, hi, rlo, rhi = float(lam[0]), float(lam[-1]), 0.0, 0.0
+    else:
+        v0 = None
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            th_lo, X_lo = eigsh(mv, N, k=1, which="SA", v0=v0, tol=tol)
+            th_hi, X_hi = eigsh(mv, N, k=1, which="LA", v0=v0, tol=tol)
+        lo, hi = float(np.real(th_lo[0])), float(np.real(th_hi[0]))
+        rr = []
+        for th, X in ((lo, X_lo), (hi, X_hi)):
+            x = X[:, 0]
+            r = mv(x) - th * x
+            rr.append(_norm(r) / max(_norm(x), 1e-300))
+        rlo, rhi = rr
+    if not (math.isfinite(lo) and math.isfinite(hi)):
+        raise NonFiniteInput("operator produced non-finite values")
+    lo, hi = lo - rlo, hi + rhi
+    spread = hi - lo
+    scale = max(abs(lo), abs(hi))
+    pad = 1e-3 * spread if spread > 1e-12 * scale else (1e-3 * scale if scale > 0 else 1.0)
+    return lo - pad, hi + pad, mv.n
+
+
+def _parse_interval(spectral_interval):
+    """(a, b) from a pair or from a spectrum record carrying ``nodes`` (widened by the
+    residual of its ``krylov_cert`` when present, plus 10⁻³ of the width)."""
+    si = spectral_interval
+    if hasattr(si, "nodes") and not isinstance(si, (tuple, list, np.ndarray)):
+        nodes = np.asarray(si.nodes)
+        if nodes.size == 0 or np.iscomplexobj(nodes) and np.any(nodes.imag != 0):
+            raise InvalidArgument("spectral_interval: the spectrum must have real nodes")
+        lo, hi = float(np.min(nodes.real)), float(np.max(nodes.real))
+        scale = max(abs(lo), abs(hi))
+        err = 0.0
+        cert = getattr(si, "_krylov_cert", None)
+        if cert is not None and getattr(cert, "residual_bound", None) is not None:
+            err = float(cert.residual_bound) * scale
+        spread = hi - lo
+        pad = err + (1e-3 * spread if spread > 1e-12 * scale else (1e-3 * scale if scale > 0 else 1.0))
+        return lo - pad, hi + pad
+    try:
+        a, b = si
+        a, b = float(a), float(b)
+    except (TypeError, ValueError):
+        raise InvalidArgument("spectral_interval must be a pair (a, b), a spectrum record or None")
+    if not (math.isfinite(a) and math.isfinite(b)):
+        raise NonFiniteInput("spectral_interval must be finite")
+    if not a < b:
+        raise InvalidArgument(f"spectral_interval needs a < b; got ({a}, {b})")
+    return a, b
+
+
+def _to_complex(x):
+    xp = _xp(x)
+    if xp is None:
+        return np.asarray(x, complex)
+    return xp.as_complex(x)
+
+
+# ── the propagator ───────────────────────────────────────────────────────────
+def chebyshev_propagate(A, s, v, *, spectral_interval=None, rtol=None, certify: bool = True,
+                        kmax: Optional[int] = None):
+    """e^{sA}·v for a Hermitian operator A by Chebyshev propagation.
+
+    ``A``                  dense matrix, LinearOperator, sparse matrix, device matrix or a
+                           matvec callable (dimension read from v)
+    ``s``                  complex exponent (unit Op⁻¹): e^{−itA} is s = −1j·t, e^{tA} is s = t
+    ``v``                  (N,) or (N, p) array; torch / CuPy arrays stay on their device
+    ``spectral_interval``  (a, b) ⊇ σ(A), a spectrum record, or None (computed by Lanczos)
+    ``rtol``               truncation target relative to max_{[a,b]}|e^{sλ}|·‖v‖ (default 16·ε)
+    ``certify``            check ‖T_K(X)v‖ ≤ (1 + √ε)‖v‖ after the loop and, for a matrix-free
+                           operator, probe self-adjointness before it
+    ``kmax``               force the term count (diagnostics; the tail is then reported as is)
+
+    Returns ``(y, ChebyshevCert)``.  Raises ``NotHermitian`` for a dense non-Hermitian
+    matrix, ``DemandViolated`` when the probe of a matrix-free operator fails,
+    ``DomainError`` when the spectrum escapes the interval, ``PrecisionLoss`` when
+    max_{[a,b]} Re(sλ) exceeds log(realmax).
+    """
+    if certify not in (True, False):
+        raise InvalidArgument(f"certify must be True or False, got {certify!r}")
+    rtol = 16.0 * EPS if rtol is None else float(rtol)
+    if not (0.0 < rtol < 1.0):
+        raise InvalidArgument(f"rtol must lie in (0, 1); got {rtol!r}")
+    try:
+        s = complex(s)
+    except (TypeError, ValueError):
+        raise InvalidArgument(f"the exponent s must be a number; got {s!r}")
+    if not (math.isfinite(s.real) and math.isfinite(s.imag)):
+        raise NonFiniteInput("the exponent s must be finite")
+    A = _resolve_conj(A)
+    v = _resolve_conj(v)
+    xv = _xp(v)
+    if xv is None:
+        v = np.asarray(v)
+        if not np.issubdtype(v.dtype, np.number):
+            raise InvalidArgument("v must be a numeric array")
+        if v.dtype.kind in "iub":
+            v = v.astype(float)
+        if not np.all(np.isfinite(v)):
+            raise NonFiniteInput("v contains NaN or inf")
+    if len(v.shape) not in (1, 2) or v.shape[0] == 0:
+        raise ShapeError(f"v must be (N,) or (N, p); got shape {tuple(v.shape)}")
+    N = int(v.shape[0])
+    dense_defect = _dense_defect(A)
+    if dense_defect is not None:
+        eps_A = float(np.finfo(np.result_type(A.dtype, np.float32)).eps)
+        if not np.all(np.isfinite(A)):
+            raise NonFiniteInput("A contains NaN or inf")
+        if dense_defect > 8.0 * eps_A * math.sqrt(N):
+            raise NotHermitian(f"A is not Hermitian (‖A − Aᴴ‖_F/‖A‖_F = {dense_defect:.3g}); "
+                               "the Chebyshev engine needs a real spectrum")
+    if hasattr(A, "shape"):
+        mv, n_op = _as_operator(A)
+        if n_op != N:
+            raise ShapeError(f"operator dimension {n_op} does not match len(v) = {N}")
+    elif callable(A):
+        mv = A
+    else:
+        raise InvalidArgument("A must be a matrix, a LinearOperator or a matvec callable")
+    if xv is not None and xv.iscomplex(v):
+        mv = _complexified(mv, xv)             # torch refuses a real matrix on a complex vector
+    counter = _Counter(mv)
+    setup_ip = 0
+    like = v if xv is not None else None
+    if certify and dense_defect is None:
+        d = _adjoint_probe(counter, N, like=like)
+        setup_ip += 2
+        if d > 64.0 * _eps_of(v) * math.sqrt(N):
+            raise DemandViolated(f"the operator is not self-adjoint: the adjoint probe "
+                                 f"|⟨y, Ax⟩ − ⟨Ay, x⟩| reads a relative defect {d:.3g}")
+    if spectral_interval is None:
+        a, b, nmv = default_spectral_interval(counter, N, like=like)
+        setup_ip += 2 * nmv
+    else:
+        a, b = _parse_interval(spectral_interval)
+    setup_mv = counter.n
+    c, r = 0.5 * (a + b), 0.5 * (b - a)
+    lam_star = b if s.real >= 0 else a
+    log_scale = s.real * lam_star
+    if log_scale > LOG_REALMAX - 1.0:
+        raise PrecisionLoss(f"e^(sλ*) overflows: Re(s)·λ* = {log_scale:.1f} > log(realmax)")
+    w = s * r
+    if kmax is None:
+        K, g, shift, tail, km = chebyshev_terms(w, rtol)
+    else:
+        K = int(kmax)
+        if K < 0:
+            raise InvalidArgument("kmax must be >= 0")
+        km = max(K + 200, int(math.ceil(1.4 * abs(w) + 60)))
+        gfull, shift = bessel_scaled(w, km)
+        g = gfull[:K + 1]
+        tail = float(2.0 * np.abs(gfull[K + 1:]).sum() + factorial_tail(abs(w), km))
+
+    def X(x):
+        counter.n += 1
+        return (mv(x) - c * x) / r
+
+    # Python scalars: a numpy scalar times a device tensor would pull it to the host
+    coef = [complex(x) for x in g] if np.iscomplexobj(g) else [float(x) for x in g]
+    t0 = v
+    y = coef[0] * t0
+    t1 = None
+    if K >= 1:
+        try:
+            t1 = X(t0)
+        except Exception:                      # a complex operator that refuses real v
+            t0 = _to_complex(v)
+            y = _to_complex(y)
+            t1 = X(t0)
+        y = y + (2.0 * coef[1]) * t1
+        for k in range(2, K + 1):
+            t2 = 2.0 * X(t1) - t0
+            y = y + (2.0 * coef[k]) * t2
+            t0, t1 = t1, t2
+    rec_mv = counter.n - setup_mv
+    phase = np.exp(s * c + shift)
+    if phase.imag == 0.0 and np.isrealobj(g):
+        y = float(phase.real) * y
+    else:
+        y = complex(phase) * y
+    if xv is None:
+        y = np.asarray(y)
+        if not np.all(np.isfinite(y)):
+            raise NonFiniteInput("operator produced non-finite values")
+    interval_ok, ratio, final_norms = None, None, 0
+    if certify:
+        last = t1 if K >= 1 else t0
+        nv = _colnorms(v)
+        nl = _colnorms(last)
+        final_norms = 2
+        mask = nv > 0
+        ratio = float(np.max(nl[mask] / nv[mask])) if np.any(mask) else 0.0
+        if not math.isfinite(ratio):
+            raise NonFiniteInput("operator produced non-finite values")
+        interval_ok = bool(ratio <= 1.0 + math.sqrt(_eps_of(v)))
+        if not interval_ok:
+            raise DomainError(f"the spectrum escapes spectral_interval ({a:.6g}, {b:.6g}): "
+                              f"‖T_K v‖/‖v‖ = {ratio:.3g} > 1 + √ε")
+    gsum = float(2.0 * np.abs(g).sum())
+    rounding = float(2.0 * (K + 1) * math.sqrt(N) * _eps_of(v) * gsum)
+    cert = ChebyshevCert(K=int(K), tail_bound=float(tail), rounding_bound=rounding,
+                         error_bound=float(tail) + rounding, spectral_interval=(float(a), float(b)),
+                         interval_ok=interval_ok, interval_ratio=ratio, inner_products=0,
+                         final_norms=final_norms, setup_inner_products=int(setup_ip),
+                         matvecs=int(rec_mv), setup_matvecs=int(setup_mv),
+                         airy_K=airy_terms(abs(w), rtol), z=float(abs(w)), rtol=float(rtol),
+                         accept=bool(tail <= rtol and interval_ok is not False))
+    return y, cert

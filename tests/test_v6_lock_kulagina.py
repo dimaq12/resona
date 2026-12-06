@@ -179,15 +179,13 @@ def _witnesses():
     add("solve.nonsmooth_ravine", "memory_rank", lambda: rv(f, x0, memory_rank=2, max_iter=60),
         lambda: rv(f, x0, memory_rank=5, max_iter=60))
     f10 = _ravine_f(cond=10.0)
-    # the locked pair (1e-12 vs 1e-2 on the cond-10 ravine) was written for the 5.x-relative stagnation rule;
-    # under the 6.0 gap-relative rule neither value fires within 400 iterations, so it no longer separates
-    # (kept, expected to fail).  The parameter stays essential: on the cond-300 ravine the test fires at
-    # 1e-12 (one step-control restart) and not at 0.
+    # the locked pair (1e-12 vs 1e-2 on the cond-10 ravine, 400 iterations): the gap estimate of the
+    # stagnation test is floored at stagnation_tol·|f(x0)|, so at 1e-2 the run stops on stagnation
+    # (progress per window below 1e-4·|f(x0)|) while at 1e-12 it runs to max_iter.  The second pair
+    # (cond-300 ravine, 0 vs 1e-12) separates through one step-control restart.
     W.append(pytest.param(lambda: rv(f10, x0, memory_rank=8, stagnation_tol=1e-12, max_iter=400),
                           lambda: rv(f10, x0, memory_rank=8, stagnation_tol=1e-2, max_iter=400),
-                          id="solve.nonsmooth_ravine.stagnation_tol[locked-pair]",
-                          marks=pytest.mark.xfail(strict=True, reason="locked pair predates the gap-relative "
-                                                                       "stagnation rule")))
+                          id="solve.nonsmooth_ravine.stagnation_tol[locked-pair]"))
     add("solve.nonsmooth_ravine", "stagnation_tol", lambda: rv(f, x0, memory_rank=8, stagnation_tol=0.0, max_iter=400),
         lambda: rv(f, x0, memory_rank=8, stagnation_tol=1e-12, max_iter=400))
     add("solve.nonsmooth_ravine", "step_rule", lambda: rv(f, x0, memory_rank=3, max_iter=60),
@@ -241,3 +239,18 @@ def test_precision_keyword_is_essential():
     a = _outcome(lambda: rmt.clean_covariance(C, 0.2, inverse=True, precision="reciprocal"))
     b = _outcome(lambda: rmt.clean_covariance(C, 0.2, inverse=True, precision="zeta"))
     assert _differs(a, b)
+
+
+def test_locked_stagnation_pair_separates_by_the_stop_reason():
+    """The locked witness of stagnation_tol: 1e-2 stops on stagnation, 1e-12 exhausts max_iter."""
+    f10 = _ravine_f(cond=10.0)
+    x0 = np.ones(8)
+    lax = solve.nonsmooth_ravine(f10, x0, memory_rank=8, stagnation_tol=1e-2, max_iter=400)
+    tight = solve.nonsmooth_ravine(f10, x0, memory_rank=8, stagnation_tol=1e-12, max_iter=400)
+    assert lax.stop_reason == "stagnation" and not lax.converged and lax.iterations < 400
+    assert tight.stop_reason == "max_iter" and tight.iterations == 400
+    assert tight.f < lax.f
+    # scale-free: f ↦ c·f leaves the stop unchanged
+    scaled = lambda x: tuple(1e6 * v for v in f10(x))  # noqa: E731
+    assert solve.nonsmooth_ravine(scaled, x0, memory_rank=8, stagnation_tol=1e-2,
+                                  max_iter=400).iterations == lax.iterations

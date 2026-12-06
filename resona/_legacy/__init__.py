@@ -23,7 +23,12 @@ import sys
 import types
 import warnings
 
-__all__ = ["make_shim_module", "install", "resolve_top_level", "reset_warnings", "OLD_MODULES"]
+from ..operator._cloud import NonHermitianSpectrum
+
+__all__ = ["make_shim_module", "install", "resolve_top_level", "reset_warnings", "OLD_MODULES", "Cloud"]
+
+# 5.x name of the non-Hermitian probe record (6.0: resona.operator.NonHermitianSpectrum)
+Cloud = NonHermitianSpectrum
 
 _WARNED: set = set()
 
@@ -82,7 +87,7 @@ OLD_MODULES = {
                   "from_measure", "from_eigenbasis", "synthesize"],
                  {"Spectral": f"{_LS}:Spectral", "apply": f"{_CLZ}:apply"},
                  [_OP, _CLZ, _CB, _LS], _OP),
-    "cloud": (["Cloud", "cloud"], {}, [_CL, _CB, _CLZ], _CL),
+    "cloud": (["Cloud", "cloud"], {"Cloud": "resona._legacy:Cloud"}, [_CL, _CB, _CLZ], _CL),
     "lift": (["cauchy", "r_transform", "s_transform", "r_inverse", "s_inverse", "free_convolution",
               "carleman_scalar", "conserved_charge", "carleman_gf", "koopman", "shadow_rom"],
              {n: f"{_DL}:{n}" for n in ("carleman_scalar", "conserved_charge", "carleman_gf", "koopman",
@@ -129,7 +134,7 @@ TOP_LEVEL = {
     "synthesize": ("spectral.synthesize", f"{_OP}:synthesize"),
     "grad_trace": ("spectral.grad_trace", f"{_OP}:grad_trace"),
     "cloud": ("cloud.cloud", f"{_CL}:cloud"),
-    "Cloud": ("cloud.Cloud", f"{_CL}:Cloud"),
+    "Cloud": ("cloud.Cloud", "resona._legacy:Cloud"),
 }
 
 

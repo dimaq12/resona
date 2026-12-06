@@ -28,7 +28,7 @@ from .._core.errors import InvalidArgument, NonFiniteInput, OperatorAccessError
 
 import numpy as np
 
-__all__ = ["Cloud", "cloud"]
+__all__ = ["NonHermitianSpectrum", "cloud"]
 
 
 def _arnoldi_ritz(matvec, v0, k, full=False):
@@ -39,7 +39,7 @@ def _arnoldi_ritz(matvec, v0, k, full=False):
 
     read off the Arnoldi relation A Q_m = Q_m H_m + h_{m+1,m} q_{m+1} e_mᵀ —
     zero extra matvecs (u_j = Q_m y_j / ‖y_j‖).  ``full=True`` also
-    returns the per-value certificate data of `Cloud.certify` (all O(k³) on
+    returns the per-value certificate data of `NonHermitianSpectrum.certify` (all O(k³) on
     the k×k projection, zero matvecs): ‖H_m‖_F, a ‖H_m‖₂ bound, the
     projected eigenvalue condition κ_j = ‖(Y⁻¹)_{j,:}‖·‖Y_{:,j}‖ (∞ when Y
     is singular) and the gap from θ_j to the nearest other Ritz value."""
@@ -104,7 +104,7 @@ def _arnoldi_ritz(matvec, v0, k, full=False):
     return vals, res / scale
 
 
-class Cloud:
+class NonHermitianSpectrum:
     """Complex Ritz cloud of a (possibly non-normal) operator.
 
     `nodes` are Arnoldi Ritz values pooled over probes.  Reads are LOWER
@@ -136,7 +136,7 @@ class Cloud:
         self._certificate = None  # set by certify()
 
     def _derive(self, keep, probe_sizes=None):
-        c = Cloud(self.nodes[keep], self.matvec, self.N, probe_sizes=probe_sizes,
+        c = NonHermitianSpectrum(self.nodes[keep], self.matvec, self.N, probe_sizes=probe_sizes,
                   residuals=None if self.residuals is None else self.residuals[keep])
         for name in ("_scales", "_err", "_gap", "_kappa"):
             v = getattr(self, name, None)
@@ -217,7 +217,7 @@ class Cloud:
         out[cand[~ok]] = False
         return out
 
-    def certify(self, tol: float = 0.05) -> "Cloud":
+    def certify(self, tol: float = 0.05) -> "NonHermitianSpectrum":
         """The sub-cloud of Ritz values that are certified eigenvalue
         estimates — computed from the k×k Arnoldi projections already in hand,
         ZERO extra matvecs:
@@ -244,7 +244,7 @@ class Cloud:
         ill-conditioned eigenvalues that floating point cannot resolve are
         rejected rather than reported.  A single-probe cloud lacks check 3."""
         if self.residuals is None:
-            raise OperatorAccessError("this Cloud carries no Arnoldi residuals (build it with cloud())")
+            raise OperatorAccessError("this spectrum carries no Arnoldi residuals (build it with cloud())")
         if not tol >= 0:
             raise InvalidArgument(f"tol must be >= 0, got {tol!r}")
         keep = self.residuals <= tol
@@ -273,13 +273,13 @@ class Cloud:
 
     def __repr__(self):
         if len(self.nodes) == 0:
-            return f"Cloud(N={self.N}, nodes=0)"
-        return (f"Cloud(N={self.N}, nodes={len(self.nodes)}, "
+            return f"NonHermitianSpectrum(N={self.N}, nodes=0)"
+        return (f"NonHermitianSpectrum(N={self.N}, nodes={len(self.nodes)}, "
                 f"radius≥{self.radius():.3g}, abscissa≥{self.abscissa():.3g})")
 
 
 def cloud(matvec, N: int | None = None, k: int = 48, probes: int = 4,
-          seed: int = 0) -> "Cloud":
+          seed: int = 0) -> "NonHermitianSpectrum":
     """Probe a NON-HERMITIAN operator: Arnoldi from `probes` random vectors,
     pooled complex Ritz values.  See the module docstring for what these
     values are — and are not.
@@ -308,7 +308,7 @@ def cloud(matvec, N: int | None = None, k: int = 48, probes: int = 4,
         err.append(kappa * (r + len(th) * eps) * fro)          # m-step Arnoldi+QR backward error ~ m·eps
         gaps.append(gap)
         kappas.append(np.broadcast_to(kappa, np.shape(th)).astype(float))
-    c = Cloud(np.concatenate(nodes), matvec, N, probe_sizes=sizes,
+    c = NonHermitianSpectrum(np.concatenate(nodes), matvec, N, probe_sizes=sizes,
               residuals=np.concatenate(res))
     c._scales = np.concatenate(scales)
     c._err = np.concatenate(err)

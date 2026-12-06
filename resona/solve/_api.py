@@ -142,7 +142,9 @@ def nonsmooth_ravine(func, x0, *, memory_rank=32, alpha=2.0, step_rule="ralgb5",
     no more than ``stagnation_tol·gap``; 0 disables it), where the gap is
     f_best − f_lower when the oracle advertises a lower bound as an attribute
     ``func.lower_bound``, and otherwise |f_best| plus the window's own
-    progress, so the test is relative to the value reached, not to f(x0)),
+    progress floored at stagnation_tol·|f(x0)|, so the test is relative to the
+    value reached and also stops a run whose progress per window fell below
+    stagnation_tol²·|f(x0)|),
     'max_iter' (r-algorithm iterations) or 'max_calls' (oracle calls).
     ``converged`` is True only for 'zero_subgradient' (at the best point
     seen) / 'ftol' not refuted by the quasidifferential check; stagnation and the Shiryaev–Roberts flag

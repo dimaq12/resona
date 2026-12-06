@@ -34,6 +34,7 @@ from typing import Callable, Sequence
 import numpy as np
 
 from .._core._backend import _cdt
+from .._core._richardson import neville_limit as _neville_limit, richardson_step as _richardson_step
 
 __all__ = ["defect", "richardson", "richardson_limit", "sigma_min", "normality", "hard_points",
            "pseudospectrum_radius", "pseudospectrum", "defect_jump", "generator_read",
@@ -56,10 +57,7 @@ def defect(P_n, P_2n) -> np.ndarray:
 
 def richardson(P_n, P_2n, p: float = 1) -> np.ndarray:
     """One Richardson step for error ~ n^{-p}: (2^p P_{2n} − P_n)/(2^p − 1)."""
-    if p <= 0:
-        raise InvalidArgument("richardson needs p>0")
-    f = 2.0 ** p
-    return (f * np.asarray(P_2n) - np.asarray(P_n)) / (f - 1.0)
+    return _richardson_step(P_n, P_2n, p)
 
 
 def richardson_limit(values: Sequence, ns: Sequence, p0: float = 1.0):
@@ -68,16 +66,7 @@ def richardson_limit(values: Sequence, ns: Sequence, p0: float = 1.0):
 
     Returns the top-of-tableau estimate of the limit.
     """
-    v = [np.asarray(x) for x in values]
-    ns = list(ns); L = len(v)
-    T = [v[:]]                                              # T[0] = raw column
-    for col in range(1, L):
-        prev = T[col - 1]; newcol = [None] * L
-        for k in range(col, L):
-            r = (ns[k] / ns[k - col]) ** p0                 # Neville ratio (resolutions^p)
-            newcol[k] = (r * prev[k] - prev[k - 1]) / (r - 1.0)
-        T.append(newcol)
-    return T[L - 1][L - 1]
+    return _neville_limit(values, ns, p0)
 
 
 def _adjoint(A, N, rmatvec, seed=0):

@@ -10,6 +10,11 @@ Kernels
     stieltjes          Cauchy transform of a discrete measure, G(z) = Σ w/(z − λ)
     freivalds          randomised certificate of a polar factorisation with eigen-witness
     brentq, hessenberg, linear_sum_assignment   small dense helpers (``_krylov``)
+    chebyshev_propagate   exp(sA)v by a Chebyshev series on a spectral interval, no inner products
+    bessel, bessel_scaled   J_k / I_k by Miller backward recurrence
+    richardson_extrapolate, richardson_tableau, observed_orders   Neville tableau and observed orders
+    block_stieltjes, variance_operator   block Cauchy transforms and the weighted block variance operator
+    sr_stall, SRStall   Shiryaev–Roberts stall detector for iterative residuals
 Records
     Spectrum, MPDecomposition, KrylovCert
 Errors
@@ -28,10 +33,21 @@ from .errors import (ResonaError, NonFiniteInput, InvalidArgument, ShapeError, O
                      BackendMismatch, PrecisionLoss, UnsupportedType, DomainError, ModeNotSupported,
                      NotHermitian, DemandViolated, ERROR_CODES)
 from .records import Spectrum, MPDecomposition, KrylovCert
+from ._chebyshev import chebyshev_propagate, ChebyshevCert, bessel, bessel_scaled
+from ._richardson import (richardson_step, richardson_tableau, richardson_extrapolate, RichardsonEstimate,
+                          neville_limit, successive_defects, observed_orders, expansion_orders,
+                          orders_consistent)
+from ._block_stieltjes import block_stieltjes, variance_operator, dyson_map, dyson_residual
+from ._sr import sr_stall, SRStall, SRVerdict, sr_statistic
 
 __all__ = ["namespace", "asarray", "is_numpy", "cgs2", "freivalds", "freivalds_identity",
            "FreivaldsCertificate", "brentq", "hessenberg", "linear_sum_assignment", "shrink_weights",
            "stieltjes", "Spectrum", "MPDecomposition", "KrylovCert", "errors", "ResonaError",
            "NonFiniteInput", "InvalidArgument", "ShapeError", "OperatorAccessError", "BackendMismatch",
            "PrecisionLoss", "UnsupportedType", "DomainError", "ModeNotSupported", "NotHermitian",
-           "DemandViolated", "ERROR_CODES"]
+           "DemandViolated", "ERROR_CODES",
+           "chebyshev_propagate", "ChebyshevCert", "bessel", "bessel_scaled",
+           "richardson_step", "richardson_tableau", "richardson_extrapolate", "RichardsonEstimate",
+           "neville_limit", "successive_defects", "observed_orders", "expansion_orders", "orders_consistent",
+           "block_stieltjes", "variance_operator", "dyson_map", "dyson_residual",
+           "sr_stall", "SRStall", "SRVerdict", "sr_statistic"]

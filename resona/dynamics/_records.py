@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-__all__ = ["KoopmanResult", "KoopmanCertificate"]
+__all__ = ["KoopmanResult", "KoopmanCertificate", "BirkhoffResult", "DuhamelCertificate", "DuhamelGradResult"]
 
 
 @dataclass(frozen=True)
@@ -73,3 +73,93 @@ class KoopmanResult:
     def stability_margin(self) -> float:
         """1 − spectral_radius: distance of the dominant multiplier to the unit circle."""
         return 1.0 - float(self.spectral_radius)
+
+
+@dataclass(frozen=True)
+class BirkhoffResult:
+    """Regularity class of an observation series (``dynamics.birkhoff_probe``).
+
+    ``orbit_class``      'periodic' | 'quasi_periodic' | 'chaotic' | 'undetermined' | 'constant'
+    ``drift_rel``        max over features of |WB(first half) − WB(second half)| / std: the
+                         disagreement of the two half-window weighted Birkhoff averages in units of
+                         the series' own spread (dimensionless)
+    ``period``           least p ≤ max_period with max_t |x_{t+p} − x_t| ≤ rtol_effective·std
+                         for every feature, or None
+    ``rotation_number``  dominant frequency of the most spread feature in cycles per sample (in
+                         [0, 1/2] for real series, [0, 1) for complex ones) for a periodic or
+                         quasi-periodic class, else None
+    ``average``          weighted Birkhoff average of each feature over the whole series
+    ``half_averages``    (WB of the first half, WB of the second half), per feature
+    ``scale``            std of each feature (the unit of ``drift_rel``)
+    ``rtol_effective``   max(rtol, 16·eps·max|x|/std): the tolerance after the data-precision floor
+    ``T_min``            shortest admissible series (256 samples)
+    ``n_times``          length of the series
+
+    Rule: drift_rel ≤ rtol_effective → 'periodic' (a period was found) or
+    'quasi_periodic'; drift_rel ≥ √rtol_effective → 'chaotic'; in between
+    'undetermined' (also whenever the precision floor exceeds 1e-3).
+    """
+
+    orbit_class: str
+    drift_rel: float
+    period: Optional[int]
+    rotation_number: Optional[float]
+    average: Any
+    half_averages: Any
+    scale: Any
+    rtol_effective: float
+    T_min: int = 256
+    n_times: int = 0
+
+    @property
+    def regular(self) -> bool:
+        """True for a periodic or quasi-periodic class."""
+        return self.orbit_class in ("periodic", "quasi_periodic")
+
+
+@dataclass(frozen=True)
+class DuhamelCertificate:
+    """Certificate of a reverse-mode gradient (``DuhamelGradResult.certificate``).
+
+    ``peak_vectors``     largest number of state vectors held at once (n+1 for memory='full',
+                         at most 2⌈√n⌉+1 for memory='checkpoint')
+    ``replay_ok``        every checkpoint segment replayed to the stored state bit for bit
+                         (checkpoint only, else None)
+    ``orders_observed``  log2 of successive defect ratios of the gradients at n, 2n, 4n, …
+                         (Richardson only, else empty)
+    ``defects``          ‖g_n − g_2n‖, ‖g_2n − g_4n‖, … (Richardson only)
+    ``converged``        the first observed order is within 0.5 of nominal_order (Richardson only,
+                         else None)
+    ``dir_check``        |⟨g, r⟩ − FD| / max(|FD|, ‖g‖) for one random unit direction r and the
+                         central difference FD of the loss (certify only, else None)
+    ``accept``           dir_check ≤ 1e-6 (certify only, else None)
+    """
+
+    peak_vectors: int
+    replay_ok: Optional[bool] = None
+    orders_observed: tuple = ()
+    defects: tuple = ()
+    converged: Optional[bool] = None
+    dir_check: Optional[float] = None
+    accept: Optional[bool] = None
+
+
+@dataclass(frozen=True)
+class DuhamelGradResult:
+    """Gradient of a loss of the final state of an n-step map (``dynamics.duhamel_grad``).
+
+    ``grad``         dL/dθ of L(θ) = Re⟨cotangent, u_n(θ)⟩ (the Richardson-extrapolated
+                     gradient when richardson_levels ≥ 1)
+    ``u_final``      the final state u_n of the n-step run
+    ``loss``         Re⟨cotangent, u_n⟩
+    ``n_steps``      steps of the base run
+    ``memory``       'full' | 'checkpoint'
+    ``certificate``  ``DuhamelCertificate``
+    """
+
+    grad: Any
+    u_final: Any
+    loss: float
+    n_steps: int
+    memory: str
+    certificate: DuhamelCertificate

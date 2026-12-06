@@ -211,17 +211,22 @@ def _initial_step(f0, g0, x0):
     return nx if nx > 0.0 else 1.0
 
 
-def _stagnated(f_start, f_now, f_lower, tol):
+def _stagnated(f_start, f_now, f_lower, tol, f0=None):
     """No decrease of f_best by more than tol·gap over the window.
 
     The gap is f_best − f_lower when a lower bound is known; otherwise it is
     estimated by |f_best| plus the window's own progress, so the test is
-    relative to the value reached and still fires (Δ = 0) when f_best = 0."""
+    relative to the value reached and still fires (Δ = 0) when f_best = 0.
+    Without a lower bound the estimate is floored at tol·|f(x0)| (``f0``): a
+    run whose window progress fell below tol²·|f(x0)| has stalled at the
+    resolution the tolerance asks for, measured from the start."""
     delta = f_start - f_now
     if f_lower is not None:
         gap = abs(f_now - f_lower)
     else:
         gap = abs(f_now) + delta
+        if f0 is not None:
+            gap = max(gap, tol * abs(f0))
     return delta <= tol * max(gap, _TINY)
 
 
@@ -306,7 +311,7 @@ def _phase(func, d, x, f, g, h, metric, rule, budget, state, stag_tol, window, b
                 if allow_restart:
                     return x, f, g, h, "restart"
         if stag_tol > 0.0 and len(hist) > window and _stagnated(hist[-1 - window], hist[-1],
-                                                                state["f_lower"], stag_tol):
+                                                                state["f_lower"], stag_tol, state["f0"]):
             return x, f, g, h, ("restart" if allow_restart else "stagnation")
 
 
