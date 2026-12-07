@@ -17,11 +17,23 @@ keywords = [
     "non-hermitian", "random-matrix-theory", "anderson-localization",
 ]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: C",
     "Topic :: Scientific/Engineering :: Mathematics",
+    "Topic :: Scientific/Engineering :: Physics",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = ["numpy>=1.22"]
 
@@ -32,6 +44,8 @@ exact = ["mpmath>=1.2"]   # resona.solve.polynomial_roots_exact (extended-precis
 [project.urls]
 Homepage = "https://github.com/dimaq12/resona"
 Source = "https://github.com/dimaq12/resona"
+Changelog = "https://github.com/dimaq12/resona/blob/main/CHANGELOG.md"
+Issues = "https://github.com/dimaq12/resona/issues"
 
 [tool.setuptools.packages.find]
 where = ["."]
