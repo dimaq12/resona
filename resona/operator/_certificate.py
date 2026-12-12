@@ -29,7 +29,7 @@ import math
 
 import numpy as np
 
-from .._core._backend import _dtype_of, _host, _probe_operator, _to, _xp
+from .._core._backend import _dtype_of, _probe_operator, _to
 from .._core._cgs2 import cgs2
 from .._core._lanczos import _BREAKDOWN
 from .._core.records import KrylovCert
@@ -68,48 +68,100 @@ def hidden_spike_probability(lengths, closed, N, gamma=SPIKE_GAP, complex_probes
 
 
 def _paige_run(matvec, N, m, seed, is_c, xp, ref):
-    """One Lanczos run with the basis kept: (alpha, beta, R_F/‖T‖, orth loss, breakdown, matvecs)."""
+    """One Lanczos run with its basis kept: (alpha, beta, R_F/‖T‖, orth loss, breakdown, matvecs).
+
+    The run happens where the operator lives: the basis V (N, m+1), the two-pass
+    Gram–Schmidt reorthogonalisation and the residual accumulation stay on the
+    matvec's device, and only scalars (α, β, ‖r_j‖) and the final (k+1)×(k+1)
+    Gram matrix cross to the host.  The Lanczos residual is summed column by
+    column, ‖R‖_F² = Σ_j ‖r_j‖², so no second (N, m) array of the images is
+    held — one basis is the whole footprint.
+    """
     rng = np.random.default_rng(seed)
     v = rng.standard_normal(N)
     if is_c:
         v = v + 1j * rng.standard_normal(N)
+    run = _paige_host if xp is None else _paige_device
+    return run(matvec, N, m, v, is_c, xp, ref)
+
+
+def _paige_tail(al, be, rsq, gram, breakdown, used):
+    """The host-side close of a Paige run: T, ‖R‖_F/‖T‖₂ and ‖VᴴV − I‖_F."""
+    k = len(al)
+    T = np.diag(al) + np.diag(be[:k - 1], 1) + np.diag(be[:k - 1], -1)
+    tnorm = float(np.max(np.abs(np.linalg.eigvalsh(T)))) if k else 0.0
+    res = math.sqrt(rsq) / tnorm if tnorm > 0 else 0.0
+    orth = float(np.linalg.norm(gram - np.eye(gram.shape[0])))
+    return np.array(al), np.array(be[:k - 1]), res, orth, breakdown, used
+
+
+def _paige_host(matvec, N, m, v, is_c, xp, ref):
+    """`_paige_run` on the numpy path (the host arithmetic is untouched)."""
     dt = complex if is_c else float
     V = np.zeros((N, m + 1), dt)
-    AV = np.zeros((N, m), dt)
     al, be = [], []
+    rsq, smax, breakdown, used = 0.0, 0.0, False, 0
     q = v / np.linalg.norm(v)
     V[:, 0] = q
-    smax, breakdown, used = 0.0, False, 0
     for j in range(m):
-        y = matvec(q if xp is None else _to(q, ref))
-        w = np.asarray(_host(y)).reshape(-1)
+        w = np.asarray(matvec(q)).reshape(-1)
         if not is_c:
             w = w.real if np.iscomplexobj(w) and not np.any(w.imag) else w
         w = w.astype(dt, copy=False)
         used += 1
-        AV[:, j] = w
         a = float(np.real(np.vdot(q, w)))
         al.append(a)
-        w = w - a * q - (be[-1] * V[:, j - 1] if j else 0.0)
-        w, _ = cgs2(V[:, :j + 1], w)
-        b = float(np.linalg.norm(w))
+        u = w - a * q - (be[-1] * V[:, j - 1] if j else 0.0)
+        r, _ = cgs2(V[:, :j + 1], u)
+        b = float(np.linalg.norm(r))
+        smax = max(smax, abs(a) + b)
+        be.append(b)
+        if b <= _BREAKDOWN * smax:                   # the column of R is u itself
+            breakdown = True
+            rsq += float(np.linalg.norm(u)) ** 2
+            break
+        rsq += float(np.linalg.norm(u - r)) ** 2     # r_j = u_j − β_j v_{j+1}
+        V[:, j + 1] = r / b
+        q = V[:, j + 1]
+    kk = len(al) if breakdown else len(al) + 1
+    Vk = V[:, :kk]
+    return _paige_tail(al, be, rsq, Vk.conj().T @ Vk, breakdown, used)
+
+
+def _paige_device(matvec, N, m, v, is_c, xp, ref):
+    """`_paige_run` with the basis and the reorthogonalisation on ref's device:
+    zero host crossings of any length-N vector."""
+    V = xp.zeros((m + 1, N), like=ref)               # rows: the device basis
+    al, be = [], []
+    rsq, smax, breakdown, used = 0.0, 0.0, False, 0
+    v = _to(v, ref)
+    q = v / xp.norm(v)
+    V[0, :] = q
+    for j in range(m):
+        w = matvec(q)
+        used += 1
+        a = xp.rdot(q, w)
+        al.append(a)
+        u = w - a * q
+        if j:
+            u = u - be[-1] * V[j - 1, :]
+        Vj = V[:j + 1, :]
+        r = u - Vj.T @ (xp.conj(Vj) @ u)             # two-pass classical
+        r = r - Vj.T @ (xp.conj(Vj) @ r)             # Gram–Schmidt, on-device
+        b = xp.norm(r)
         smax = max(smax, abs(a) + b)
         be.append(b)
         if b <= _BREAKDOWN * smax:
             breakdown = True
+            rsq += xp.norm(u) ** 2
             break
-        V[:, j + 1] = w / b
-        q = V[:, j + 1]
-    k = len(al)
-    T = np.diag(al) + np.diag(be[:k - 1], 1) + np.diag(be[:k - 1], -1)
-    R = AV[:, :k] - V[:, :k] @ T
-    if not breakdown:
-        R[:, k - 1] -= be[k - 1] * V[:, k]
-    tnorm = float(np.max(np.abs(np.linalg.eigvalsh(T)))) if k else 0.0
-    kk = k if breakdown else k + 1
-    G = V[:, :kk].conj().T @ V[:, :kk] - np.eye(kk)
-    res = float(np.linalg.norm(R)) / tnorm if tnorm > 0 else 0.0
-    return np.array(al), np.array(be[:k - 1]), res, float(np.linalg.norm(G)), breakdown, used
+        rsq += xp.norm(u - r) ** 2
+        V[j + 1, :] = r / b
+        q = V[j + 1, :]
+    kk = len(al) if breakdown else len(al) + 1
+    Vk = V[:kk, :]
+    gram = xp.host(xp.conj(Vk) @ Vk.T)               # the only array to the host
+    return _paige_tail(al, be, rsq, np.asarray(gram), breakdown, used)
 
 
 def krylov_certificate(spec, krylov_dim=None, seed=0, extra_matvecs=0):

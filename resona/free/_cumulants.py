@@ -24,6 +24,8 @@ from __future__ import annotations
 import warnings
 from typing import Callable, Mapping, Sequence
 
+from .._core.errors import InvalidArgument
+
 import numpy as np
 
 __all__ = ["free_cumulants", "moments_from_cumulants", "freeness_defect", "cross_moment"]
@@ -99,34 +101,84 @@ def _htrace(matvec, N, probes, rng, samples=False):
     return (float(q.mean()), q) if samples else float(q.mean())
 
 
-def freeness_defect(Amv: Callable, Bmv: Callable, N: int, word: str = "ABAB",
-                    probes: int = 24, seed: int = 0, with_err: bool = False):
-    """|τ(Å B̊ Å …)| for the alternating centered word — the freeness criterion.
+#: the alternating centered words the default diagnostic maximizes over —
+#: polynomial in each operand up to degree 2, so a pair whose LINEAR centered
+#: words all vanish (orthogonal supports, A B = B A = 0) cannot hide
+_FREENESS_WORDS = ("ABAB", "A2B2", "A2BAB", "AB2AB")
 
-    ≈0 (O(1/√N)) ⇔ A and B are free ⇔ their response composes exactly; O(1) marks
-    the non-closable residue (correlated eigenbases).  τ(X)=Tr(X)/N via Hutchinson.
+
+def _word_tokens(word):
+    """('A', 'B2', …) for a word over A, B and their squares A2, B2."""
+    toks, i = [], 0
+    while i < len(word):
+        ch = word[i]
+        if ch not in ("A", "B"):
+            raise InvalidArgument(f"freeness_defect: word {word!r} must be over "
+                                  "'A', 'B', 'A2', 'B2'")
+        if word[i + 1:i + 2] == "2":
+            toks.append(ch + "2"); i += 2
+        else:
+            toks.append(ch); i += 1
+    return tuple(toks)
+
+
+def freeness_defect(Amv: Callable, Bmv: Callable, N: int, word=None,
+                    probes: int = 24, seed: int = 0, with_err: bool = False):
+    """|τ(Å B̊ Å …)| over alternating CENTERED words — the freeness diagnostic.
+
+    Freeness (Voiculescu) is the vanishing of τ(P₁(A) Q₁(B) P₂(A) Q₂(B) …) for
+    ALL centered polynomials, so this read is a NECESSARY condition tested on a
+    finite set of words: an O(1) value DISPROVES freeness (and with it the
+    exactness of ⊞), while a small value only says the words tested vanish —
+    it does not prove free independence at every higher degree.  For an
+    asymptotically free pair the defect is O(1/√N).  τ(X)=Tr(X)/N via Hutchinson.
+
+    ``word=None`` (the default) maximizes over the degree-≤2 alternating words
+    ('ABAB', 'A2B2', 'A2BAB', 'AB2AB'), where 'A2' is the centered square
+    Å₂ = A² − τ(A²)I: the merely MULTILINEAR word 'ABAB' is identically zero
+    for a pair with orthogonal supports (A = diag(1,−1,0,0), B = diag(0,0,1,−1),
+    A B = B A = 0), which is not free — 'A2B2' reads 0.25 there.  Pass an
+    explicit ``word`` (or a sequence of words) to read exactly that word, or
+    that set's maximum.
 
     RESOLUTION NOTE: the Hutchinson stderr at default probes is itself
     O(1/√N) — the read reliably separates O(1) (non-free) from small, but
     cannot resolve structure AT the O(1/√N) scale; raise `probes` to push
-    the floor down.  ``with_err=True`` → (value, stderr): the scatter of the
-    word's per-probe quadratic forms (conditional on the centring traces τ(A),
-    τ(B), whose own noise is not propagated).
+    the floor down.  ``with_err=True`` → (value, stderr) of the DOMINATING
+    word: the scatter of its per-probe quadratic forms (conditional on the
+    centring traces τ(A), τ(B), τ(A²), τ(B²), whose own noise is not
+    propagated).
     """
+    words = _FREENESS_WORDS if word is None else ((word,) if isinstance(word, str) else tuple(word))
+    if not words:
+        raise InvalidArgument("freeness_defect: word must be a word or a non-empty sequence of words")
+    toks = [_word_tokens(w) for w in words]
     rng = np.random.default_rng(seed)
     a = _htrace(Amv, N, probes, rng) / N
     b = _htrace(Bmv, N, probes, rng) / N
+    sq = {t for tt in toks for t in tt if t.endswith("2")}
+    tau2 = {}
+    for t in sorted(sq):                       # τ(A²), τ(B²) on the same probes
+        mv = Amv if t[0] == "A" else Bmv
+        tau2[t] = _htrace(lambda x, mv=mv: mv(mv(x)), N, probes, rng) / N
     ops = {"A": (lambda x: Amv(x) - a * x), "B": (lambda x: Bmv(x) - b * x)}
+    for t, t2 in tau2.items():
+        mv = Amv if t[0] == "A" else Bmv
+        ops[t] = (lambda x, mv=mv, t2=t2: mv(mv(x)) - t2 * x)
 
-    def wordmv(x):
-        for ch in reversed(word):
-            x = ops[ch](x)
+    def wordmv(x, tt):
+        for t in reversed(tt):
+            x = ops[t](x)
         return x
-    tr, q = _htrace(wordmv, N, probes, rng, samples=True)
-    val = abs(tr / N)
-    if with_err:
-        return val, float(np.std(q / N, ddof=1) / np.sqrt(probes)) if probes > 1 else float("nan")
-    return val
+
+    best = None
+    for tt in toks:
+        tr, q = _htrace(lambda x, tt=tt: wordmv(x, tt), N, probes, rng, samples=True)
+        val = abs(tr / N)
+        se = float(np.std(q / N, ddof=1) / np.sqrt(probes)) if probes > 1 else float("nan")
+        if best is None or val > best[0]:
+            best = (val, se)
+    return best if with_err else best[0]
 
 
 def cross_moment(matvecs: Mapping[str, Callable], word: str, N: int,

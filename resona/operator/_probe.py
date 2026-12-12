@@ -6,23 +6,13 @@ import types
 
 import numpy as np
 
-from .._core._backend import _as_operator, _host, _probe_operator, _snapshot, _to, _xp
-from .._core.errors import DemandViolated, InvalidArgument, NotHermitian
+from .._core._backend import _require_self_adjoint, _snapshot, _xp
+from .._core.errors import InvalidArgument
 from ._certificate import krylov_certificate
 from ._cloud import cloud as _cloud
 from ._spectrum import HermitianSpectrum
 
 __all__ = ["probe"]
-
-
-def _dense_hermiticity_defect(A):
-    """‖A − Aᴴ‖_F / ‖A‖_F for a dense square numpy operand, else None."""
-    if not isinstance(A, np.ndarray) or A.ndim != 2 or A.shape[0] != A.shape[1]:
-        return None
-    nrm = float(np.linalg.norm(A))
-    if nrm == 0.0:
-        return 0.0
-    return float(np.linalg.norm(A - A.conj().T)) / nrm
 
 
 def _is_array(v):
@@ -87,26 +77,6 @@ def _snapshot_callable(f):
     return g
 
 
-def _adjoint_defect(matvec, N, seed=0x5EED):
-    """(|⟨y, A x⟩ − ⟨A y, x⟩| / (‖A x‖‖y‖ + ‖A y‖‖x‖), unit roundoff of the output)
-    on two Gaussian vectors — two matvecs.  For a dense matrix the ratio estimates
-    ‖A − Aᴴ‖_F/‖A‖_F up to an O(1) factor."""
-    is_c, xp, ref = _probe_operator(matvec, N)
-    rng = np.random.default_rng(seed)
-    x, y = rng.standard_normal(N), rng.standard_normal(N)
-    if is_c and xp is None:
-        x = x + 1j * rng.standard_normal(N)
-        y = y + 1j * rng.standard_normal(N)
-    put = (lambda a: a) if xp is None else (lambda a: _to(a, ref))
-    Ax, Ay = matvec(put(x)), matvec(put(y))
-    Ax, Ay = np.asarray(_host(Ax)).reshape(-1), np.asarray(_host(Ay)).reshape(-1)
-    eps = float(np.finfo(np.result_type(Ax.dtype, np.float32)).eps)
-    den = float(np.linalg.norm(Ax) * np.linalg.norm(y) + np.linalg.norm(Ay) * np.linalg.norm(x))
-    if den == 0.0:
-        return 0.0, eps
-    return float(abs(np.vdot(y, Ax) - np.vdot(Ay, x))) / den, eps
-
-
 def probe(A, n=None, *, hermitian=True, krylov_dim=48, probes=None, seed=0, **options):
     """Probe an operator and return its spectral read.
 
@@ -126,13 +96,22 @@ def probe(A, n=None, *, hermitian=True, krylov_dim=48, probes=None, seed=0, **op
     ``certify=True``   attach the ``KrylovCert`` (``hermitian=True``; one extra
                        Lanczos run of ``krylov_dim`` steps): Frobenius–Paige
                        residual and orthogonality of the Lanczos relation and the
-                       ``hidden_spike_alert`` (see ``HermitianSpectrum.krylov_cert``)
+                       ``hidden_spike_alert`` (see ``HermitianSpectrum.krylov_cert``).
+                       It holds ONE basis, (n, krylov_dim + 1), on the operator's
+                       own device — no length-n vector crosses to the host, only
+                       scalars and the (k+1)×(k+1) Gram matrix.  Pass
+                       ``certify=False`` together with ``reorth=False`` or
+                       ``engine="kpm"`` for strictly O(n) memory
 
     The demand of ``hermitian=True`` is a self-adjoint operator.  A dense numpy
     operand with ‖A − Aᴴ‖_F > 8·ε·√n·‖A‖_F raises ``NotHermitian``; any other
     operand (callable, LinearOperator, sparse, device array) is tested with
     two matvecs, and |⟨y, Ax⟩ − ⟨Ay, x⟩| / (‖Ax‖‖y‖ + ‖Ay‖‖x‖) > 64·ε·√n
-    raises ``DemandViolated``.  Asymmetry at the rounding level passes.
+    raises ``DemandViolated``.  Asymmetry at the rounding level passes.  The
+    same gate stands in front of every DERIVED read — ``sA + sB``,
+    ``sA @ sB`` (self-adjoint only for commuting operands) and
+    ``s.reprobe(g)`` — so none of them can return a Hermitian response for an
+    operator that has none.
     """
     if hermitian not in (True, False):
         raise InvalidArgument(f"hermitian must be True or False, got {hermitian!r}")
@@ -148,23 +127,7 @@ def probe(A, n=None, *, hermitian=True, krylov_dim=48, probes=None, seed=0, **op
         if options:
             raise InvalidArgument(f"unknown options for hermitian=False: {sorted(options)}")
         return _cloud(A, n, k=krylov_dim, probes=probes, seed=seed)
-    d = _dense_hermiticity_defect(A)
-    extra = 0
-    if d is not None:
-        eps = float(np.finfo(np.result_type(A.dtype, np.float32)).eps)
-        if d > 8.0 * eps * np.sqrt(A.shape[0]):
-            raise NotHermitian(
-                f"dense operand is not Hermitian (‖A − Aᴴ‖_F/‖A‖_F = {d:.3g}); "
-                "use probe(A, hermitian=False)")
-    else:
-        mv, N = _as_operator(A, n)
-        dd, eps = _adjoint_defect(mv, N)
-        extra = 3
-        if dd > 64.0 * eps * np.sqrt(N):
-            raise DemandViolated(
-                f"probe(hermitian=True) demands a self-adjoint operator; the adjoint test "
-                f"|⟨y, Ax⟩ − ⟨Ay, x⟩| reads a relative defect {dd:.3g} "
-                f"(> 64·ε·√n = {64.0 * eps * np.sqrt(N):.3g}); use probe(A, hermitian=False)")
+    extra = _require_self_adjoint(A, n)
     s = HermitianSpectrum.of(A, n, k=krylov_dim, probes=probes, seed=seed, **options)
     s._probe_args = (int(krylov_dim), int(seed), extra)
     if certify and s.matvec is not None:

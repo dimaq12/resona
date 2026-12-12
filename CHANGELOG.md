@@ -3,6 +3,72 @@
 All notable changes to resona.  The discipline throughout: every number below
 is printed by a test or a gallery stand, not asserted by hand.
 
+## [6.0.1] — 2026-12-13
+Three defects an independent external audit of 6.0.0 (`1b84830b`) reproduced, each
+closed together with the structural law it broke
+(`tests/test_v601_external_audit_regressions.py`, 16 tests).
+
+### Fixed
+- **The self-adjointness gate of `operator.probe` could be walked around.**
+  `HermitianSpectrum.__matmul__` and `.reprobe()` called `of()` directly, so the
+  product of two Hermitian reads was harvested by a three-term Lanczos recurrence
+  even when `[A, B] != 0`, where `(AB)^H = BA` is not `AB`. On the anticommuting
+  Pauli pair `(sigma_z, sigma_x)` the read returned `extreme = (-1, 1)` and
+  `moment(2) = +2.0` for an operator whose eigenvalues are `+-i` and whose
+  `Tr((AB)^2)` is `-2.0`; on the non-commuting SPD pair `diag(1, 2)` and
+  `[[2, 1], [1, 2]]` it returned the edges `(0.711, 5.289)` for the true spectrum
+  `(1.2679, 4.7321)`. Both now raise `DemandViolated`, with the two ways out named
+  in the message (`probe(..., hermitian=False)`, or `A^(1/2) B A^(1/2)` via
+  `operator.fractional_power`). A commuting pair still composes and is now
+  certified: on `A = Q diag(d1) Q^T`, `B = Q diag(d2) Q^T` (N = 48) the edges read
+  `(-4.5380873623973, 5.3503201339886)` against `diag(d1*d2)`'s
+  `(-4.5380873623973, 5.3503201339886)`. The gate — dense `NotHermitian`, matvec
+  `DemandViolated` — is now one shared primitive used by `probe`, `+`, `@` and
+  `reprobe`, so a fourth derived read cannot bypass it either; `+` and `@` also
+  check the operator fingerprint of BOTH operands, so an operator mutated in place
+  raises `OperatorAccessError` there and not only in `reprobe`.
+- **`free.freeness_defect` read a false zero on pairs with orthogonal supports.**
+  The docstring claimed an equivalence (`~0 <=> free`), while a finite set of words
+  can only be a necessary condition; and the default word `ABAB` is multilinear, so
+  it is identically `0.0` for `A = diag(1,-1,0,0)`, `B = diag(0,0,1,-1)` with
+  `AB = BA = 0` — a pair that is not free (`tau(A2* B2*) = -0.25` exactly, with
+  `A2*` the centered square). The default (`word=None`) now maximizes over the
+  degree-<=2 alternating words `ABAB`, `A2B2`, `A2BAB`, `AB2AB` and reads `0.25`
+  on that countermodel; `word="ABAB"` still reads `0.0`, unchanged. The three
+  chambers stay separated on one default call (N = 300): Haar-free pair `0.0072`,
+  `A` against itself `0.5160`, a binary `+-1` pair against itself (where the
+  centered square vanishes) `1.0022`. The `with_err=True` invariant holds: the
+  value is bit-identical to the plain read (`0.007236643784287564`), reported with
+  the dominating word's stderr `0.0037`. The one-sided statement is now in the
+  docstring, `README.md` and `docs/composing-operators.md`.
+- **`probe(..., certify=True)` broke the device contract.** `_paige_run` ran on the
+  host: it allocated the basis `V` and a second `(N, m)` buffer `AV` in host RAM and
+  copied a length-N vector back from the accelerator at every one of its `k` steps.
+  With a `krylov_dim = 32` read of an `N = 256` array-API operator, 34 arrays of
+  length `N` crossed to the host (32 inside the certificate, 2 in the adjoint test);
+  it is now **0** — the basis, the two-pass Gram-Schmidt and the residual all run
+  on the operator's device, and only scalars and the `(k+1)x(k+1)` Gram matrix come
+  back (the adjoint test of `probe` likewise reduces its vectors on-device). The
+  `AV` buffer is gone: `||R||_F^2 = sum_j ||r_j||^2` is accumulated column by
+  column, which drops the certificate's peak host allocation at `N = 4096, k = 48`
+  from `6444272` to `1839536` bytes (`3.50x`, `tracemalloc`) and leaves the numbers
+  where they were — against the stored-`AV` formula, kept as a reference
+  implementation in the test, `||R||_F/||T||_2` agrees to `7.4e-17` absolute (both
+  at their `1e-15` rounding floor) and `||V^H V - I||_F` is identical to the last
+  bit. The device and host certificates agree: `residual_bound` `6.58e-16` (shim)
+  against `5.97e-16` (numpy), `n_matvecs` identical at `164`.
+
+### Added
+- `tests/test_v601_external_audit_regressions.py` — the three locks: gate
+  non-bypass on `+ / @ / reprobe` plus in-place mutation, the orthogonal-support
+  countermodel of `freeness_defect` against its three chambers, and a strict
+  `host_transfers_ge_N == 0` counter inside `probe(..., certify=True)` for a
+  callable and a dense device operand (with the 6.0.0 behaviour reconstructed in
+  the file, so the lock is shown to be able to fail).
+- `tools/cuda_zero_copy_check.py` counts every device-to-host crossing of the
+  library at its single funnel during `probe(..., certify=True)` and fails if any
+  array with a dimension `>= N` is among them (real CUDA, `RTX 5090`).
+
 ## [6.0.0] — 2026-12-06
 A redesign of the public surface: seven subsystems (`operator`, `free`, `rmt`,
 `algebra`, `dynamics`, `defect`, `solve`) around one shared kernel

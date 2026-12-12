@@ -259,7 +259,7 @@ def test_every_subsystem_is_a_package_and_core_kernels_exist():
 def test_public_names_resolve():
     for sym in resona.__all__:
         assert hasattr(resona, sym)
-    assert resona.__version__ == "6.0.0"
+    assert resona.__version__ == "6.0.1"
     for leaf in LEAVES:
         mod = getattr(resona, leaf)
         assert mod.__all__

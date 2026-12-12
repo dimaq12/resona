@@ -16,7 +16,8 @@ from typing import Any, Callable, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
-from .errors import InvalidArgument, NonFiniteInput, OperatorAccessError, ShapeError
+from .errors import (DemandViolated, InvalidArgument, NonFiniteInput, NotHermitian,
+                     OperatorAccessError, ShapeError)
 
 Operator = Any
 Func = Union[Callable[[np.ndarray], np.ndarray], str]
@@ -586,6 +587,75 @@ def _fingerprint_moved(matvec, fp, fresh=None):
     eps = float(np.finfo(np.result_type(_dtype_of(y), np.float32)).eps)
     rtol = max(1e-8, 1e4 * eps)
     return not d <= rtol * max(ny, n2)
+
+
+def _dense_hermiticity_defect(A):
+    """‖A − Aᴴ‖_F / ‖A‖_F for a dense square numpy operand, else None."""
+    if not isinstance(A, np.ndarray) or A.ndim != 2 or A.shape[0] != A.shape[1]:
+        return None
+    nrm = float(np.linalg.norm(A))
+    if nrm == 0.0:
+        return 0.0
+    return float(np.linalg.norm(A - A.conj().T)) / nrm
+
+
+def _adjoint_defect(matvec, N, seed=0x5EED):
+    """(|⟨y, A x⟩ − ⟨A y, x⟩| / (‖A x‖‖y‖ + ‖A y‖‖x‖), unit roundoff of the output)
+    on two Gaussian vectors — two matvecs.  For a dense matrix the ratio estimates
+    ‖A − Aᴴ‖_F/‖A‖_F up to an O(1) factor.  A device operator is tested on its own
+    device: the two inner products and four norms come back as scalars, the
+    length-N vectors never cross to the host."""
+    is_c, xp, ref = _probe_operator(matvec, N)
+    rng = np.random.default_rng(seed)
+    x, y = rng.standard_normal(N), rng.standard_normal(N)
+    if is_c and xp is None:
+        x = x + 1j * rng.standard_normal(N)
+        y = y + 1j * rng.standard_normal(N)
+    if xp is None:
+        Ax, Ay = np.asarray(matvec(x)).reshape(-1), np.asarray(matvec(y)).reshape(-1)
+        eps = float(np.finfo(np.result_type(Ax.dtype, np.float32)).eps)
+        den = float(np.linalg.norm(Ax) * np.linalg.norm(y) + np.linalg.norm(Ay) * np.linalg.norm(x))
+        if den == 0.0:
+            return 0.0, eps
+        return float(abs(np.vdot(y, Ax) - np.vdot(Ay, x))) / den, eps
+    xd, yd = _to(x, ref), _to(y, ref)
+    Ax, Ay = matvec(xd), matvec(yd)
+    eps = float(np.finfo(np.result_type(_dtype_of(Ax), np.float32)).eps)
+    den = xp.norm(Ax) * xp.norm(yd) + xp.norm(Ay) * xp.norm(xd)
+    if den == 0.0:
+        return 0.0, eps
+    return abs(xp.vdot(yd, Ax) - xp.vdot(Ay, xd)) / den, eps
+
+
+def _require_self_adjoint(A, N=None, hint="", seeds=(0x5EED,)):
+    """Enforce the self-adjointness demand of a Hermitian read on any operand, and
+    return the number of matvecs it cost.
+
+    A dense numpy operand is measured exactly (‖A − Aᴴ‖_F/‖A‖_F > 8·ε·√n →
+    ``NotHermitian``); anything else (callable, LinearOperator, sparse, device
+    array) is tested with two matvecs per seed, and a relative adjoint defect
+    |⟨y, Ax⟩ − ⟨Ay, x⟩| / (‖Ax‖‖y‖ + ‖Ay‖‖x‖) > 64·ε·√n raises
+    ``DemandViolated``.  ``hint`` is appended to the message by the caller that
+    knows what was composed.  One gate, used by ``operator.probe`` and by every
+    derived read (``+``, ``@``, ``reprobe``), so none of them can bypass it."""
+    d = _dense_hermiticity_defect(A)
+    if d is not None:
+        eps = float(np.finfo(np.result_type(A.dtype, np.float32)).eps)
+        if d > 8.0 * eps * np.sqrt(A.shape[0]):
+            raise NotHermitian(
+                f"dense operand is not Hermitian (‖A − Aᴴ‖_F/‖A‖_F = {d:.3g}); "
+                "use probe(A, hermitian=False)" + hint)
+        return 0
+    mv, n = _as_operator(A, N)
+    for sd in seeds:
+        dd, eps = _adjoint_defect(mv, n, sd)
+        tol = 64.0 * eps * np.sqrt(n)
+        if dd > tol:
+            raise DemandViolated(
+                f"probe(hermitian=True) demands a self-adjoint operator; the adjoint test "
+                f"|⟨y, Ax⟩ − ⟨Ay, x⟩| reads a relative defect {dd:.3g} "
+                f"(> 64·ε·√n = {tol:.3g}); use probe(A, hermitian=False)" + hint)
+    return 1 + 2 * len(seeds)
 
 
 _MUTATED = "operator mutated since Spectral.of; rebuild with Spectral.of"

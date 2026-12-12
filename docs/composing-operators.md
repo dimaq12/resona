@@ -2,14 +2,14 @@
 
 Many problems combine two operators: a clean Hamiltonian plus random disorder, a signal matrix buried in thermal noise, a sum of two kernels, or a sample covariance distorted by finite-sample fluctuations. `resona` handles composition at two levels:
 
-1. **Operator level (`sA + sB`, `sA @ sB`):** when both operators still carry their `matvec` functions on the same vector space, `resona` forms the combined `matvec` (`v -> A v + B v`) and probes the true sum or product without making any independence assumptions.
+1. **Operator level (`sA + sB`, `sA @ sB`):** when both operators still carry their `matvec` functions on the same vector space, `resona` forms the combined `matvec` (`v -> A v + B v`) and probes the true sum or product without making any independence assumptions. Both forms are Hermitian reads, so both pass the self-adjointness gate of `probe`: the sum of two self-adjoint operators always does, while `sA @ sB` is self-adjoint only for commuting operands and a non-commuting product raises `DemandViolated` (read it with `probe(..., hermitian=False)`, or symmetrize it as `A^(1/2) B A^(1/2)` with `operator.fractional_power`).
 2. **Measure level (`resona.free` and `resona.rmt`):** when you only know the two spectra (or want an analytical disorder average without Monte Carlo realizations), Voiculescu's free probability predicts the combined spectrum whenever the eigenbases are in generic relative position, and inverts that composition to clean noisy covariances.
 
 ## Exact operator sums vs `free.boxplus` and `freeness_defect`
 
 In classical probability, the cumulants of independent random variables add. In free probability, when two large `N x N` matrices `A` and `B` have eigenbases related by a generic Haar-like rotation, they are asymptotically *free*, and their free cumulants add: `κ_n(A ⊞ B) = κ_n(A) + κ_n(B)`. `free.boxplus(sA, sB, order=...)` computes the moments (or, with `level="spectrum"`, a quadrature spectrum) of `A ⊞ B` purely from the individual spectral measures.
 
-Before trusting `boxplus` on an unfamiliar pair of operators, call `free.freeness_defect(mvA, mvB, N)`. It estimates the alternating centered trace `|τ(Å B̊ Å B̊)|` via stochastic probes: free operators score near `0`, whereas operators with aligned eigenvectors (such as `A` and `A²`) produce an `O(1)` or larger reading.
+Before trusting `boxplus` on an unfamiliar pair of operators, call `free.freeness_defect(mvA, mvB, N)`. It estimates alternating centered traces such as `|τ(Å B̊ Å B̊)|` via stochastic probes: free operators score near `0`, whereas operators with aligned eigenvectors (such as `A` and `A²`) produce an `O(1)` or larger reading. Freeness asks that *every* centered mixed moment vanish, so this is a necessary condition read on a finite set of words — an `O(1)` value disproves freeness, a small value does not prove it. The default word set is polynomial up to degree 2 (`ABAB`, `A2B2`, `A2BAB`, `AB2AB`, with `A2` the centered square), because the multilinear word alone is identically zero for pairs with orthogonal supports, such as `A = diag(1, -1, 0, 0)` and `B = diag(0, 0, 1, -1)`, which are not free.
 
 ```python
 import numpy as np

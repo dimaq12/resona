@@ -12,6 +12,10 @@ tensor through the array-backend layer and asserts:
 * probe: the Lanczos recurrence runs on the device (a matvec closure only ever sees
   device tensors, so the operator is never moved to the host), ``backend == 'torch'``,
   and the dense tensor's storage is untouched (same ``data_ptr``);
+* probe(..., certify=True): every device→host crossing of the library is counted at
+  its single funnel, and NO array with a dimension >= N crosses — the Krylov basis,
+  the reorthogonalization and the residual of the Paige certificate stay on the
+  device, only scalars and the (k+1)x(k+1) Gram matrix come back;
 * clean_covariance: eigenvalues and matrix come back as torch tensors on the input's
   device (computed on the host: device-preserving, not zero copy).
 
@@ -73,6 +77,36 @@ def smooth_torch_rampdown(seconds: float = 3.0, levels=(0.70, 0.45, 0.25, 0.10),
     time.sleep(final_pause)
     out["seconds"] = time.time() - t0
     return out
+
+
+
+def _host_crossings():
+    """(a context manager counting resona's device->host crossings, the record).
+
+    Every crossing of the library funnels through ``_XP.host``; the record keeps
+    the shape of each, so a length-N vector cannot hide behind a small one."""
+    import contextlib
+
+    from resona._core import _backend as bk
+
+    seen = {"shapes": []}
+
+    @contextlib.contextmanager
+    def counting():
+        plain = bk._XP.host
+
+        def host(self, x):
+            shape = tuple(getattr(x, "shape", ()) or ())
+            seen["shapes"].append(shape)
+            return plain(self, x)
+
+        bk._XP.host = host
+        try:
+            yield seen
+        finally:
+            bk._XP.host = plain
+
+    return counting, seen
 
 
 def _is_on(x, torch, device, dtype=None):
@@ -149,6 +183,31 @@ def run_checks(device_name: str) -> dict:
     ev = np.linalg.eigvalsh(A.cpu().numpy())
     nodes = np.asarray(sd.nodes, dtype=float)
     check("probe_dense_nodes_inside_spectrum", nodes.min() >= ev[0] - 1e-8 and nodes.max() <= ev[-1] + 1e-8)
+
+    # ---- probe(certify=True): zero host crossings of any length-N vector
+    Nz, Kz = 256, 32
+    Gz = torch.randn(Nz, Nz, generator=g, dtype=torch.float64).to(device)
+    Az = (Gz + Gz.T) / 2
+    counting, _ = _host_crossings()
+    for tag, op, dim in (("callable", lambda v: Az @ v, Nz), ("dense", Az, None)):
+        with counting() as seen:
+            seen["shapes"].clear()
+            sz = operator.probe(op, dim, krylov_dim=Kz, probes=4, seed=0, snapshot=False, certify=True)
+        big = [sh for sh in seen["shapes"] if sh and max(sh) >= Nz]
+        check(f"probe_certify_{tag}_zero_host_vector_transfers", not big,
+              {"crossings": len(seen["shapes"]), "ge_N": big[:8]})
+        check(f"probe_certify_{tag}_crossings_are_small_projections",
+              all(max(sh) <= (Kz + 1) ** 2 for sh in seen["shapes"] if sh),
+              sorted({sh for sh in seen["shapes"] if sh})[:8])
+        cert = sz.krylov_cert
+        check(f"probe_certify_{tag}_paige_relation_at_rounding_floor",
+              cert is not None and not cert.breakdown
+              and cert.residual_bound <= 1e-12 and cert.orthogonality_loss <= 1e-12,
+              None if cert is None else {"residual_bound": cert.residual_bound,
+                                         "orthogonality_loss": cert.orthogonality_loss,
+                                         "breakdown": cert.breakdown,
+                                         "hidden_spike_alert": cert.hidden_spike_alert,
+                                         "certified": cert.certified})
 
     # ---- clean_covariance
     Z = torch.randn(40, 120, generator=g, dtype=torch.float64).to(device)

@@ -16,7 +16,7 @@ Forward spectroscopy scales with `p * k` operator applications rather than `O(N^
 
 | Routine | Time / matvec cost | Memory | Matrix-free | Notes |
 |---------|--------------------|--------|-------------|-------|
-| `probe(A, n, hermitian=True)` | `O(p * k * C + p * k^2 * N)` | `O(k * N)` per chunk (capped at 1 GiB) | yes | Stochastic Lanczos quadrature (`SLQ`) with full reorthogonalization; `certify=True` adds one `k`-step Lanczos audit (`KrylovCert`). |
+| `probe(A, n, hermitian=True)` | `O(p * k * C + p * k^2 * N)` | `O(k * N)` per chunk (capped at 1 GiB) | yes | Stochastic Lanczos quadrature (`SLQ`) with full reorthogonalization; `certify=True` adds one `k`-step Lanczos audit (`KrylovCert`) holding one basis of `O(k * N)` on the operator's own device (6.0.1: the second `(N, k)` buffer of the images is gone — the residual is accumulated column by column). For strictly `O(N)` memory pass `certify=False` together with `reorth=False` or `engine="kpm"`. |
 | `probe(..., reorth=False)` | `O(p * k * C + p * k^2)` | `O(p * N)` | yes | Bare three-term recurrence; drops `O(N * k^2)` orthogonalization and coalesces duplicate Ritz copies (not Gauss-Radau certifiable). |
 | `probe(..., deflate=K)` | `SLQ` + `O((K + 16) * C)` | `O((K + k) * N)` | yes | Hutch++ at the measure level: captures top-`K` eigenpairs exactly and projects probes onto the orthogonal complement. |
 | `probe(..., engine='kpm')` | `O(4 * p * k * C)` | `O(p * N)` | yes | Jackson-damped Chebyshev moments (`4k` moments, zero reorthogonalization); smooths sharp band edges by `~span / (4k)`. |

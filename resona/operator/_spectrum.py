@@ -38,7 +38,7 @@ __all__ = ["HermitianSpectrum", "quadform", "grad_trace", "local_spectrum", "loc
            "from_measure", "from_eigenbasis", "synthesize"]
 
 from .._core._lanczos import (_slq_harvest, _FAMS, _WORKSPACE, _bracket, _coalesce, _eigh_tridiag, _finite_tridiags, _gauss_rules, _gauss_value, _harvest_chunked, _harvest_xp, _kpm_tridiags, _lanczos, _lanczos_at, _lanczos_block, _lanczos_block_xp, _lanczos_herm, _resolve_f, _topk_pairs, apply)
-from .._core._backend import (_MUTATED, _as_operator, _cdots, _count, _dtype_of, _fingerprint, _fingerprint_moved, _positive, _probe_operator, _rvdot, _snapshot, _supports_block, _supports_block_xp, _xp)
+from .._core._backend import (_MUTATED, _as_operator, _require_self_adjoint, _cdots, _count, _dtype_of, _fingerprint, _fingerprint_moved, _positive, _probe_operator, _rvdot, _snapshot, _supports_block, _supports_block_xp, _xp)
 
 
 
@@ -259,12 +259,31 @@ class HermitianSpectrum:
         alone does NOT compose (Horn's problem); the response does.
         """
         self._require_matvec(other)
-        return type(self).of(lambda x: self.matvec(x) + other.matvec(x), self.N)
+        return self._derived(lambda x: self.matvec(x) + other.matvec(x), other)
 
     def __matmul__(self, other: "Spectral") -> "Spectral":
-        """A · B — composition of the actions."""
+        """A · B — composition of the actions, for COMMUTING A and B.
+
+        (AB)ᴴ = BᴴAᴴ = BA, so the product of two self-adjoint operators is
+        itself self-adjoint exactly when [A, B] = 0; the three-term Lanczos
+        recurrence this read is built on applies to nothing else.  The product
+        is therefore put through the same adjoint test as ``probe`` (two
+        independent probe pairs, four matvecs): a non-commuting pair raises
+        ``DemandViolated`` instead of returning a spectrum that is not AB's.
+        Even for A, B ≻ 0 — where AB is similar to the self-adjoint
+        A^{1/2} B A^{1/2} and has real spectrum — AB is not self-adjoint in
+        ⟨·,·⟩₂; read it with ``probe(..., hermitian=False)`` or symmetrize it
+        with ``operator.fractional_power``, as the error says.
+        """
         self._require_matvec(other)
-        return type(self).of(lambda x: self.matvec(other.matvec(x)), self.N)
+        composed = lambda x: self.matvec(other.matvec(x))
+        _require_self_adjoint(
+            composed, self.N, seeds=(0x5EED, 0xC0FFEE),
+            hint=" — sA @ sB is the response of A·B, which is self-adjoint only "
+                 "when A B = B A; for a non-commuting product read "
+                 "probe(lambda v: sA.matvec(sB.matvec(v)), sA.N, hermitian=False), "
+                 "or symmetrize it as A^(1/2) B A^(1/2) with operator.fractional_power")
+        return self._derived(composed, other)
 
     def reprobe(self, g_matvec) -> "Spectral":
         """f(A): supply a matvec for f(A) (shift, power, etc.) — the pushforward.
@@ -272,14 +291,23 @@ class HermitianSpectrum:
         (Distinct from ``resona.apply(matvec, f, v)``, which computes f(A)·v on a
         single vector; this re-harvests the whole response of the new operator.)
 
-        Raises ValueError if the carried operator was changed in place since
-        `of` (e.g. ``A *= 2`` under ``lambda v: A @ v``): this object no
-        longer describes it.
+        The new operator goes through the same self-adjointness gate as
+        ``probe`` (``NotHermitian`` for a dense non-Hermitian operand,
+        ``DemandViolated`` for a non-self-adjoint matvec) — f(A) is read as a
+        Hermitian response, so it must be one.
+
+        Raises ``OperatorAccessError`` if the carried operator was changed in
+        place since `of` (e.g. ``A *= 2`` under ``lambda v: A @ v``): this
+        object no longer describes it.
         """
         fp = getattr(self, "_fp", None)
         if self.matvec is not None and fp is not None and _fingerprint_moved(self.matvec, fp):
             raise OperatorAccessError(_MUTATED)
-        return type(self).of(g_matvec, self.N)
+        _require_self_adjoint(
+            g_matvec, self.N,
+            hint=" — reprobe harvests a Hermitian response, so the operator it is "
+                 "given must be self-adjoint too; use probe(g, N, hermitian=False)")
+        return self._derived(g_matvec)
 
     apply = reprobe          # back-compat alias; prefer `reprobe`
 
@@ -605,9 +633,31 @@ class HermitianSpectrum:
         return val, float(np.std(ests, ddof=1) / np.sqrt(p))
 
     # ── internals ─────────────────────────────────────────────────────────────
+    def _derived(self, matvec, *operands):
+        """The response of an operator derived from this one (+, @, reprobe),
+        harvested with THIS read's Krylov depth and seed; the ``KrylovCert`` is
+        attached when every operand carried one (a certified read composes into
+        a certified read, never into a silently uncertified one)."""
+        k, seed, _ = getattr(self, "_probe_args", None) or (None, 0, 0)
+        kw = {} if k is None else {"k": int(k)}
+        out = type(self).of(matvec, self.N, seed=int(seed), **kw)
+        if k is not None:
+            out._probe_args = (int(k), int(seed), 0)
+        if all(getattr(o, "_krylov_cert", None) is not None for o in (self,) + operands):
+            from ._certificate import krylov_certificate
+            out._krylov_cert = krylov_certificate(out, krylov_dim=k, seed=int(seed))
+        return out
+
     def _require_matvec(self, other):
+        """Both operands must carry a live operator on the same R^N, and neither
+        may have been changed in place since it was probed (the fingerprint of
+        EACH operand is checked, so a mutated operator cannot enter + or @)."""
         if self.matvec is None or other.matvec is None or self.N != other.N:
             raise OperatorAccessError("composition needs both operands' matvecs on the same R^N")
+        for s in (self, other):
+            fp = getattr(s, "_fp", None)
+            if fp is not None and _fingerprint_moved(s.matvec, fp):
+                raise OperatorAccessError(_MUTATED)
 
     def __repr__(self) -> str:
         if self.nodes.size == 0:
