@@ -145,10 +145,14 @@ def minres(op, b, rtol: float = 1e-12, maxiter: int | None = None, atol: float =
     if beta1 == 0:
         return _zeros(b.shape, dt, b), 0
     target = max(rtol * beta1, float(atol))
-    x, info, used, anorm = _minres_run(op, b, beta1, target, maxiter, dt, rdot)
-    if info != 0:
-        return x, info
     eps = float(np.finfo(np.result_type(dt, np.float32)).eps)
+    x, info, used, anorm = _minres_run(op, b, beta1, target, maxiter, dt, rdot, eps)
+    if info == 1:
+        return x, 1
+    # whatever the recurrence's own estimate said — tolerance met (info = 0) or
+    # backward-error floor reached (info = 2) — the TRUE residual decides: the
+    # three-term estimate can run ahead of it on a stiff operator, and the floor
+    # must be a fact about ‖b − M x‖, not about eta.
     prev = np.inf
     for _ in range(3):
         r = b - _asarray(op(x)); rn = _norm(r)
@@ -159,16 +163,30 @@ def minres(op, b, rtol: float = 1e-12, maxiter: int | None = None, atol: float =
         if rn <= floor or not rn < 0.5 * prev or left <= 0:
             return x, 2
         prev = rn
-        dx, info, k, an = _minres_run(op, r, rn, target, left, dt, rdot)
+        dx, info, k, an = _minres_run(op, r, rn, target, left, dt, rdot, eps)
         used += k; anorm = max(anorm, an)
         x = x + dx
     r = b - _asarray(op(x))
     return x, (0 if _norm(r) <= target else 2)
 
 
-def _minres_run(op, b, beta1, target, maxiter, dt, rdot):
+def _minres_run(op, b, beta1, target, maxiter, dt, rdot, eps):
     """The Paige–Saunders recurrence from x = 0 until its residual estimate
-    reaches the absolute ``target``.  Returns (x, info, steps, ‖T‖ estimate)."""
+    reaches the absolute ``target``, or the BACKWARD-ERROR FLOOR of the system.
+    Returns (x, info, steps, ‖T‖ estimate); info = 2 marks the floor.
+
+    No iterate can push ‖b − M x‖ below Rigal–Gaches' limit
+    10·ε·(‖M‖‖x‖ + ‖b‖) (Rigal & Gaches 1967; Paige & Saunders 1975;
+    Higham, Thm 7.1): past it the residual is pure rounding.  On a shift that
+    sits ON an eigenvalue, ‖x‖ grows like 1/dist and that floor is reached
+    while the direction of x is still the eigenvector sought — every further
+    step only feeds the loss of Lanczos orthogonality, which rebuilds the rest
+    of the spectrum as ghosts of amplitude ‖x‖ and destroys the answer already
+    found.  So the floor is tested here, inside the recurrence, and not only by
+    the caller: the cost is one ‖x‖ every eighth step after the 15th, plus one
+    whenever a single step moves x by more than 1e7·‖b‖/‖M‖ (the signature of
+    that amplification), so a well-conditioned solve pays nothing and keeps its
+    old iterates bit for bit."""
     from ._backend import _asarray, _norm, _zeros
     x = _zeros(b.shape, dt, b)
     v_old = _zeros(b.shape, dt, b); v = b / beta1; beta = beta1
@@ -188,10 +206,14 @@ def _minres_run(op, b, beta1, target, maxiter, dt, rdot):
             return x, 0, it + 1, anorm
         c_new, s_new = d0 / d1, beta_new / d1
         w_new = (v - d3 * w_old - d2 * w) / d1
+        step = abs(c_new * eta)
         x = x + c_new * eta * w_new
         eta = -s_new * eta
         if abs(eta) <= target or beta_new == 0:
             return x, 0, it + 1, anorm
+        if step > 1e7 * d1 * beta1 or (it >= 15 and it % 8 == 0):
+            if abs(eta) <= 10.0 * eps * (anorm * _norm(x) + beta1):
+                return x, 2, it + 1, anorm            # the backward-error floor
         v_old, v = v, u / beta_new
         beta = beta_new; w_old, w = w, w_new
         c_old, c = c, c_new; s_old, s = s, s_new

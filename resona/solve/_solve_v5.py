@@ -690,6 +690,16 @@ def _rayleigh_run(A, sigma, N, iters, v0, seed, tol, symmetric, stacklevel=2, sc
     def farther_than_certified(lam, bound):
         return abs(lam - sigma) > bound + 1e-3 * bound + 1e-13 * max(unit, abs(lam), abs(sigma))
 
+    def escapes_certificate(lam):
+        """True iff the span of the iterates already PROVES that lam is not the
+        eigenvalue nearest sigma (k×k Gram matrices only — no matvec, no solve).
+        The Rayleigh shift is refused in that case: a shift outside the
+        certified circle walks the iteration away from the target."""
+        if Vs is None or len(Vs) < 2:
+            return False
+        bound, _ = span_bound(Vs, AVs)
+        return farther_than_certified(lam, bound)
+
     # ── the single loop.  `iters` caps the TOTAL number of shifted solves.
     n_anchor = 2 if iters >= 4 else 1       # steps held at the fixed shift sigma
     left = rmv is not None and iters >= 2   # one adjoint solve, inside the cap
@@ -715,7 +725,7 @@ def _rayleigh_run(A, sigma, N, iters, v0, seed, tol, symmetric, stacklevel=2, sc
             state["checked"] = True
         if not switched and anchored >= n_anchor and (
                 symmetric or anchored >= max(iters // 2, n_anchor) or in_basin):
-            switched = True
+            switched = not escapes_certificate(lam)
         shift = lam if switched else sigma
         anchored += not switched
         vn = shifted_solve(shift, v)

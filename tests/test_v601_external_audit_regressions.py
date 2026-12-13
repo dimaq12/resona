@@ -291,3 +291,52 @@ def test_l3_device_and_host_certificates_agree():
     assert c_sh.residual_bound == pytest.approx(c_np.residual_bound, rel=1e-8, abs=1e-14)
     assert c_sh.orthogonality_loss == pytest.approx(c_np.orthogonality_loss, rel=1e-8, abs=1e-14)
     assert c_sh.n_matvecs == c_np.n_matvecs
+
+
+# ── 6.0.1b — a shift that sits ON an eigenvalue: the backward-error floor ────
+
+def _hidden_edge(N=1500, seed=5):
+    """A ⪰ 0 with one isolated eigenvalue 1e-6 under a bulk on [0.5, 2.0] —
+    the operator whose lowest Ritz node lands 2.6e-18 from the true 1e-6."""
+    rng = np.random.default_rng(seed)
+    U = np.linalg.qr(rng.standard_normal((N, N)))[0]
+    lam = np.concatenate([[1e-6], np.linspace(0.5, 2.0, N - 1)])
+    return (U * lam) @ U.T, U[:, 0]
+
+
+@pytest.mark.parametrize("offset", [0.0, 2.6078e-18, -1e-16, 1e-12])
+def test_minres_stops_at_the_backward_error_floor_of_a_singular_shift(offset):
+    """‖b − Mx‖ cannot fall below 10·ε·(‖M‖‖x‖ + ‖b‖) (Rigal–Gaches): on a shift
+    that sits on an eigenvalue MINRES reaches that floor with x already pointing
+    along the eigenvector, and every further step would only let the loss of
+    Lanczos orthogonality rebuild the bulk as ghosts of amplitude ‖x‖."""
+    from resona._core._krylov import minres
+    N = 1500
+    A, u0 = _hidden_edge(N)
+    sigma = 1e-6 + offset
+    rng = np.random.default_rng(0)
+    b = rng.standard_normal(N)
+    b /= np.linalg.norm(b)
+    y, info = minres(lambda z: A @ z - sigma * z, b, rtol=1e-12, maxiter=4 * N)
+    y = y / np.linalg.norm(y)
+    assert info == 2                                   # the floor, not maxiter
+    assert abs(abs(float(y @ u0)) - 1.0) < 1e-12       # the eigenvector, not a ghost
+    theta = float(y @ (A @ y))
+    assert abs(theta - 1e-6) < 1e-15
+    # one solve already resolves the edge to the amplification it can reach
+    # (1/dist against the bulk gap); rayleigh_polish takes it to 1e-15 below
+    assert np.linalg.norm(A @ y - theta * y) < 1e-10
+
+
+@pytest.mark.parametrize("offset", [0.0, 2.6078e-18, -1e-16, 1e-12])
+def test_rayleigh_polish_on_a_shift_that_is_the_eigenvalue(offset):
+    """rayleigh_polish must not walk away from a shift it cannot invert: the
+    span of its iterates already certifies dist(sigma, spectrum), and 6.0.0
+    switched the Rayleigh shift past that certificate into the bulk
+    (lam = 1.2139519359145532 for an eigenvalue at 1e-6)."""
+    N = 1500
+    A, _ = _hidden_edge(N)
+    r = resona.solve.rayleigh_polish(lambda x: A @ x, 1e-6 + offset, N=N, max_iter=6)
+    val = getattr(r, "value", r)
+    assert abs(val - 1e-6) < 1e-15
+    assert getattr(r, "residual", 0.0) < 1e-13

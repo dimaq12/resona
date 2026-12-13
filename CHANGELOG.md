@@ -58,6 +58,43 @@ closed together with the structural law it broke
   bit. The device and host certificates agree: `residual_bound` `6.58e-16` (shim)
   against `5.97e-16` (numpy), `n_matvecs` identical at `164`.
 
+- **MINRES ran 150× past the point where it had already solved the system, and
+  destroyed the answer.** No iterate can push ‖b − M x‖ below the Rigal–Gaches
+  backward-error limit `10·eps·(||M|| ||x|| + ||b||)` (Rigal & Gaches 1967;
+  Paige & Saunders 1975; Higham Thm 7.1), but `_minres_run` only ever stopped on
+  the requested tolerance or on `maxiter` — the floor was known to its caller
+  alone.  On a shift sitting ON an eigenvalue, where ‖x‖ grows like 1/dist and
+  that tolerance is unreachable, the recurrence reached the floor at step 40 with
+  `x/||x||` already the eigenvector (Rayleigh quotient 1e-6 to 5.1e-18, residual
+  1.1e-15) and then ran 5960 further steps in which the loss of Lanczos
+  orthogonality rebuilt the bulk as ghosts of amplitude 1e14 and dragged the
+  quotient to 0.0130 (|<y, u0>| 0.9948) or 0.5393 (0.7517).  The floor is now
+  tested inside the recurrence — one ‖x‖ every eighth step after the 15th, plus
+  one whenever a single step moves x by more than 1e7·‖b‖/‖M‖, so a
+  well-conditioned solve pays nothing and keeps its iterates bit for bit — and
+  `minres` verifies the TRUE residual before reporting it, whichever way the
+  recurrence stopped (its estimate can run ahead of ‖b − M x‖ on a stiff
+  operator; the existing refinement rounds still run in that case).  Measured on
+  a 1500×1500 operator with spectrum {1e-6} ∪ linspace(0.5, 2.0, 1499), shift
+  1e-6 + 2.6078e-18: MINRES returns the eigenvector with |<y, u0>| = 1 to 1e-12
+  and the quotient to 7.1e-18 in 0.002 s, against 0.204 s for a quotient of
+  0.0130 before (a 100× cut in work for the right answer instead of the wrong
+  one).
+- **`solve.rayleigh_polish` could switch its shift past its own certificate.**
+  With the contaminated quotient in hand, the Rayleigh shift took over
+  unconditionally for a symmetric operator, although the span of the iterates
+  already certifies dist(sigma, spectrum) <= min ‖(A − sigma)w‖ for free (k×k
+  Gram matrices, no matvec and no solve): the run then locked onto a bulk
+  eigenvalue and warned, reading `lam = 1.2139519359145532` for the eigenvalue
+  1e-6 it was asked for.  The switch is now refused whenever the certificate
+  already proves the new shift is not the nearest eigenvalue, and the budget
+  `solves <= iters` is untouched.  On the reproducer above, for every offset in
+  {0, +2.6078e-18, -1e-16, +1e-12, +1e-8} of the shift from the eigenvalue,
+  `rayleigh_polish` now returns 1e-6 to within 1.8e-17 with an eigenpair
+  residual below 2.7e-15 in 0.003 s, with no warning under `-W error`
+  (before: 1.21 off for the 2.6078e-18 offset, with a RuntimeWarning, in
+  0.985 s).
+
 ### Added
 - `tests/test_v601_external_audit_regressions.py` — the three locks: gate
   non-bypass on `+ / @ / reprobe` plus in-place mutation, the orthogonal-support
@@ -68,6 +105,9 @@ closed together with the structural law it broke
 - `tools/cuda_zero_copy_check.py` counts every device-to-host crossing of the
   library at its single funnel during `probe(..., certify=True)` and fails if any
   array with a dimension `>= N` is among them (real CUDA, `RTX 5090`).
+- In the same file, the backward-error floor of MINRES on a singular shift and
+  `rayleigh_polish` on a shift that IS the eigenvalue, for offsets
+  {0, 2.6078e-18, -1e-16, 1e-12}.
 
 ## [6.0.0] — 2026-12-06
 A redesign of the public surface: seven subsystems (`operator`, `free`, `rmt`,
