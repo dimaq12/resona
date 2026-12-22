@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Optional, Tuple
+
+from .._core.records import CertificateSpec
 
 __all__ = ["SemigroupCertificate"]
 
@@ -60,3 +62,52 @@ class SemigroupCertificate:
 
     def __bool__(self):
         return bool(self.accept)
+
+    @property
+    def value(self):
+        return self.solution
+
+    @property
+    def certified(self) -> bool:
+        return bool(self.accept)
+
+    @property
+    def tier(self) -> str:
+        return "a_posteriori_estimate"
+
+    @property
+    def kind(self) -> str:
+        return "a_posteriori_richardson_estimate"
+
+    @property
+    def assumptions(self) -> Tuple[str, ...]:
+        return ("smooth_asymptotic_error_expansion", "no_higher_order_step_resonance")
+
+    @property
+    def error_bound(self) -> float:
+        return float(self.E_est)
+
+    @property
+    def failure_probability(self) -> Optional[float]:
+        return None
+
+    @property
+    def roundoff_accounted(self) -> bool:
+        return True
+
+    @property
+    def scope(self) -> str:
+        return "three_grid_richardson_and_golden_split_semigroup_defect"
+
+    @property
+    def certificate(self) -> CertificateSpec:
+        return CertificateSpec(
+            kind=self.kind,
+            accept=self.accept,
+            assumptions=self.assumptions,
+            error_bound=self.error_bound,
+            failure_probability=None,
+            roundoff_accounted=True,
+            scope=self.scope,
+            tier=self.tier,
+        )

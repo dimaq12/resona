@@ -144,10 +144,10 @@ def _certify_polar(X, factor, V, s, weights=None, *, k=FREIVALDS_K, seed=FREIVAL
             s_eff = np.abs(np.asarray(s).real.astype(float))
             if weight_condition is not None:
                 s_eff = s_eff * (1.0 + np.asarray(weight_condition, dtype=np.float64))
-            return _witness_checks(lambda y: X @ (V @ (wx * (VH @ y))),
-                                   lambda ay: aX @ (aV @ (aw * (aVH @ ay))),
+            return _witness_checks(lambda y: X @ (V @ (wx[:, None] * (VH @ y))) if y.ndim == 2 else X @ (V @ (wx * (VH @ y))),
+                                   lambda ay: aX @ (aV @ (aw[:, None] * (aVH @ ay))) if ay.ndim == 2 else aX @ (aV @ (aw * (aVH @ ay))),
                                    m, m + 2 * n + r, factor, V, s, unit_roundoff(X, factor, V),
-                                   k=k, seed=seed, slack=1.0, s_bound=s_eff)
+                                   k=k, seed=seed, slack=1.0, s_bound=s_eff, w_factor=wx)
     return freivalds(X, factor, V, s, k=k, seed=seed)
 
 

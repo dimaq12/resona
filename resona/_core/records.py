@@ -46,6 +46,7 @@ class CertificateSpec:
     failure_probability: Optional[float]
     roundoff_accounted: bool
     scope: str
+    tier: str = "a_posteriori_estimate"
 
     def __bool__(self) -> bool:
         return bool(self.accept)
@@ -198,20 +199,26 @@ class KrylovCert:
         return bool(self.certified)
 
     @property
+    def tier(self) -> str:
+        return "a_posteriori_estimate"
+
+    @property
     def kind(self) -> str:
         return "a_posteriori_lanczos_audit"
 
     @property
     def assumptions(self) -> Tuple[str, ...]:
-        return ("linear_self_adjoint_matvec", "gaussian_random_probes")
+        return ("linear_self_adjoint_matvec", "operator_independent_of_probe_seed")
 
     @property
     def error_bound(self) -> float:
         return float(self.residual_bound)
 
     @property
-    def failure_probability(self) -> float:
-        return 0.0 if self.breakdown else 1e-3
+    def failure_probability(self) -> Optional[float]:
+        # Fixed-seed Krylov subspace audit cannot claim p=0 on an m < N breakdown
+        # nor an unconditional adversarial bound on arbitrary matrix-free callables.
+        return None
 
     @property
     def roundoff_accounted(self) -> bool:
@@ -219,4 +226,4 @@ class KrylovCert:
 
     @property
     def scope(self) -> str:
-        return "lanczos_recurrence_and_edge_visibility"
+        return "krylov_subspace_paige_relation_and_probe_edge_visibility"

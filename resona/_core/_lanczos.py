@@ -193,46 +193,85 @@ def _lanczos_herm(matvec, v0, k):
 
 
 def _topk_pairs(matvec, N, K, extra=None, seed=0, xp=None, ref=None):
-    """Top-K Ritz pairs (values, vectors) from one Lanczos with a stored basis
+    """Top-K Ritz pairs (values, vectors) from Lanczos with a stored basis
     (extremes converge first — Kaniel–Paige).  Used by `of(deflate=K)`; with
     `xp` the basis lives on ref's device and so do the returned vectors.
-    When the free residual bound β_k·|S[−1, i]| shows a pair unconverged
-    (clustered or near-bulk tops), the restarted `_krylov.eigsh` takes over
-    from the same start vector."""
+    When an invariant subspace closes before K directions are spanned (e.g. a
+    degenerate / scalar operator), fresh orthogonal probes continue in the
+    complement so all K orthonormal eigenvectors are harvested."""
+    if K > N:
+        raise InvalidArgument(f"deflate ({K}) cannot exceed operator dimension N ({N})")
     put = (lambda a: a) if xp is None else (lambda a: xp.asarray(a, like=ref))
     nrm = np.linalg.norm if xp is None else xp.norm
+    H = (lambda M: M.T) if xp is None else (lambda M: xp.conj(M).T)
+    if K == N:
+        E = np.eye(N)
+        Cols = [matvec(put(E[:, i])) for i in range(N)]
+        M = np.column_stack([np.asarray(c) for c in Cols]) if xp is None else np.column_stack(
+            [np.asarray(xp.host(c)) for c in Cols]
+        )
+        M = 0.5 * (M + M.T)
+        lam, W = np.linalg.eigh(M)
+        return lam, (W if xp is None else put(W))
     extra = extra if extra is not None else max(16, K // 2)
-    k = K + extra
+    k = min(N, K + extra)
     rng = np.random.default_rng(seed + 7919)
     al = np.zeros(k); be = np.zeros(k)
     q = rng.standard_normal(N); q /= np.linalg.norm(q)
     V = np.zeros((N, k)) if xp is None else xp.zeros((N, k), like=ref)
     q = put(q); V[:, 0] = q; qp = q * 0.0; b = 0.0; smax = 0.0
     q0 = q
+    had_restart = False
     for j in range(k):
         w = matvec(q) - b * qp
-        al[j] = float(q @ w); w = w - al[j] * q
-        w = w - V[:, :j + 1] @ (V[:, :j + 1].T @ w)
+        al[j] = float(q @ w) if xp is None else xp.rdot(q, w)
+        w = w - al[j] * q
+        for _ in range(2):
+            w = w - V[:, :j + 1] @ (H(V[:, :j + 1]) @ w)
         b = float(nrm(w))
         _check_finite(al[j], b)
         smax = max(smax, abs(al[j]) + b)
         if j < k - 1:
             if _breakdown(b, smax):
-                k = j + 1; break
+                if j + 1 < K:
+                    # Invariant subspace closed before K pairs were collected:
+                    # pick a fresh random direction in V[:, :j+1]^perp (since A is
+                    # symmetric, q_new^T A V[:, :j+1] = 0 so T stays tridiagonal with be[j]=0).
+                    qf = put(rng.standard_normal(N))
+                    for _ in range(2):
+                        qf = qf - V[:, :j + 1] @ (H(V[:, :j + 1]) @ qf)
+                    nf = float(nrm(qf))
+                    if nf <= 1e-13:
+                        k = j + 1
+                        break
+                    be[j] = 0.0
+                    b = 0.0
+                    qp = q * 0.0
+                    q = qf / nf
+                    V[:, j + 1] = q
+                    had_restart = True
+                    continue
+                k = j + 1
+                break
             be[j] = b; qp, q = q, w / b; V[:, j + 1] = q
     th, S = _eigh_tridiag(al[:k], be[:k - 1])
-    idx = np.argsort(th)[-K:]
-    scale = float(np.abs(th).max())                           # relative: A → cA covariant
-    if b * np.abs(S[-1, idx]).max() > 1e-8 * scale and K + 2 < N:
+    k_got = min(K, len(th))
+    idx = np.argsort(th)[-k_got:]
+    scale = float(np.abs(th).max()) if len(th) else 0.0       # relative: A → cA covariant
+    if b * np.abs(S[-1, idx]).max() > 1e-8 * scale and K < N:
         from ._krylov import eigsh
         return eigsh(matvec, N, k=K, which="LA", v0=q0, tol=1e-10)
     X = V[:, :k] @ put(S[:, idx])
-    if K > 1 and K + 4 <= N:
+    if K > 1 and k_got == K and K < N:
         # one start vector sees one direction per eigenspace: complete the
         # copies of multiple top eigenvalues by deflated continuation.
-        # A·X = X·Θ + w·S[−1, idx] (the Lanczos relation, no extra matvec)
         from ._krylov import _complete_multiplicity
-        AX = X * put(th[idx]) + w[:, None] * put(S[-1, idx])[None, :]
+        if had_restart:
+            AX = np.column_stack([matvec(X[:, i]) for i in range(K)]) if xp is None else xp.mod.stack(
+                [matvec(X[:, i]) for i in range(K)], axis=1
+            )
+        else:
+            AX = X * put(th[idx]) + w[:, None] * put(S[-1, idx])[None, :]
         o = idx[::-1]                                         # wanted order: descending
         lam, Xc, _ = _complete_multiplicity(matvec, N, K, "LA", th[o], X[:, ::-1] if xp is None
                                             else X[:, list(range(K - 1, -1, -1))],
@@ -970,14 +1009,23 @@ def _slq_harvest(matvec, N=None, k=48, probes=8, seed=0, engine="lanczos", defla
     chunk = max(1, min(probes, _WORKSPACE // max(1, (k if reorth else 12) * N * item)))
     mv, atoms, scale, proj = matvec, None, 1.0, None
     if deflate:
+        if deflate > N:
+            raise InvalidArgument(f"deflate ({deflate}) cannot exceed operator dimension N ({N})")
         if engine != "lanczos":
             raise InvalidArgument("deflate requires the lanczos engine")
         if is_c:
             raise DomainError("deflate: real symmetric operators only (for now)")
         lam, W = _topk_pairs(matvec, N, deflate, seed=seed, xp=xp, ref=ref)
-        proj = lambda X: X - W @ (W.T @ X)
+        r_act = int(len(lam))
+        if r_act == N:
+            atoms_sorted = np.sort(np.asarray(lam, dtype=float))
+            tridiags = [(np.array([float(a)]), np.zeros(0)) for a in atoms_sorted]
+            return _Harvest(atoms_sorted, np.full(N, 1.0 / N), matvec, N, [0] * probes,
+                            tridiags, 0.0, N, fprint)
+        WH = W.T if xp is None else xp.conj(W).T
+        proj = lambda X: X - W @ (WH @ X)
         mv = lambda X: proj(matvec(proj(X)))
-        atoms, scale = lam, (N - deflate) / N
+        atoms, scale = lam, (N - r_act) / N
     certifiable = True
     if engine == "kpm":
         if is_c:
@@ -1025,9 +1073,13 @@ def _slq_harvest(matvec, N=None, k=48, probes=8, seed=0, engine="lanczos", defla
         if deflate:
             # rounding leaks ~1e-16 of each probe back into the deflated
             # span; it surfaces as massless nodes near 0 that can poison
-            # f (log of a stray negative).  Mass dropped here: < k·1e-14.
+            # f (log of a stray negative).  Renormalize kept complement mass so
+            # total measure mass equals 1 to machine precision.
             keep = w > 1e-14
             theta, w = theta[keep], w[keep]
+            wsum = float(w.sum())
+            if wsum > 0.0:
+                w = w * ((scale / probes) / wsum)
         nodes.append(theta)
         weights.append(w)
     sizes = [len(th) for th in nodes]

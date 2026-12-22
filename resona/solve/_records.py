@@ -58,20 +58,38 @@ class RootsResult:
     def certifies(self, claimed, multiplicity=None) -> bool:
         """True iff the claimed roots are exactly the certified ones.
 
-        ``claimed``: root values.  With ``multiplicity`` (one per claim) each
-        distinct root must be claimed once with its exact multiplicity;
-        without it, each root must appear as many times as its multiplicity.
-        A claim matches a root when it lies in the root's isolating interval
-        (widened by one ulp at each end) or disc (radius plus one ulp).
+        ``claimed``: root values (floats, ints, Fractions or complex numbers).
+        With ``multiplicity`` (one positive integer per claim) each distinct root
+        must be claimed once with its exact multiplicity; without it, each root
+        must appear as many times as its multiplicity.  When distinct roots are
+        separable in IEEE 754 float64, a 1-ulp float margin is permitted (bounded
+        strictly below half the gap to neighboring intervals); when roots lie
+        closer than float64 precision (``float64_separable == False``), exact
+        rational inclusion is required so duplicate collapsed floats are rejected.
         """
+        from decimal import Decimal
+        from fractions import Fraction as Fr
+        import math
         import numpy as np
-        claimed = list(np.atleast_1d(np.asarray(claimed)))
+
+        if isinstance(claimed, (list, tuple)):
+            claimed_list = list(claimed)
+        elif isinstance(claimed, np.ndarray):
+            if claimed.ndim == 0:
+                claimed_list = [claimed.item()]
+            else:
+                claimed_list = list(claimed)
+        else:
+            claimed_list = [claimed]
         mult = list(np.asarray(self.multiplicity, dtype=int))
         ivs = list(self.isolating_intervals)
+        exact_ivs = getattr(self, "_exact_intervals", None)
+        f64_sep = getattr(self, "_float64_separable", True)
+
         if multiplicity is not None:
             raw_m = list(multiplicity) if isinstance(multiplicity, (list, tuple)) else list(
                 np.atleast_1d(np.asarray(multiplicity, dtype=object)))
-            if len(raw_m) != len(claimed):
+            if len(raw_m) != len(claimed_list):
                 return False
             checked_m = []
             for m_val in raw_m:
@@ -82,31 +100,91 @@ class RootsResult:
                     return False
                 checked_m.append(mi)
             multiplicity = checked_m
+            caps = [1] * len(ivs)
+        else:
+            if len(claimed_list) != sum(mult):
+                return False
+            caps = list(mult)
+
+        def _to_exact_real(v):
+            if isinstance(v, (bool, np.bool_)):
+                return None
+            if isinstance(v, Fr):
+                return v
+            if isinstance(v, (int, np.integer)):
+                return Fr(int(v))
+            if isinstance(v, Decimal):
+                return Fr(v) if v.is_finite() else None
+            if isinstance(v, (float, np.floating)):
+                fv = float(v)
+                return Fr(fv) if math.isfinite(fv) else None
+            if isinstance(v, (complex, np.complexfloating)):
+                if v.imag != 0.0 or not math.isfinite(v.real):
+                    return None
+                return Fr(float(v.real))
+            return None
+
         hits = [0] * len(ivs)
-        for k, z in enumerate(claimed):
-            z = complex(z)
+        for k, z in enumerate(claimed_list):
+            if isinstance(z, (bool, np.bool_)):
+                return False
             found = None
             for i, iv in enumerate(ivs):
-                if isinstance(iv[0], complex):
+                if hits[i] >= caps[i]:
+                    continue
+                if isinstance(iv[0], Fr) or (not f64_sep and exact_ivs is not None and isinstance(exact_ivs[i][0], Fr)):
+                    elo, ehi = exact_ivs[i] if exact_ivs is not None else iv
+                    zr = _to_exact_real(z)
+                    ok = (zr is not None and elo <= zr <= ehi)
+                elif isinstance(iv[0], complex):
+                    try:
+                        zc = complex(z)
+                    except (TypeError, ValueError):
+                        return False
+                    if not (math.isfinite(zc.real) and math.isfinite(zc.imag)):
+                        return False
                     c, r = iv
-                    ok = abs(z - c) <= np.nextafter(r, np.inf) + np.spacing(max(abs(c), 1e-300))
+                    ok = abs(zc - c) <= np.nextafter(r, np.inf) + np.spacing(max(abs(c), 1e-300))
                 else:
-                    lo, hi = iv
-                    ok = (z.imag == 0 and np.nextafter(lo, -np.inf) <= z.real <= np.nextafter(hi, np.inf))
+                    zr = _to_exact_real(z)
+                    if zr is None:
+                        ok = False
+                    else:
+                        lo, hi = iv
+                        lo_pad = Fr(float(np.nextafter(lo, -np.inf)))
+                        hi_pad = Fr(float(np.nextafter(hi, np.inf)))
+                        ok = (lo_pad <= zr <= hi_pad)
                 if ok:
                     found = i
                     break
             if found is None:
                 return False
             if multiplicity is not None:
-                if multiplicity[k] != mult[found] or hits[found]:
+                if multiplicity[k] != mult[found]:
                     return False
                 hits[found] = 1
             else:
                 hits[found] += 1
-        if multiplicity is not None:
-            return all(hits)
-        return hits == mult
+        return hits == caps
+
+    @property
+    def exact_intervals(self):
+        """Exact rational isolating intervals / discs prior to float64 rounding."""
+        return getattr(self, "_exact_intervals", tuple(self.isolating_intervals))
+
+    @property
+    def exact_roots(self):
+        """Exact rational root midpoints / centers prior to float64 rounding."""
+        return getattr(self, "_exact_roots", tuple(self.roots))
+
+    @property
+    def float64_separable(self) -> bool:
+        """True iff all distinct certified roots and intervals are pairwise separable in IEEE 754 float64."""
+        return bool(getattr(self, "_float64_separable", True))
+
+    @property
+    def tier(self) -> str:
+        return "proven_enclosure"
 
     @property
     def value(self):

@@ -612,6 +612,14 @@ def certify_polynomial(exact_high, factors, target_digits, cluster_tol):
             ok, Y = _krawczyk(qa, X, bits)
             if not ok:
                 raise PrecisionLoss("polynomial_roots_exact: Krawczyk test failed on an isolated real root")
+            # Collapse exact integer roots inside narrow isolated intervals to zero-width rational points
+            if Y[1] - Y[0] <= 2:
+                c0 = int(Y[0].numerator // Y[0].denominator)
+                for cand in (c0 - 1, c0, c0 + 1, c0 + 2):
+                    fc = Fr(cand)
+                    if Y[0] <= fc <= Y[1] and _ev(qa, fc) == 0:
+                        Y = (fc, fc)
+                        break
             reals.append(Y)
             out.append(("real", (Y[0] + Y[1]) / 2, m, Y))
         n_cplx = len(qa) - 1 - len(reals)

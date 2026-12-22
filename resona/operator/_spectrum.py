@@ -418,6 +418,20 @@ class HermitianSpectrum:
             k_req = max(len(al) for al, _ in self._tridiags)
             if k_req < 3:
                 k_req = 48
+        n_at = getattr(self, "_n_atoms", 0)
+        scale = getattr(self, "_slq_scale", 1.0)
+        atom_lo = atom_hi = 0.0
+        if n_at:
+            at_nodes = self.nodes[-n_at:]
+            at_weights = self.weights[-n_at:]
+            at_sc = float(np.max(np.abs(at_nodes))) if len(at_nodes) else 0.0
+            for a_val, a_w in zip(at_nodes, at_weights):
+                alo, ahi = _bracket(np.array([float(a_val)]), np.zeros(0), fam, support,
+                                    broke_down=True, b_stop=1e-10 * at_sc)
+                atom_lo += float(self.N) * float(a_w) * alo
+                atom_hi += float(self.N) * float(a_w) * ahi
+        if scale == 0.0:
+            return (atom_lo, atom_hi)
         brackets = []
         for al, be in self._tridiags:
             bd = bool(k_req is not None and len(al) < k_req)
@@ -425,12 +439,8 @@ class HermitianSpectrum:
             brackets.append(_bracket(al, be, fam, support, broke_down=bd,
                                      b_stop=(_BREAKDOWN * sc if bd else 0.0)))
         los, his = zip(*brackets)
-        n_at = getattr(self, "_n_atoms", 0)
-        scale = getattr(self, "_slq_scale", 1.0)
-        atom_part = (float(self.N) * float(np.sum(
-            self.weights[-n_at:] * f(self.nodes[-n_at:]))) if n_at else 0.0)
-        return (float(self.N) * scale * float(np.mean(los)) + atom_part,
-                float(self.N) * scale * float(np.mean(his)) + atom_part)
+        return (float(self.N) * scale * float(np.mean(los)) + atom_lo,
+                float(self.N) * scale * float(np.mean(his)) + atom_hi)
 
     def moment(self, p: int, with_err: bool = False):
         """Tr(A^p).  ``with_err=True`` → (value, stderr), see `trace`."""

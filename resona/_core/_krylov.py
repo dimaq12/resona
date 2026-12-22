@@ -16,6 +16,7 @@ certificates.
 """
 from __future__ import annotations
 
+import math
 import numpy as np
 
 from .errors import DomainError, InvalidArgument, NonFiniteInput, OperatorAccessError, ShapeError
@@ -220,88 +221,261 @@ def _minres_run(op, b, beta1, target, maxiter, dt, rdot, eps):
     return x, 1, maxiter, anorm
 
 
+def _ldexp_arr(arr, exp2: int):
+    if exp2 == 0:
+        return arr
+    if np.iscomplexobj(arr):
+        return np.ldexp(arr.real, exp2) + 1j * np.ldexp(arr.imag, exp2)
+    return np.ldexp(arr, exp2)
+
+
 def gmres(op, b, restart: int = 32, rtol: float = 1e-12, maxiter: int | None = None):
     """Restarted GMRES(m) with Givens rotations for a general operator.
-    Returns (x, info): info = 0 converged, 1 maxiter (outer restarts × m) reached,
+    Returns (x, info): info = 0 converged (verified on true residual ‖b − Ax‖),
+    1 maxiter (outer restarts × m) reached, 2 stagnated at backward-error floor,
     -1 breakdown on a (numerically) singular operator — x is then the best iterate
     from the non-singular part of the Krylov space, never inf/nan."""
-    b = np.asarray(b)
-    n = b.shape[0]; maxiter = maxiter or 10 * n
-    dt = np.result_type(b.dtype, np.asarray(op(np.zeros_like(b))).dtype, float)
+    from ._backend import _promote_vec, _safe_host_norm, _unit_and_norm
+    b_in = _promote_vec(b)
+    n = b_in.shape[0]; maxiter = maxiter or 10 * n
+    z_probe = np.asarray(op(np.zeros_like(b_in)))
+    dt = np.result_type(b_in.dtype, z_probe.dtype, float)
+    b_in = b_in.astype(dt, copy=False)
+    bnorm_raw = _safe_host_norm(b_in)
+    if bnorm_raw == 0.0:
+        return np.zeros(n, dt), 0
+    if 1e-140 < bnorm_raw < 1e140:
+        e2 = 0
+        b_s = b_in
+        bnorm = bnorm_raw
+    else:
+        _, e2 = math.frexp(bnorm_raw)
+        b_s = _ldexp_arr(b_in, -e2)
+        bnorm = math.ldexp(bnorm_raw, -e2)
+    eps = float(np.finfo(np.result_type(dt, np.float32)).eps)
+    rtol_eff = max(float(rtol), _tol_floor(dt))
+    target = rtol_eff * bnorm
     x = np.zeros(n, dt)
-    bnorm = float(np.linalg.norm(b))
-    if bnorm == 0:
-        return x, 0
+    best_x = x
+    best_rn = bnorm
+    prev_true_rn = math.inf
+    anorm = 0.0
+    r = b_s.copy()
+    beta = bnorm
+    have_r = True
     it = 0
     while it < maxiter:
-        r = b - np.asarray(op(x)); beta = float(np.linalg.norm(r))
-        if beta <= rtol * bnorm:
-            return x, 0
+        if not have_r:
+            r = b_s - np.asarray(op(x), dt)
+            beta = _safe_host_norm(r)
+            if not math.isfinite(beta):
+                raise NonFiniteInput("operator produced non-finite values")
+        have_r = False
+        if beta < best_rn:
+            best_rn = beta
+            best_x = x.copy()
+        if beta <= target:
+            return _ldexp_arr(x, e2), 0
         m = min(restart, n)
         V = np.zeros((n, m + 1), dt); H = np.zeros((m + 1, m), dt)
         cs = np.zeros(m, dt); sn = np.zeros(m, dt); g = np.zeros(m + 1, dt); g[0] = beta
-        V[:, 0] = r / beta
+        q0, _ = _unit_and_norm(r)
+        V[:, 0] = q0
         j_done = 0
+        broke_down = False
         for j in range(m):
             it += 1
-            w = np.asarray(op(V[:, j]), dt)
+            w_raw = np.asarray(op(V[:, j]), dt)
+            w = w_raw.copy() if np.shares_memory(w_raw, V) else w_raw
             for _ in range(2):                                   # classical Gram–Schmidt twice
                 h = V[:, :j + 1].conj().T @ w; w = w - V[:, :j + 1] @ h; H[:j + 1, j] += h
-            H[j + 1, j] = np.linalg.norm(w)
-            if H[j + 1, j] != 0:
-                V[:, j + 1] = w / H[j + 1, j]
+            qw, wn = _unit_and_norm(w)
+            if not math.isfinite(wn):
+                raise NonFiniteInput("operator produced non-finite values")
+            H[j + 1, j] = wn
+            anorm = max(anorm, float(np.abs(H[0, j])) + wn)
+            if wn != 0.0:
+                V[:, j + 1] = qw
             for i in range(j):                                   # apply previous rotations
                 t = cs[i].conj() * H[i, j] + sn[i].conj() * H[i + 1, j]
                 H[i + 1, j] = -sn[i] * H[i, j] + cs[i] * H[i + 1, j]; H[i, j] = t
             den = np.hypot(abs(H[j, j]), abs(H[j + 1, j]))
             if den <= 1e-14 * max(float(np.abs(H[:j + 1, :j + 1]).max()), 1e-300):
-                # the new column adds no rank: the operator is singular on this Krylov
-                # space — keep the non-singular prefix, report a breakdown
-                if j_done:
-                    y = np.linalg.solve(np.triu(H[:j_done, :j_done]), g[:j_done])
-                    if np.all(np.isfinite(y)):
-                        x = x + V[:, :j_done] @ y
-                return x, -1
+                broke_down = True
+                break
             cs[j] = H[j, j] / den; sn[j] = H[j + 1, j] / den
             H[j, j] = den; H[j + 1, j] = 0
             g[j + 1] = -sn[j] * g[j]; g[j] = cs[j].conj() * g[j]
             j_done = j + 1
-            if abs(g[j + 1]) <= rtol * bnorm or it >= maxiter:
+            if abs(g[j + 1]) <= target or it >= maxiter:
                 break
-        y = np.linalg.solve(np.triu(H[:j_done, :j_done]), g[:j_done])
-        x = x + V[:, :j_done] @ y
-        if abs(g[j_done]) <= rtol * bnorm:
-            return x, 0
-    return x, 1
+        if j_done:
+            try:
+                y = np.linalg.solve(np.triu(H[:j_done, :j_done]), g[:j_done])
+            except np.linalg.LinAlgError:
+                y = np.linalg.lstsq(np.triu(H[:j_done, :j_done]), g[:j_done], rcond=None)[0]
+            if np.all(np.isfinite(y)):
+                x_cand = x + V[:, :j_done] @ y
+                r_cand = b_s - np.asarray(op(x_cand), dt)
+                rn_cand = _safe_host_norm(r_cand)
+                if not math.isfinite(rn_cand):
+                    raise NonFiniteInput("operator produced non-finite values")
+                if rn_cand <= beta or not broke_down:
+                    x, r, beta = x_cand, r_cand, rn_cand
+                    have_r = True
+                    if beta < best_rn:
+                        best_rn = beta
+                        best_x = x.copy()
+        if broke_down:
+            if not have_r:
+                r = b_s - np.asarray(op(x), dt)
+                beta = _safe_host_norm(r)
+            return _ldexp_arr(best_x, e2), (0 if best_rn <= target else -1)
+        if not have_r:
+            r = b_s - np.asarray(op(x), dt)
+            beta = _safe_host_norm(r)
+            if not math.isfinite(beta):
+                raise NonFiniteInput("operator produced non-finite values")
+            have_r = True
+        if beta <= target:
+            return _ldexp_arr(x, e2), 0
+        if abs(g[j_done]) <= target:
+            floor = 10.0 * eps * (anorm * _safe_host_norm(x) + bnorm)
+            if beta <= floor or not (beta < 0.8 * prev_true_rn) or it >= maxiter:
+                return _ldexp_arr(best_x, e2), 2
+            prev_true_rn = beta
+    return _ldexp_arr(best_x, e2), (0 if best_rn <= target else 1)
 
 
 def block_cg(op, B, X0=None, rtol: float = 1e-7, maxiter: int = 2000):
     """Conjugate gradients on every column of B at once (one block op per step);
     converged columns leave the block.  op must accept (N, p) blocks.
     Returns (X, n_unconverged).  A device B (CuPy) keeps the block on the device."""
-    from ._backend import _asarray, _astype, _cdots, _colnorms, _copy, _dtype_of, _put, _xp, _zeros
+    from ._backend import _asarray, _astype, _cdots, _colnorms, _copy, _dtype_of, _host, _put, _xp, _zeros
     B = _asarray(B); vec = len(B.shape) == 1
     if vec:
         B = B[:, None]
-    dt = np.result_type(_dtype_of(B), float if _xp(B) is None else np.float32)   # device: keeps fp32
-    rtol = max(rtol, _tol_floor(dt))
-    X = _zeros(B.shape, dt, B) if X0 is None else _astype(_asarray(X0), dt).reshape(B.shape)
-    R = B - _asarray(op(X)).reshape(B.shape); P = _copy(R)
+    xp = _xp(B)
+    dt = np.result_type(_dtype_of(B), float if xp is None else np.float32)   # device: keeps fp32
+    B_w = _astype(B, dt, copy=True)
+    Bh = np.asarray(_host(B_w))
+    if not np.all(np.isfinite(Bh)):
+        raise NonFiniteInput("right-hand side B contains non-finite values")
+    p_cols = B_w.shape[1]
+    cmax = np.max(np.abs(Bh), axis=0) if Bh.size else np.zeros(p_cols)
+    exps = np.zeros(p_cols, dtype=int)
+    need_scale = False
+    for j in range(p_cols):
+        cm = float(cmax[j])
+        if cm > 0.0 and not (1e-100 < cm < 1e100):
+            _, exps[j] = math.frexp(cm)
+            need_scale = True
+    if need_scale:
+        if xp is None:
+            for j in range(p_cols):
+                if exps[j] != 0:
+                    B_w[:, j] = _ldexp_arr(B_w[:, j], -int(exps[j]))
+        else:
+            scales_inv = np.array([2.0 ** (-int(e)) for e in exps], dtype=np.float64)
+            B_w = B_w * _astype(_put(scales_inv, B_w), _dtype_of(B_w), copy=False)[None, :]
+    rtol = max(float(rtol), _tol_floor(dt))
+    if X0 is None:
+        X = _zeros(B_w.shape, dt, B_w)
+    else:
+        X = _astype(_asarray(X0), dt, copy=True).reshape(B_w.shape)
+        if not np.all(np.isfinite(np.asarray(_host(X)))):
+            raise NonFiniteInput("initial guess X0 contains non-finite values")
+        if need_scale:
+            if xp is None:
+                for j in range(p_cols):
+                    if exps[j] != 0:
+                        X[:, j] = _ldexp_arr(X[:, j], -int(exps[j]))
+            else:
+                scales_inv = np.array([2.0 ** (-int(e)) for e in exps], dtype=np.float64)
+                X = X * _astype(_put(scales_inv, B_w), _dtype_of(B_w), copy=False)[None, :]
+    AX0 = _asarray(op(X)).reshape(B_w.shape)
+    R = B_w - AX0
+    P = _copy(R)
     put = lambda a: _put(a, X)                                   # per-column scalars → X's device
     rr = _cdots(R, R).real
-    tol = rtol * _colnorms(B)
+    if not np.all(np.isfinite(rr)):
+        raise NonFiniteInput("operator produced non-finite values")
+    tol = rtol * _colnorms(B_w)
+    failed = np.zeros(p_cols, dtype=bool)
     act = np.nonzero(np.sqrt(rr) > tol)[0]
+    it_used = 0
     for _ in range(maxiter):
         if act.size == 0:
             break
+        it_used += 1
         Pa = P[:, act]; AP = _asarray(op(Pa)).reshape(Pa.shape)
-        alpha = rr[act] / _cdots(Pa, AP).real
+        pap = _cdots(Pa, AP).real
+        if not np.all(np.isfinite(pap)):
+            raise NonFiniteInput("operator produced non-finite values")
+        bad = pap <= 0.0
+        if np.any(bad):
+            failed[act[bad]] = True
+            keep = ~bad
+            act = act[keep]
+            if act.size == 0:
+                break
+            Pa = Pa[:, keep]; AP = AP[:, keep]; pap = pap[keep]
+        alpha = rr[act] / pap
         X[:, act] += put(alpha) * Pa; R[:, act] -= put(alpha) * AP
         rr_new = _cdots(R[:, act], R[:, act]).real
-        P[:, act] = R[:, act] + put(rr_new / rr[act]) * Pa
+        if not np.all(np.isfinite(rr_new)):
+            raise NonFiniteInput("operator produced non-finite values")
+        P[:, act] = R[:, act] + put(rr_new / np.maximum(rr[act], 1e-300)) * Pa
         rr[act] = rr_new
         act = act[np.sqrt(rr_new) > tol[act]]
-    return (X[:, 0] if vec else X), int(act.size)
+    # Verify true residual before reporting convergence (0 unconverged requires true residual <= tol)
+    R_true = B_w - _asarray(op(X)).reshape(B_w.shape)
+    rn_true = _colnorms(R_true)
+    if not np.all(np.isfinite(rn_true)):
+        raise NonFiniteInput("operator produced non-finite values")
+    missed = np.nonzero((~failed) & (rn_true > tol))[0]
+    if missed.size > 0 and it_used < maxiter:
+        R[:, missed] = R_true[:, missed]
+        P[:, missed] = _copy(R_true[:, missed])
+        rr[missed] = _cdots(R[:, missed], R[:, missed]).real
+        act2 = missed
+        for _ in range(maxiter - it_used):
+            if act2.size == 0:
+                break
+            Pa = P[:, act2]; AP = _asarray(op(Pa)).reshape(Pa.shape)
+            pap = _cdots(Pa, AP).real
+            if not np.all(np.isfinite(pap)):
+                raise NonFiniteInput("operator produced non-finite values")
+            bad = pap <= 0.0
+            if np.any(bad):
+                failed[act2[bad]] = True
+                keep = ~bad
+                act2 = act2[keep]
+                if act2.size == 0:
+                    break
+                Pa = Pa[:, keep]; AP = AP[:, keep]; pap = pap[keep]
+            alpha = rr[act2] / pap
+            X[:, act2] += put(alpha) * Pa; R[:, act2] -= put(alpha) * AP
+            rr_new = _cdots(R[:, act2], R[:, act2]).real
+            if not np.all(np.isfinite(rr_new)):
+                raise NonFiniteInput("operator produced non-finite values")
+            P[:, act2] = R[:, act2] + put(rr_new / np.maximum(rr[act2], 1e-300)) * Pa
+            rr[act2] = rr_new
+            act2 = act2[np.sqrt(rr_new) > tol[act2]]
+        R_true = B_w - _asarray(op(X)).reshape(B_w.shape)
+        rn_true = _colnorms(R_true)
+        if not np.all(np.isfinite(rn_true)):
+            raise NonFiniteInput("operator produced non-finite values")
+    n_unconv = int(np.sum(failed | (rn_true > tol)))
+    if need_scale:
+        if xp is None:
+            for j in range(p_cols):
+                if exps[j] != 0:
+                    X[:, j] = _ldexp_arr(X[:, j], int(exps[j]))
+        else:
+            scales_fwd = np.array([2.0 ** int(e) for e in exps], dtype=np.float64)
+            X = X * _astype(_put(scales_fwd, B_w), _dtype_of(X), copy=False)[None, :]
+    return (X[:, 0] if vec else X), n_unconv
 
 
 def eigsh(op, N: int, k: int = 1, which: str = "SA", v0=None, tol: float = 1e-10,
@@ -417,24 +591,31 @@ def _eigsh_run(op, N, k, which, v0, tol, maxiter, m, ceiling=None, margin=0.0, s
     H = (lambda X: X.conj().T) if xq is None else (lambda X: xq.conj(X).T)   # conjugate transpose
     V = _zeros((N, m), dt, q); AV = _zeros((N, m), dt, q); j = 0
     sign = 1.0 if which == "SA" else -1.0
-    keep = max(k, min(k + 4, m - 2))
+    keep = max(k, min(k + 4, max(m - 2, k)))
     th = None
     found = False
     first = m0 is not None and ceiling is not None and m0 < m and not strict
     th0_prev, still = None, 0
     for outer in range(maxiter):
+        exhausted = False
         while j < (m0 if first else m):
             for _ in range(1 if first else 2):                   # full reorthogonalization (one
                 # pass in the short detection window: its Ritz value only has to place the ceiling)
                 q = q - V[:, :j] @ (H(V[:, :j]) @ q)
             nq = _norm(q)
             if nq <= 1e-13 * qscale:                             # invariant subspace (relative to q's
-                q = put(rng.standard_normal(N))                  # own size): random direction
-                if proj is not None:
-                    q = proj(q)
-                for _ in range(2):
-                    q = q - V[:, :j] @ (H(V[:, :j]) @ q)
-                nq = _norm(q)
+                for _ in range(8):                               # own size): fresh random direction
+                    q = put(rng.standard_normal(N))
+                    if proj is not None:
+                        q = proj(q)
+                    for _ in range(2):
+                        q = q - V[:, :j] @ (H(V[:, :j]) @ q)
+                    nq = _norm(q)
+                    if not np.isfinite(nq) or nq > 1e-13:
+                        break
+                if np.isfinite(nq) and nq <= 1e-13:
+                    exhausted = True
+                    break
             if not np.isfinite(nq):
                 raise NonFiniteInput("operator produced non-finite values")
             q = q / nq
@@ -445,6 +626,8 @@ def _eigsh_run(op, N, k, which, v0, tol, maxiter, m, ceiling=None, margin=0.0, s
                 Aq = _astype(_asarray(op(q)), dt, copy=False)
             V[:, j] = q; AV[:, j] = Aq; j += 1
             q = Aq; qscale = s_op
+        if j == 0:
+            return np.zeros(0), V[:, :0], AV[:, :0], ("below" if ceiling is not None else "converged"), 0.0, tol
         Vj, AVj = (V, AV) if j == m else (V[:, :j], AV[:, :j])
         T = _host(H(Vj) @ AVj); T = 0.5 * (T + T.conj().T)
         if not np.all(np.isfinite(T)):
@@ -453,8 +636,9 @@ def _eigsh_run(op, N, k, which, v0, tol, maxiter, m, ceiling=None, margin=0.0, s
             info["T0"] = T
         th, Y = np.linalg.eigh(T)
         o = np.argsort(sign * th); th, Y = th[o], Y[:, o]
-        Yk = put(Y[:, :k]); X = Vj @ Yk; AX = AVj @ Yk
-        res = _colnorms(AX - X * put(th[:k]))
+        kc = min(k, j)
+        Yk = put(Y[:, :kc]); X = Vj @ Yk; AX = AVj @ Yk
+        res = _colnorms(AX - X * put(th[:kc]))
         scale = float(np.abs(th).max())                          # relative: A → cA covariant
         s_op = max(s_op, scale)
         if ceiling is not None:
@@ -463,17 +647,17 @@ def _eigsh_run(op, N, k, which, v0, tol, maxiter, m, ceiling=None, margin=0.0, s
             if strict:
                 still = still + 1 if th0_prev is not None and abs(th[0] - th0_prev) < margin else 0
                 th0_prev = th[0]
-                if not found and still >= 3:
-                    return th[:k], X, AX, "below", scale, tol    # stalled at or under the ceiling
-            elif not found and (better + res[0] <= cb + margin or m >= N):
-                return th[:k], X, AX, "below", scale, tol
+                if not found and (still >= 3 or exhausted):
+                    return th[:kc], X, AX, "below", scale, tol   # stalled at or under the ceiling
+            elif not found and (better + res[0] <= cb + margin or m >= N or exhausted):
+                return th[:kc], X, AX, "below", scale, tol
             if first:                                            # short window done
                 first = False
                 if not found and cb - better > 0.35 * res[0]:
-                    return th[:k], X, AX, "below", scale, tol    # nowhere near the ceiling
+                    return th[:kc], X, AX, "below", scale, tol   # nowhere near the ceiling
                 continue                                         # close: extend the same sequence
-        if np.all(res <= tol * scale) or m >= N:                    # m = N: the projection is exact
-            return th[:k], X, AX, "converged", scale, tol
+        if np.all(res <= tol * scale) or m >= N or exhausted:       # m = N or subspace exhausted: exact
+            return th[:kc], X, AX, "converged", scale, tol
         Yk = put(Y[:, :keep])                                      # thick restart: keep wanted Ritz pairs
         V[:, :keep] = V @ Yk; AV[:, :keep] = AV @ Yk; j = keep
         r_all = AV[:, :k] - V[:, :k] * put(th[:k])                 # continue from the worst wanted residual
@@ -542,7 +726,7 @@ def _complete_multiplicity(op, N, k, which, th, X, AX, tol, scale, maxiter=300, 
     m0 = None if cross is None else max(m_probe, cross + cross // 4 + 4)
     rng = np.random.default_rng(104729)
     for _ in range(k):
-        if N - nz < 4:
+        if N - nz < 1:
             break
         Zc, AZc = Z[:, :nz], AZ[:, :nz]
         P = (lambda x, Zc=Zc: x - Zc @ (H(Zc) @ x))
@@ -550,7 +734,7 @@ def _complete_multiplicity(op, N, k, which, th, X, AX, tol, scale, maxiter=300, 
         v = put(rng.standard_normal(N))
         v = P(P(v))                                                 # fresh probe, orthogonal to Z
         strict = nz > k or bool(np.any(np.abs(np.diff(th)) <= margin))
-        mr = max(3, min(m_in, N - nz))
+        mr = max(1, min(m_in, N - nz))
         thd, xd, axd, status, _, _ = _eigsh_run(opd, N, 1, which, v, tol, maxiter, mr,
                                                 ceiling=th[k - 1], margin=margin, seed=nz, s_op=scale,
                                                 m0=None if m0 is None else min(N - nz, m0),

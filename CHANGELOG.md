@@ -3,6 +3,63 @@
 All notable changes to resona.  The discipline throughout: every number below
 is printed by a test or a gallery stand, not asserted by hand.
 
+## [6.0.3] - 2026-12-22
+Ten structural laws and differential verification stands closing every counterexample
+from the Round-2 mathematical audit of 6.0.2 (`a52a16b`), locked by
+`tests/test_v603_external_audit_round2_and_differential.py`.
+
+### Fixed
+- **Full-multiplicity deflation and measure-mass preservation.**
+  `_topk_pairs` previously terminated its Krylov basis early whenever Lanczos hit an
+  invariant-subspace breakdown before `K` directions were collected (`np.eye(5)` with
+  `deflate=2` returned 1 vector while `_slq_harvest` scaled the complement by `(5 - 2)/5`,
+  leaving total mass `0.8` and certifying `Tr(I_5^{-1}) = 4.0`).  Early breakdowns with
+  `j + 1 < K` now continue with orthogonal probes in the complement, multiplicity
+  completion runs for all `1 < K < N`, `K == N` solves the exact finite-dimensional
+  projection, complement mass uses the actual deflated rank `(N - r_act)/N`, and
+  `trace_certified` brackets deflated atoms alongside complement probes.
+- **Fail-closed Freivalds verification and partial-isometry check.**
+  `freivalds` and `freivalds_identity` now fail closed (`inf` ratios, `accept=False`)
+  on any `NaN` or `inf` input or intermediate vector, evaluate the factorisation
+  identity across the full domain `R^n` in one BLAS-3 block (rejecting incomplete
+  rank-deficient witnesses such as a 1-column `V` on `I_2`, while running 2.6x faster),
+  and verify `Q^H X_hat = V diag(w^2 * s) V^H` plus `||Q y||_2 <= max(1, max|w|) ||y||_2`
+  so scaled non-isometric factors (`2 * I_2` with `0.5 * I_2`) are rejected.
+- **Mandatory true-residual verification and IEEE 754 scale invariance in GMRES and CG.**
+  `solve.gmres` and `solve.block_cg` rescale right-hand sides by exact powers of two
+  outside normal range (accurate across `10^{-250}` to `10^{250}`), fail closed on
+  `NaN` or non-positive curvature, and verify the true residual `||b - A x||` before
+  returning `info = 0` or `n_unconverged = 0` (reporting `info = 2` when stagnated at
+  the Rigal-Gaches backward-error floor).
+- **Sterbenz diagonal pre-shift and shift-cancellation bound in Chebyshev propagation.**
+  For explicit dense, sparse, and device matrices with `|c| > 2*r`, `chebyshev_propagate`
+  shifts `B = A - c*I` prior to matrix-vector products (0-ulp exact by Sterbenz's lemma
+  when `|c| >= 3*r`, reducing error on `1e12 * I_2 + sigma_x` from `2.3e-5` to `3.2e-16`);
+  for black-box callables where pre-shifting is impossible, `rounding_bound` includes
+  the `( |c| + r ) / r` cancellation factor and refuses default acceptance when
+  cancellation exceeds `sqrt(eps)`.
+- **Non-dyadic golden-ratio semigroup anti-aliasing.**
+  `defect.semigroup_certificate` supplements `{n, 2n, 4n}` Richardson differences with
+  an irrational golden-ratio split `S((1 - phi) h_4) S(phi h_4) u` versus `S(h_4) u`,
+  rejecting step functions whose truncation error vanishes on the dyadic grid.
+- **Bhatia-Davis trace/Frobenius envelope and breakdown honesty in KrylovCert.**
+  `hidden_spike_probability` treats Lanczos breakdown as closing the ambient space only
+  when `m >= N`; for explicit matrices, `probe` attaches `(Re Tr(A), ||A||_F)` on device
+  and `krylov_certificate` verifies `||A||_F^2 <= (a + b) Tr(A) - N a b`, catching spikes
+  orthogonal to every fixed probe (`I + c q q^T`).
+- **Exact rational polynomial roots and intervals beyond `2^53`.**
+  When distinct roots lie closer than 1 `float64` ulp (such as `2^53` and `2^53 + 1`),
+  `solve.polynomial_roots_exact` preserves exact `Fraction` roots and strictly disjoint
+  `Fraction` isolating intervals (`r.certifies(r.roots) == True`) while rejecting
+  collapsed duplicate `float64` claims.
+- **Search-box-invariant local pseudospectral component radius.**
+  `defect.pseudospectral_radius` computes the connected-component exit radius around `z0`
+  via Byers' `2N x 2N` level-set pencil for explicit matrices and Weyl's 1-Lipschitz
+  outward march for matrix-free operators, eliminating dependence on `r_max`.
+- **Four-tier epistemic metadata.**
+  Certificates expose an explicit `tier` (`proven_enclosure` vs `a_posteriori_estimate`)
+  and drop fixed-seed `2^{-k}` / partial-breakdown `0.0` `failure_probability` claims.
+
 ## [6.0.2] - 2026-12-22
 Nine structural laws closing every defect reproduced by the external technical audit
 of 6.0.1 (`e0d166f`), locked by `tests/test_v602_external_audit_regressions.py`

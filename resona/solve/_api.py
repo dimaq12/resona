@@ -74,6 +74,9 @@ def polynomial_roots_exact(coeffs, target_digits=15, cluster_tol="auto") -> Root
     factors = _yun_square_free(exact)
     res = certify_polynomial(exact, factors, int(target_digits), cluster_tol)
 
+    from fractions import Fraction as _Fr
+    from .._core.errors import PrecisionLoss
+
     def f_down(x):
         v = float(x)
         return float(np.nextafter(v, -np.inf)) if v > x else v
@@ -85,27 +88,62 @@ def polynomial_roots_exact(coeffs, target_digits=15, cluster_tol="auto") -> Root
     reals, cplx = [], []
     for kind, val, m, iv in res["roots"]:
         if kind == "real":
-            reals.append((float(val), m, (f_down(iv[0]), f_up(iv[1]))))
+            ex_val = _Fr(val)
+            ex_iv = (_Fr(iv[0]), _Fr(iv[1]))
+            reals.append((ex_val, float(ex_val), m, (f_down(iv[0]), f_up(iv[1])), ex_iv))
         else:
             c, r2n = iv
             cen = complex(float(c[0]), float(c[1]))
-            from fractions import Fraction as _Fr
             off = math.hypot(float(abs(_Fr(cen.real) - c[0])), float(abs(_Fr(cen.imag) - c[1])))
             rad = math.sqrt(float(r2n)) * (1 + 4 * _EPS) + off
             rad = float(np.nextafter(rad, np.inf))
-            cplx.append((cen, m, (cen, rad)))
+            ex_c = (_Fr(c[0]), _Fr(c[1]))
+            cplx.append((ex_c, cen, m, (cen, rad), (ex_c, _Fr(r2n))))
+    # Sort strictly by exact rational coordinates, never by rounded float64
     reals.sort(key=lambda t: t[0])
-    cplx.sort(key=lambda t: (t[0].real, t[0].imag))
+    cplx.sort(key=lambda t: (t[0][0], t[0][1]))
+
+    f64_separable = True
+    for i in range(len(reals) - 1):
+        # Even with 1-ULP certification margin, adjacent float64 intervals must not overlap
+        if np.nextafter(reals[i][3][1], np.inf) >= np.nextafter(reals[i + 1][3][0], -np.inf) or reals[i][1] >= reals[i + 1][1]:
+            f64_separable = False
+            break
+    if f64_separable and cplx:
+        discs = [(t[3][0], t[3][1]) for t in cplx] + [(complex(t[1], 0.0), 0.5 * (t[3][1] - t[3][0])) for t in reals]
+        for i in range(len(discs)):
+            for j in range(i + 1, len(discs)):
+                ci, ri = discs[i]
+                cj, rj = discs[j]
+                if abs(ci - cj) <= np.nextafter(ri, np.inf) + np.nextafter(rj, np.inf) + np.spacing(max(abs(ci), abs(cj), 1e-300)):
+                    f64_separable = False
+                    break
+            if not f64_separable:
+                break
+
     allr = reals + cplx
-    if cplx:
-        roots = np.array([complex(t[0]) for t in allr], dtype=complex)
+    if not f64_separable:
+        if cplx:
+            raise PrecisionLoss(
+                "polynomial_roots_exact: distinct complex roots lie closer than IEEE 754 float64 resolution"
+            )
+        roots = np.array([t[0] for t in reals], dtype=object)
+        iso_ivs = [t[4] for t in reals]
     else:
-        roots = np.array([t[0] for t in allr], dtype=float)
+        if cplx:
+            roots = np.array([complex(t[1]) for t in allr], dtype=complex)
+        else:
+            roots = np.array([t[1] for t in allr], dtype=float)
+        iso_ivs = [t[3] for t in allr]
     engine = ("bigint-yun+sturm+krawczyk" + ("+weierstrass-discs" if cplx else "")
               + f" (largest Sturm coefficient {res['sturm_bits']} bits)")
-    return RootsResult(roots=roots, q=int(res["q"]), dps=int(res["dps"]), cluster_tol=float(res["threshold"]),
-                       multiplicity=np.array([t[1] for t in allr], dtype=int),
-                       isolating_intervals=[t[2] for t in allr], engine=engine)
+    out_res = RootsResult(roots=roots, q=int(res["q"]), dps=int(res["dps"]), cluster_tol=float(res["threshold"]),
+                          multiplicity=np.array([t[2] for t in allr], dtype=int),
+                          isolating_intervals=iso_ivs, engine=engine)
+    object.__setattr__(out_res, "_exact_intervals", tuple(t[4] for t in allr))
+    object.__setattr__(out_res, "_exact_roots", tuple(t[0] for t in allr))
+    object.__setattr__(out_res, "_float64_separable", bool(f64_separable))
+    return out_res
 
 
 _GOLDEN = 0.6180339887498949

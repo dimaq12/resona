@@ -104,6 +104,10 @@ class ChebyshevCert:
         return bool(self.accept)
 
     @property
+    def tier(self) -> str:
+        return "proven_enclosure" if (self.accept and self.interval_ok is True) else "a_posteriori_estimate"
+
+    @property
     def kind(self) -> str:
         return "deterministic_chebyshev_truncation"
 
@@ -112,8 +116,8 @@ class ChebyshevCert:
         return ("hermitian_operator", "spectrum_contained_in_interval")
 
     @property
-    def failure_probability(self) -> float:
-        return 0.0
+    def failure_probability(self) -> Optional[float]:
+        return 0.0 if (self.accept and self.interval_ok is True) else None
 
     @property
     def roundoff_accounted(self) -> bool:
@@ -441,6 +445,7 @@ def chebyshev_propagate(A, s, v, *, spectral_interval=None, rtol=None, certify: 
     """
     if certify not in (True, False):
         raise InvalidArgument(f"certify must be True or False, got {certify!r}")
+    rtol_given = rtol is not None
     rtol = 16.0 * EPS if rtol is None else float(rtol)
     if not (0.0 < rtol < 1.0):
         raise InvalidArgument(f"rtol must lie in (0, 1); got {rtol!r}")
@@ -521,9 +526,45 @@ def chebyshev_propagate(A, s, v, *, spectral_interval=None, rtol=None, certify: 
         g = gfull[:K + 1]
         tail = float(2.0 * np.abs(gfull[K + 1:]).sum() + factorial_tail(abs(w), km))
 
-    def X(x):
-        counter.n += 1
-        return (mv(x) - c * x) / r
+    # Diagonal Sterbenz pre-shift when A is an explicit matrix and |c| > 2*r:
+    # for any Hermitian A with spectrum in [c - r, c + r], every diagonal entry A_ii
+    # lies in [c - r, c + r].  When |c| >= 3*r, c and A_ii lie within a factor of 2,
+    # so by Sterbenz's Lemma B = A - c*I is exact to 0 ULP and ||B||_2 <= r, completely
+    # eliminating the (|c|/r) catastrophic cancellation in (A x - c x) / r.
+    pre_shifted = False
+    if r > 0.0 and abs(c) > 2.0 * r and hasattr(A, "shape") and len(A.shape) == 2:
+        xa = _xp(A)
+        if isinstance(A, np.ndarray):
+            B_sh = A.astype(np.result_type(A.dtype, float), copy=True)
+            B_sh.flat[::N + 1] -= c
+            mv_sh, _ = _as_operator(B_sh)
+            if xv is not None and xv.iscomplex(v):
+                mv_sh = _complexified(mv_sh, xv)
+            pre_shifted = True
+        elif xa is not None:
+            from ._backend import _eye as _dev_eye
+            B_sh = A - c * _dev_eye(N, A)
+            mv_sh, _ = _as_operator(B_sh)
+            if xv is not None and xv.iscomplex(v):
+                mv_sh = _complexified(mv_sh, xv)
+            pre_shifted = True
+        elif hasattr(A, "setdiag") and hasattr(A, "diagonal") and hasattr(A, "copy"):
+            try:
+                B_sh = A.astype(np.result_type(A.dtype, float), copy=True)
+                B_sh.setdiag(B_sh.diagonal() - c)
+                mv_sh, _ = _as_operator(B_sh)
+                pre_shifted = True
+            except Exception:
+                pre_shifted = False
+
+    if pre_shifted:
+        def X(x):
+            counter.n += 1
+            return mv_sh(x) / r
+    else:
+        def X(x):
+            counter.n += 1
+            return (mv(x) - c * x) / r
 
     # Python scalars: a numpy scalar times a device tensor would pull it to the host
     coef = [complex(x) for x in g] if np.iscomplexobj(g) else [float(x) for x in g]
@@ -570,15 +611,31 @@ def chebyshev_propagate(A, s, v, *, spectral_interval=None, rtol=None, certify: 
             raise DomainError(f"the spectrum escapes spectral_interval ({a:.6g}, {b:.6g}): "
                               f"‖T_K v‖/‖v‖ = {ratio:.3g} > 1 + √ε")
     gsum = float(2.0 * np.abs(g).sum())
-    rounding = float(2.0 * (K + 1) * math.sqrt(N) * _eps_of(v) * gsum)
+    eps_v = _eps_of(v)
+    if pre_shifted and abs(c) >= 3.0 * r:
+        kappa_shift = 1.0
+    elif pre_shifted:
+        kappa_shift = max(1.0, min(4.0, (abs(c) + r) / max(r, 1e-300)))
+    else:
+        kappa_shift = ((abs(c) + r) / r) if r > 0.0 else 1.0
+    if kappa_shift <= 4.0:
+        rounding = float(2.0 * (K + 1) * math.sqrt(N) * eps_v * gsum * kappa_shift)
+    else:
+        delta_x = eps_v * (math.sqrt(N) * kappa_shift + 2.0)
+        rounding = float((2.0 * (K + 1) * gsum + abs(w)) * delta_x)
     err_tail = float(tail)
     if K == 0 and ratio is not None:           # the dropped linear term, measured: 2|g_1|‖Xv‖ ≤ |s|·r·‖Xv‖
         err_tail = max(err_tail, abs(w) * ratio)
+    total_err = err_tail + rounding
+    if rtol_given:
+        ok_acc = bool(total_err <= rtol and interval_ok is not False)
+    else:
+        ok_acc = bool(tail <= rtol and rounding <= math.sqrt(eps_v) and interval_ok is not False)
     cert = ChebyshevCert(K=int(K), tail_bound=float(tail), rounding_bound=rounding,
-                         error_bound=err_tail + rounding, spectral_interval=(float(a), float(b)),
+                         error_bound=total_err, spectral_interval=(float(a), float(b)),
                          interval_ok=interval_ok, interval_ratio=ratio, inner_products=0,
                          final_norms=final_norms, setup_inner_products=int(setup_ip),
                          matvecs=int(rec_mv), setup_matvecs=int(setup_mv),
                          airy_K=airy_terms(abs(w), rtol), z=float(abs(w)), rtol=float(rtol),
-                         accept=bool(tail <= rtol and interval_ok is not False))
+                         accept=ok_acc)
     return y, cert

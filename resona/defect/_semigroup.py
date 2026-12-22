@@ -31,6 +31,7 @@ _CONSISTENCY_MARGIN = 3.0      # extrapolated residual within this multiple of i
 _ASYMPTOTIC = 0.5              # d1 above this fraction of ‖U_4n‖: no asymptotic regime yet
 _LADDER_DEPTH = 40             # consistency residual sampled at most down to h/2^40
 _CONSISTENCY_COLUMNS = 6       # powers η, …, η^6 eliminated at most
+_GOLDEN_SPLIT = 0.6180339887498949  # irrational split (√5 − 1)/2 against dyadic grid aliasing
 
 
 def _accepts_two_args(f) -> bool:
@@ -248,6 +249,7 @@ def semigroup_certificate(step, u0, t, n_steps, *, nominal_order=1, rtol=None, s
         verdict = "accept"
     else:
         verdict = "pre_asymptotic"
+
     cons, cons0, cons_ok, E_gen = None, None, None, 0.0
     if generator is not None:
         states = (u0, U4) if math.isfinite(growth) else (u0,)
@@ -259,6 +261,32 @@ def semigroup_certificate(step, u0, t, n_steps, *, nominal_order=1, rtol=None, s
         E_gen = abs(t) * gen * max(1.0, float(growth)) if cons_ok else math.inf
         if not cons_ok and verdict in ("accept", "roundoff"):
             verdict = "inconsistent"
+
+    # Non-dyadic golden-ratio semigroup check S((1−φ)h₄)∘S(φ h₄) U₄ vs S(h₄) U₄:
+    # three dyadic grids {n, 2n, 4n} sample only powers-of-two step sizes {h, h/2, h/4}
+    # and can alias to zero difference when a step error vanishes on {h, h/2, h/4}
+    # (e.g. r(h) = 1 − (1−h)(1−2h)(1−4h)).  Probing at the final damped state U₄ avoids
+    # t=0 stiff-transient overestimation while breaking rational/dyadic step resonances in O(1) calls.
+    if verdict in ("accept", "roundoff"):
+        h4 = t / (4.0 * n)
+        h_a = _GOLDEN_SPLIT * h4
+        h_b = (1.0 - _GOLDEN_SPLIT) * h4
+        denom_phi = max(1.0 - (_GOLDEN_SPLIT ** (p + 1)) - ((1.0 - _GOLDEN_SPLIT) ** (p + 1)), 1e-6)
+        st_end = U4 if math.isfinite(growth) else u0
+        with np.errstate(over="ignore", invalid="ignore"):
+            w_full = step(st_end, h4)
+            w_split = step(step(st_end, h_a), h_b)
+            delta_phi = float(_norm(w_split - w_full))
+        if not math.isfinite(delta_phi):
+            verdict = "unstable"
+        elif verdict == "roundoff":
+            if delta_phi > 32.0 * roundoff_level:
+                verdict = "pre_asymptotic"
+        else:
+            e_phi = (4.0 * n * delta_phi) / denom_phi
+            e_rich = d2 / (2.0 ** p - 1.0)
+            if e_phi > max(128.0 * safety * e_rich, 64.0 * roundoff_level):
+                verdict = "pre_asymptotic"
     if verdict == "accept":
         E = max(safety * d2 / (2.0 ** p - 1.0), roundoff_level) + E_gen
     elif verdict == "roundoff":

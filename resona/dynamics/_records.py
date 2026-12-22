@@ -44,20 +44,24 @@ class KoopmanCertificate:
         return bool(self.accept)
 
     @property
+    def tier(self) -> str:
+        return "a_posteriori_estimate"
+
+    @property
     def kind(self) -> str:
         return "randomized_koopman_subspace_and_schur_cohn"
 
     @property
     def assumptions(self):
-        return ("independent_gaussian_probes",)
+        return ("input_independent_of_probe_seed", "defect_above_roundoff_threshold_tau")
 
     @property
     def error_bound(self):
         return None
 
     @property
-    def failure_probability(self) -> float:
-        return float(2.0 ** (-max(int(self.k), 0)))
+    def failure_probability(self):
+        return None
 
     @property
     def roundoff_accounted(self) -> bool:

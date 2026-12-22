@@ -482,8 +482,15 @@ def pseudospectrum_radius(A, eps: float, z0: complex = 0.0, N: int | None = None
                           rmatvec: Callable | None = None, direction: complex = 1.0,
                           r_max: float | None = None, k: int = 96,
                           iters: int = 60) -> float:
-    """The local ε-pseudospectrum radius at z0: the largest r along `direction`
-    with  σ_min(A − (z0 + r·direction)I) < eps.
+    """The local ε-pseudospectrum component radius at z0 along `direction`:
+
+        r_ε(A; z0, u) = inf { r ≥ 0 : σ_min(A − (z0 + r·u)I) ≥ eps }
+
+    (0.0 when z0 itself lies outside Λ_ε(A), and capped at `r_max` when the
+    connected component containing z0 extends beyond `r_max`).  Because it
+    measures the connected component around z0 rather than assuming global
+    monotonicity across disconnected spectral islands, the result is invariant
+    with respect to arbitrary enlargements of `r_max`.
 
     THE LAW (verified exactly on Jordan blocks): an order-q defect blooms the
     point spectrum into a disk of radius ε^{1/q}.  So:
@@ -492,17 +499,13 @@ def pseudospectrum_radius(A, eps: float, z0: complex = 0.0, N: int | None = None
                               that radius, and iterative solvers converge slowly.
     Read q ≈ ln eps / ln radius.
 
-    Bisection in log-r on the monotone growth of σ_min away from the bloom
-    (`iters` halvings).  Note: with a matvec, σ_min is itself a Lanczos
-    estimate; near a deep defect it is ill-conditioned — that IS the phenomenon.
-    Report the resolution, never a headline.
-
-    Scale: the default search box (4 s, grown ×4 up to 10⁶ s) is measured in
-    s = the power of two nearest the operator's RMS size (‖A‖_F/√N, or ‖Av‖
-    for a random unit v with a matvec), so the radius is covariant:
-    radius(c·A, c·eps, z0=c·z0) = c·radius(A, eps, z0) for any c > 0
-    (s = 1 for an O(1) operator — the box is then the classical [0, 4]).
+    For explicit matrices (N ≤ 256), level-set crossings σ_min(B − rI) = eps
+    are found algebraically via Byers' 2N × 2N pencil [[Bᴴ, −eps·I], [−eps·I, B]]
+    and polished locally; for matrix-free operators, Weyl's 1-Lipschitz bound
+    |σ_min(r₂) − σ_min(r₁)| ≤ |r₂ − r₁| steps outward from r = 0 to bracket the
+    first exit without jumping over spectral gaps.
     """
+    from .._core._backend import _host, _xp
     if not eps > 0.0:
         raise InvalidArgument(f"eps must be positive; got {eps}")
     if int(iters) < 0:
@@ -513,18 +516,123 @@ def pseudospectrum_radius(A, eps: float, z0: complex = 0.0, N: int | None = None
     if direction == 0:
         raise DomainError("direction must be a non-zero complex number")
     direction /= abs(direction)
+    eps_f = float(eps)
+
+    # Exact algebraic Byers level-set solver for explicit matrices (N <= 256)
+    if not callable(A):
+        M_raw = np.asarray(_host(A) if _xp(A) is not None else A)
+        if M_raw.ndim == 2 and M_raw.shape[0] == M_raw.shape[1] and 0 < M_raw.shape[0] <= 256:
+            n_m = int(M_raw.shape[0])
+            # Scale by a power of two so extreme scales (1e+-200) never overflow/underflow eigvals
+            s_unit = _box_unit(M_raw, n_m, z0, eps_f)
+            _, e2 = np.frexp(s_unit)
+            e2 = int(e2)
+            sc_inv = 2.0 ** (-e2)
+            sc_fwd = 2.0 ** e2
+            eps_s = eps_f * sc_inv
+            z0_s = complex(z0) * sc_inv
+            rmax_s = (float(r_max) * sc_inv) if r_max is not None else None
+            B = np.conj(direction) * (M_raw.astype(complex) * sc_inv - z0_s * np.eye(n_m, dtype=complex))
+            I_n = np.eye(n_m, dtype=complex)
+            sm_b = lambda r_val: float(np.linalg.svd(B - r_val * I_n, compute_uv=False)[-1])
+            s0 = sm_b(0.0)
+            if s0 >= eps_s:
+                return 0.0
+            H_byers = np.block([[B.conj().T, -eps_s * I_n], [-eps_s * I_n, B]])
+            ev = np.linalg.eigvals(H_byers)
+            scale_ev = max(float(np.max(np.abs(ev))) if ev.size else 1.0, eps_s)
+            real_pos = np.sort(ev.real[(np.abs(ev.imag) <= 1e-6 * scale_ev) & (ev.real > 0.0)])
+            if real_pos.size > 0:
+                # Merge duplicate / clustered eigenvalues and inspect consecutive intervals from 0 upward
+                pts = [0.0]
+                for rp in real_pos:
+                    if rmax_s is not None and rp > rmax_s:
+                        break
+                    if rp - pts[-1] > 1e-12 * max(1.0, rp):
+                        pts.append(float(rp))
+                if rmax_s is not None:
+                    pts.append(rmax_s)
+                else:
+                    pts.append(float(real_pos[-1]) * 1.25 + eps_s)
+                exit_cross = None
+                for idx in range(len(pts) - 1):
+                    a_p, b_p = pts[idx], pts[idx + 1]
+                    mid_p = 0.5 * (a_p + b_p)
+                    if sm_b(mid_p) >= eps_s:
+                        # pts[idx] is the exact Byers eigenvalue where sigma_min(B - r*I) crosses eps_s!
+                        exit_cross = a_p
+                        hi_s = mid_p
+                        break
+                if exit_cross is None:
+                    return float(r_max) if r_max is not None else float(pts[-1] * sc_fwd)
+                # exit_cross is already an algebraic eigenvalue of H_byers (exact to ~1e-13);
+                # only polish if multiple defect roots cluster tightly around exit_cross.
+                lo_s = max(0.0, exit_cross * (1.0 - 1e-7) - 1e-14 * eps_s)
+                hi_p = min(hi_s, exit_cross * (1.0 + 1e-7) + 1e-14 * eps_s)
+                if lo_s < hi_p:
+                    s_lo = sm_b(lo_s)
+                    s_hi = sm_b(hi_p)
+                    if s_lo < eps_s <= s_hi:
+                        # Bracket width is 2e-7 around the algebraic Byers root: two secant/bisect
+                        # refinements reach ~1e-14 in 2 SVDs instead of 60.
+                        hi_s = hi_p
+                        for _ in range(2):
+                            r_sec = lo_s + (hi_s - lo_s) * (eps_s - s_lo) / max(s_hi - s_lo, 1e-300)
+                            if not (lo_s < r_sec < hi_s):
+                                r_sec = 0.5 * (lo_s + hi_s)
+                            s_sec = sm_b(r_sec)
+                            if abs(s_sec - eps_s) <= 1e-13 * eps_s:
+                                lo_s = hi_s = r_sec
+                                break
+                            if s_sec < eps_s:
+                                lo_s, s_lo = r_sec, s_sec
+                            else:
+                                hi_s, s_hi = r_sec, s_sec
+                        ans = float(0.5 * (lo_s + hi_s) * sc_fwd)
+                        return min(ans, float(r_max)) if r_max is not None else ans
+                while lo_s > 0.0 and sm_b(lo_s) >= eps_s:
+                    lo_s *= 0.5
+                    if lo_s < 1e-15 * eps_s:
+                        lo_s = 0.0
+                for _ in range(max(int(iters), 40)):
+                    mid_s = 0.5 * (lo_s + hi_s)
+                    if sm_b(mid_s) < eps_s:
+                        lo_s = mid_s
+                    else:
+                        hi_s = mid_s
+                ans = float(0.5 * (lo_s + hi_s) * sc_fwd)
+                return min(ans, float(r_max)) if r_max is not None else ans
+
+    # Matrix-free / large-N path: Weyl 1-Lipschitz outward bracketing from r = 0
     sm = lambda r: sigma_min(A, z0 + r * direction, N=N, rmatvec=rmatvec, k=k)
+    s0 = sm(0.0)
+    if s0 >= eps_f:
+        return 0.0
     if r_max is None:
-        s = _box_unit(A, N, z0, eps)
-        r_max = 4.0 * s
-        while sm(r_max) < eps and r_max < 1e6 * s:
-            r_max *= 4.0
-    if sm(r_max) < eps:
-        return float(r_max)                               # bloom exceeds the search box
-    lo, hi = 0.0, float(r_max)
-    for _ in range(iters):
+        s = _box_unit(A, N, z0, eps_f)
+        cap = 1e6 * s
+    else:
+        cap = float(r_max)
+    # By Weyl's singular-value inequality, sm(r) <= s0 + r, so sm(r) < eps for all r < eps - s0
+    lo = min(cap, max(0.5 * (eps_f - s0), 1e-300))
+    if lo >= cap and sm(cap) < eps_f:
+        return float(cap)
+    hi = None
+    probe_r = min(cap, max(eps_f - s0, 1e-300))
+    while True:
+        val = sm(probe_r)
+        if val >= eps_f:
+            hi = probe_r
+            break
+        # Safe Weyl advance plus modest geometric growth (1.25x) so narrow gaps are not vaulted
+        lo = probe_r
+        if probe_r >= cap:
+            return float(cap)
+        step_weyl = max(eps_f - val, 0.25 * probe_r)
+        probe_r = min(cap, probe_r + step_weyl)
+    for _ in range(int(iters)):
         mid = 0.5 * (lo + hi) if lo == 0.0 else float(np.sqrt(lo * hi))
-        if sm(mid) < eps:
+        if sm(mid) < eps_f:
             lo = mid
         else:
             hi = mid

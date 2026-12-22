@@ -52,13 +52,18 @@ def _log_cheb_sq(order, x):
 
 def hidden_spike_probability(lengths, closed, N, gamma=SPIKE_GAP, complex_probes=False):
     """Probability that every probe misses an eigenvalue at γ·spread beyond the
-    Ritz hull (see the module docstring).  ``lengths``: Krylov depth of each
-    probe; ``closed``: per probe, True on exact breakdown."""
+    Ritz hull under i.i.d. Gaussian probes independent of the operator.
+    ``lengths``: Krylov depth of each probe; ``closed``: per probe, True on exact
+    breakdown.  Note: breakdown only closes the full ambient space deterministically
+    when ``m >= N``; an early breakdown at ``m < N`` only spans an m-dimensional
+    invariant subspace and misses an orthogonal direction iff the initial probe
+    component fell below ``_BREAKDOWN``."""
     p_all = 1.0
     for m, done in zip(lengths, closed):
-        if done:
+        m_i = int(m)
+        if done or m_i >= int(N):
             return 0.0
-        lt = _log_cheb_sq(int(m) - 1, 1.0 + 2.0 * gamma)
+        lt = _log_cheb_sq(m_i - 1, 1.0 + 2.0 * gamma)
         logw = math.log1p(gamma) - math.log(gamma) - lt
         w = 1.0 if logw >= 0.0 else math.exp(logw)
         x = N * w
@@ -185,9 +190,30 @@ def krylov_certificate(spec, krylov_dim=None, seed=0, extra_matvecs=0):
         lengths, closed, harvest_mv = [kk], [breakdown or kk >= N], 0
     p_miss = hidden_spike_probability(lengths, closed, N, complex_probes=is_c)
     nodes = np.asarray(spec.nodes)
+    weights = np.asarray(spec.weights)
+    mass_ok = bool(weights.size > 0 and abs(float(np.sum(weights)) - 1.0) <= 1e-9)
     spread = float(nodes.max() - nodes.min()) if nodes.size else 0.0
     alert = bool(spread > 0.0 and p_miss > SPIKE_ALPHA)
-    certified = bool(res <= tau_res and orth <= tau_orth and not alert)
+    exact_mom = getattr(spec, "_exact_moments", None)
+    if exact_mom is not None and nodes.size > 0:
+        # Bhatia–Davis / trace envelope check: if all eigenvalues of Hermitian A
+        # truly lie in [a, b], then N*a <= Tr(A) <= N*b and ||A||_F^2 <= (a + b)*Tr(A) - N*a*b.
+        # Deterministically catches any hidden spike orthogonal to every probe (e.g. I + c q q^T).
+        tr1, fro = exact_mom
+        a_lo, b_hi = float(nodes.min()), float(nodes.max())
+        scale_m = max(abs(a_lo), abs(b_hi), fro / math.sqrt(max(N, 1)))
+        if scale_m > 0.0 and math.isfinite(scale_m):
+            # Divide by scale_m first so extreme scales (1e+-200) never underflow or overflow fro^2
+            tr_s = tr1 / scale_m
+            fro_s = fro / scale_m
+            tol_s = 128.0 * eps * math.sqrt(N)
+            a_s = (a_lo / scale_m) - tol_s
+            b_s = (b_hi / scale_m) + tol_s
+            if tr_s < N * a_s or tr_s > N * b_s:
+                alert = True
+            elif fro_s * fro_s > (a_s + b_s) * tr_s - N * a_s * b_s + 4.0 * tol_s * N:
+                alert = True
+    certified = bool(mass_ok and res <= tau_res and orth <= tau_orth and not alert)
     return KrylovCert(krylov_dim=int(k), n_matvecs=int(harvest_mv + used + 1 + int(extra_matvecs)),
                       residual_bound=float(res), orthogonality_loss=float(orth), breakdown=bool(breakdown),
                       hidden_spike_alert=alert, certified=certified)

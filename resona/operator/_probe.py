@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import functools
 import inspect
+import math
 import numbers
 import types
 
 import numpy as np
 
-from .._core._backend import _require_self_adjoint, _snapshot, _xp
+from .._core._backend import _require_self_adjoint, _safe_host_norm, _snapshot, _xp
 from .._core.errors import InvalidArgument
 from ._certificate import krylov_certificate
 from ._cloud import cloud as _cloud
@@ -77,6 +78,32 @@ def _snapshot_callable(f):
     functools.update_wrapper(g, f, assigned=("__module__", "__name__", "__qualname__", "__doc__"), updated=())
     g.__dict__.update(f.__dict__)
     return g
+
+
+def _exact_matrix_moments(A):
+    """Return ``(Re Tr(A), ‖A‖_F)`` for an explicit matrix without moving device
+    matrices to the host (only two Python floats return); ``None`` for callables."""
+    if isinstance(A, np.ndarray) and A.ndim == 2 and A.shape[0] == A.shape[1]:
+        return float(np.trace(A).real), _safe_host_norm(A)
+    xa = _xp(A)
+    if xa is not None and len(getattr(A, "shape", ())) == 2 and A.shape[0] == A.shape[1]:
+        try:
+            diag = xa.mod.diagonal(A)
+            tr1 = float(xa.mod.real(xa.mod.sum(diag))) if xa.iscomplex(diag) else float(xa.mod.sum(diag))
+            fro = float(xa.norm(A))
+            if math.isfinite(tr1) and math.isfinite(fro):
+                return tr1, fro
+        except Exception:
+            return None
+    if hasattr(A, "diagonal") and hasattr(A, "data") and len(getattr(A, "shape", ())) == 2 and A.shape[0] == A.shape[1]:
+        try:
+            tr1 = float(np.sum(np.asarray(A.diagonal()).real))
+            fro = _safe_host_norm(np.asarray(A.data))
+            if math.isfinite(tr1) and math.isfinite(fro):
+                return tr1, fro
+        except Exception:
+            return None
+    return None
 
 
 _UNSET = object()
@@ -150,9 +177,13 @@ def probe(A, n=None, *, hermitian=True, krylov_dim=_UNSET, probes=None, seed=0, 
     unknown = set(options) - _HERM_OPTS
     if unknown:
         raise InvalidArgument(f"unknown options for probe: {sorted(unknown)}")
+    import math
     extra = _require_self_adjoint(A, n)
+    exact_mom = _exact_matrix_moments(A) if certify else None
     s = HermitianSpectrum.of(A, n, k=krylov_dim, probes=probes, seed=seed, **options)
     s._probe_args = (int(krylov_dim), int(seed), extra)
+    if exact_mom is not None:
+        s._exact_moments = exact_mom
     if certify and s.matvec is not None:
         s._krylov_cert = krylov_certificate(s, krylov_dim=krylov_dim, seed=seed, extra_matvecs=extra)
     return s
