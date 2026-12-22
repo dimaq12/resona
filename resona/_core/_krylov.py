@@ -1018,7 +1018,13 @@ def _rayleigh_run(A, sigma, N, iters, v0, seed, tol, symmetric, stacklevel=2, sc
         lam, r_last = theta, res
     if left and u is None:
         u = shifted_solve(lam, v, adjoint=True)
-        if u is not None:
+        if u is None and dense:
+            Us, s_svd, _ = np.linalg.svd(A - lam * I)
+            if s_svd[-1] <= 1e-3 * max(unit, abs(lam), float(s_svd[0])):
+                u = Us[:, -1]
+        if u is None:
+            left_failed = 1.0
+        else:
             AHu = np.array(rmv(u), copy=True)
             u_rel = float(np.linalg.norm(AHu - lam * u)) / max(
                 unit, abs(lam), float(np.linalg.norm(AHu)))

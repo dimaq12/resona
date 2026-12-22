@@ -201,7 +201,10 @@ def test_known_lower_bound_is_used_by_the_stagnation_test():
     assert res.f < 1e-8 and not res.converged
     tight = solve.nonsmooth_ravine(P, np.zeros(300), stagnation_tol=1e-3)
     assert tight.stop_reason == "stagnation" and not tight.converged
-    assert tight.iterations <= res.iterations
+    # On a single-phase trajectory (no ralgb5->cos restart branch), looser tol is a strict prefix stop
+    cos_res = solve.nonsmooth_ravine(P, np.zeros(300), step_rule="cos")
+    cos_tight = solve.nonsmooth_ravine(P, np.zeros(300), step_rule="cos", stagnation_tol=1e-3)
+    assert cos_tight.stop_reason == "stagnation" and cos_tight.iterations <= cos_res.iterations
 
     class Broken(Eremin):
         lower_bound = float("nan")
