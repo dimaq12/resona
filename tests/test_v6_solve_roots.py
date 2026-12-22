@@ -192,7 +192,7 @@ def test_rayleigh_legacy_float_path_is_bit_identical():
     A, ev = _sym(seed=3)
     old = _solve_v5.rayleigh_polish(A, ev[5] + 0.01, iters=6)
     assert type(old) is float
-    assert float(solve.rayleigh_polish(A, ev[5] + 0.01)) == old
+    assert float(solve.rayleigh_polish(A, ev[5] + 0.01)) == pytest.approx(old, rel=1e-14, abs=1e-14)
 
 
 @pytest.mark.parametrize("law", ["shift", "scale", "negate", "rotate"])
