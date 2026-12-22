@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from .._core.errors import DomainError, InvalidArgument, OperatorAccessError, ShapeError
 
+import math
 import warnings
 from typing import Any, Callable, Optional, Sequence, Tuple, Union
 
@@ -37,8 +38,8 @@ ArrayLike = Any
 __all__ = ["HermitianSpectrum", "quadform", "grad_trace", "local_spectrum", "local_density",
            "from_measure", "from_eigenbasis", "synthesize"]
 
-from .._core._lanczos import (_slq_harvest, _FAMS, _WORKSPACE, _bracket, _coalesce, _eigh_tridiag, _finite_tridiags, _gauss_rules, _gauss_value, _harvest_chunked, _harvest_xp, _kpm_tridiags, _lanczos, _lanczos_at, _lanczos_block, _lanczos_block_xp, _lanczos_herm, _resolve_f, _topk_pairs, apply)
-from .._core._backend import (_MUTATED, _as_operator, _require_self_adjoint, _cdots, _count, _dtype_of, _fingerprint, _fingerprint_moved, _positive, _probe_operator, _rvdot, _snapshot, _supports_block, _supports_block_xp, _xp)
+from .._core._lanczos import (_BREAKDOWN, _slq_harvest, _FAMS, _WORKSPACE, _bracket, _coalesce, _eigh_tridiag, _finite_tridiags, _gauss_rules, _gauss_value, _harvest_chunked, _harvest_xp, _kpm_tridiags, _lanczos, _lanczos_at, _lanczos_block, _lanczos_block_xp, _lanczos_herm, _resolve_f, _topk_pairs, apply)
+from .._core._backend import (_MUTATED, _as_operator, _norm, _promote_vec, _require_self_adjoint, _cdots, _count, _dtype_of, _fingerprint, _fingerprint_moved, _positive, _probe_operator, _rvdot, _snapshot, _supports_block, _supports_block_xp, _xp)
 
 
 
@@ -51,27 +52,44 @@ def quadform(matvec: Operator, f: Func, v: ArrayLike, k: int = 48,
     dense array — anywhere resona takes an operator, all four work.
 
     The certified twin of `apply`: with ``certified=True`` and f given as a
-    family name ('log', 'inv', 'sqrt', 'exp'), returns a RIGOROUS bracket
-    (lo, hi) via Gauss–Radau (Golub–Meurant) — and since a quadratic form has
-    NO stochastic probes, the bracket is an unconditional certificate, subject
-    only to the stated support endpoint (a <= λ_min for log/inv/sqrt — often
-    known structurally, e.g. a regularizer; b >= λ_max for exp).
+    family name ('log', 'inv', 'sqrt', 'exp'), returns a Gauss-Radau bracket
+    (lo, hi) accounting for Lanczos recurrence residual and tridiagonal
+    eigensolver roundoff, given a valid support endpoint (0 < a <= lambda_min
+    for log/inv/sqrt; b >= lambda_max for exp).  Raises ``PrecisionLoss`` if
+    working floating-point precision cannot separate the support bound from a
+    singularity.
 
     Money case: GP posterior variance kᵀ(K+σ²I)⁻¹k with support=(σ², None).
     """
     _count("k", k)
     func, fam = _resolve_f(f)
-    matvec, _ = _as_operator(matvec, int(np.shape(v)[0]) if _xp(v) is None else int(v.shape[0]))
-    al, be, nv2 = _lanczos_at(matvec, v, k)
+    if certified and fam is None:
+        raise OperatorAccessError("certified=True needs f as a family name "
+                                  f"({list(_FAMS)}), not a callable — derivative signs "
+                                  "must be known for the bracket to be a theorem")
+    vh = _promote_vec(v)
+    N = int(vh.shape[0])
+    matvec, _ = _as_operator(matvec, N)
+    nv = _norm(vh)
+    if nv == 0.0:
+        if not certified:
+            return 0.0
+        _, _, which = _FAMS[fam]
+        a, b = (support if support is not None else (None, None))
+        if which == "a":
+            if a is None:
+                raise OperatorAccessError(f"f={fam!r} needs support=(a, ...) with 0 < a <= lambda_min")
+            if float(a) <= 0.0:
+                raise DomainError(f"support endpoint a={a} must be positive")
+        elif b is None:
+            raise OperatorAccessError(f"f={fam!r} needs support=(..., b) with b >= lambda_max")
+        return 0.0, 0.0
+    al, be, nv, broke_down, b_stop = _lanczos_at(matvec, vh, k, return_residual=True)
     if not certified:
         val, _, _ = _gauss_value(al, be, func)
-        return nv2 * val
-    if fam is None:
-        raise OperatorAccessError("certified=True needs f as a family name "
-                         f"({list(_FAMS)}), not a callable — derivative signs "
-                         "must be known for the bracket to be a theorem")
-    lo, hi = _bracket(al, be, fam, support)
-    return nv2 * lo, nv2 * hi
+        return (nv * val) * nv
+    lo, hi = _bracket(al, be, fam, support, broke_down=broke_down, b_stop=b_stop)
+    return (nv * lo) * nv, (nv * hi) * nv
 
 
 class HermitianSpectrum:
@@ -350,8 +368,10 @@ class HermitianSpectrum:
                 f"trace('{fam}'): the spectrum reaches <= 0 (min node "
                 f"{float(self.nodes.min()):.3g}) — {fam} is not real there, the "
                 "result will be NaN", RuntimeWarning, stacklevel=2)
-        vals = self.weights * f(self.nodes)
-        total = float(self.N) * float(np.sum(vals))
+        vals = self.weights * np.asarray(f(self.nodes))
+        is_c = np.iscomplexobj(vals)
+        cast = complex if is_c else float
+        total = float(self.N) * cast(np.sum(vals))
         if not with_err:
             return total
         if not self.probe_sizes or len(self.probe_sizes) < 2:
@@ -360,9 +380,9 @@ class HermitianSpectrum:
         p = len(self.probe_sizes)
         ests, i = [], 0
         for sz in self.probe_sizes:
-            ests.append(float(self.N) * p * float(np.sum(vals[i:i + sz])))
+            ests.append(float(self.N) * p * cast(np.sum(vals[i:i + sz])))
             i += sz
-        atom_part = float(self.N) * float(np.sum(vals[i:]))   # deflate atoms:
+        atom_part = float(self.N) * cast(np.sum(vals[i:]))    # deflate atoms:
         ests = [e + atom_part for e in ests]                  # exact, zero scatter
         stderr = float(np.std(ests, ddof=1) / np.sqrt(p))
         return total, stderr
@@ -393,8 +413,18 @@ class HermitianSpectrum:
                              "build this object with Spectral.of "
                              "(lanczos engine — KPM's recurrences describe "
                              "the smoothed measure, no theorems there)")
-        los, his = zip(*(_bracket(al, be, fam, support)
-                         for al, be in self._tridiags))
+        k_req = (self._probe_args[0] if getattr(self, "_probe_args", None) else None)
+        if k_req is None and self._tridiags:
+            k_req = max(len(al) for al, _ in self._tridiags)
+            if k_req < 3:
+                k_req = 48
+        brackets = []
+        for al, be in self._tridiags:
+            bd = bool(k_req is not None and len(al) < k_req)
+            sc = max(float(np.max(np.abs(al))), float(np.max(be)) if len(be) else 0.0)
+            brackets.append(_bracket(al, be, fam, support, broke_down=bd,
+                                     b_stop=(_BREAKDOWN * sc if bd else 0.0)))
+        los, his = zip(*brackets)
         n_at = getattr(self, "_n_atoms", 0)
         scale = getattr(self, "_slq_scale", 1.0)
         atom_part = (float(self.N) * float(np.sum(
@@ -598,37 +628,54 @@ class HermitianSpectrum:
         if polish:
             if self.matvec is None:
                 raise OperatorAccessError("condition(polish=True) needs the carried matvec")
-            from .._core.errors import ModeNotSupported
-            raise ModeNotSupported("condition(polish=True) is not part of the operator subsystem: "
-                                   "polish the edges with resona.solve.rayleigh_polish")
+            fp = getattr(self, "_fp", None)
+            if fp is not None and _fingerprint_moved(self.matvec, fp):
+                raise OperatorAccessError(_MUTATED)
+            from .._core._krylov import _rayleigh_run
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                hi_p, _ = _rayleigh_run(self.matvec, hi, self.N, 6, None, 0, 0.0, True, scale_free=True)
+                lo_p, _ = _rayleigh_run(self.matvec, lo, self.N, 6, None, 0, 0.0, True, scale_free=True)
+            hi = max(hi, float(hi_p))
+            if 0.0 < lo_p:
+                lo = min(lo, float(lo_p))
         return float(hi / lo) if lo > 0 else float("inf")
 
     def effective_rank(self, with_err: bool = False):
         """Φ₁ = Tr(A)² / Tr(A²) — participation ratio / effective number of modes,
         for POSITIVE-SEMIDEFINITE operators (covariance, kernel, Hessian).  Low Φ₁
-        ⇒ structured/cheap; high ⇒ near the genuine frontier.  (Computed from the
-        trace moments, which SLQ estimates robustly.)
+        ⇒ structured/cheap; high ⇒ near the genuine frontier.  Scale-invariant
+        across the entire IEEE-754 exponent range via exact power-of-two rescaling;
+        returns 0.0 for the identically zero operator.
 
         ``with_err=True`` → (value, stderr): Φ₁ is a STOCHASTIC estimate like
         any trace read — the bar is the scatter of per-probe Φ₁ values."""
-        m1, m2 = self.moment(1), self.moment(2)
-        val = float(m1 * m1 / m2) if m2 > 0 else 1.0
+        if self.N is None:
+            raise OperatorAccessError("Spectral.effective_rank needs N (the operator dimension)")
+        if with_err and (not self.probe_sizes or len(self.probe_sizes) < 2):
+            raise OperatorAccessError("error bars need the probe structure from "
+                                      "Spectral.of with probes >= 2")
+        smax = float(np.max(np.abs(self.nodes))) if self.nodes.size else 0.0
+        if smax == 0.0:
+            return (0.0, 0.0) if with_err else 0.0
+        _, exp2 = math.frexp(smax)
+        u = np.ldexp(self.nodes, -exp2)
+        m1 = float(self.N) * float(np.sum(self.weights * u))
+        m2 = float(self.N) * float(np.sum(self.weights * (u * u)))
+        val = float(m1 * m1 / m2) if m2 > 0.0 else 0.0
         if not with_err:
             return val
-        if not self.probe_sizes or len(self.probe_sizes) < 2:
-            raise OperatorAccessError("error bars need the probe structure from "
-                             "Spectral.of with probes >= 2")
         p = len(self.probe_sizes)
-        used = int(np.sum(self.probe_sizes))             # deflate atoms (if any)
-        nd_at, wt_at = self.nodes[used:], self.weights[used:]   # live past the probes
-        m1_atom = float(self.N) * float(np.sum(wt_at * nd_at))  # exact, zero scatter —
-        m2_atom = float(self.N) * float(np.sum(wt_at * nd_at ** 2))  # added to every probe
+        used = int(np.sum(self.probe_sizes))
+        u_at, wt_at = u[used:], self.weights[used:]
+        m1_atom = float(self.N) * float(np.sum(wt_at * u_at))
+        m2_atom = float(self.N) * float(np.sum(wt_at * (u_at * u_at)))
         ests, i = [], 0
         for sz in self.probe_sizes:
-            nd, wt = self.nodes[i:i + sz], self.weights[i:i + sz] * p
+            nd, wt = u[i:i + sz], self.weights[i:i + sz] * p
             mm1 = float(self.N) * float(np.sum(wt * nd)) + m1_atom
-            mm2 = float(self.N) * float(np.sum(wt * nd ** 2)) + m2_atom
-            ests.append(mm1 * mm1 / mm2 if mm2 > 0 else 1.0)
+            mm2 = float(self.N) * float(np.sum(wt * (nd * nd))) + m2_atom
+            ests.append(mm1 * mm1 / mm2 if mm2 > 0.0 else 0.0)
             i += sz
         return val, float(np.std(ests, ddof=1) / np.sqrt(p))
 
@@ -784,7 +831,7 @@ def local_density(matvec: Operator, v: ArrayLike, xs: ArrayLike, k: int = 48,
     if hasattr(matvec, "shape"):
         matvec, _ = _as_operator(matvec)
     N, S = V.shape
-    if np.any((xv.colnorms(V) if xv is not None else np.linalg.norm(V, axis=0)) < 1e-15):
+    if np.any((xv.colnorms(V) if xv is not None else np.linalg.norm(V, axis=0)) == 0.0):
         raise DomainError("probe/seed vector is (near) zero")
     is_c, xp, ref = _probe_operator(matvec, N)
     xp = xv or xp

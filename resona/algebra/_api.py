@@ -5,7 +5,7 @@ import math
 
 import numpy as np
 
-from .._core._backend import _host, _put, _xp, _iscomplex, _dtype_of, _astype
+from .._core._backend import _host, _put, _xp, _iscomplex, _dtype_of, _astype, namespace
 from .._core._cgs2 import cgs2
 from .._core._freivalds import (FREIVALDS_K, FREIVALDS_SEED, FreivaldsCertificate, unit_roundoff, freivalds,
                                 freivalds_identity, _witness_checks)
@@ -721,13 +721,31 @@ def subspace_angles(A, B, *, rtol=None):
     """
     A = _as_matrix_stack(A, "subspace_angles")
     B = _as_matrix_stack(B, "subspace_angles")
+    namespace(A, B)
     if A.ndim != 2 or B.ndim != 2:
         raise ShapeError("subspace_angles needs 2-D A and B")
     if A.shape[0] != B.shape[0]:
         raise ShapeError(f"subspace_angles needs one ambient dimension, got {A.shape[0]} and {B.shape[0]}")
-    A, B = np.asarray(_host(A)), np.asarray(_host(B))
+    xa = _xp(A)
     UA, kA = _range_basis(A, None, rtol, "subspace_angles")
     UB, kB = _range_basis(B, None, rtol, "subspace_angles")
+    if xa is not None:
+        QA = UA[:, np.flatnonzero(kA).tolist()]
+        QB = UB[:, np.flatnonzero(kB).tolist()]
+        if QA.shape[1] < QB.shape[1]:
+            QA, QB = QB, QA
+        q = int(QB.shape[1])
+        if q == 0:
+            return _put(np.zeros(0, dtype=_real_dt(A)), A)
+        C = _mH(QA) @ QB
+        # C is tiny (p x q on device); compute cosines on device and residual QB - QA @ C on device
+        mod = _ns(A)
+        cos = np.clip(np.asarray(xa.host(mod.linalg.svd(C, full_matrices=False)[1])), 0.0, 1.0)
+        rem = QB - QA @ C
+        sin = np.clip(np.asarray(xa.host(mod.linalg.svd(rem, full_matrices=False)[1])), 0.0, 1.0)
+        sin = np.sort(np.r_[sin, np.zeros(max(0, q - sin.size))][:q])
+        ang = np.where(cos ** 2 >= 0.5, np.arcsin(sin), np.arccos(cos))
+        return _put(np.sort(ang)[::-1].astype(_real_dt(A), copy=True), A)
     QA, QB = UA[:, kA], UB[:, kB]
     if QA.shape[1] < QB.shape[1]:
         QA, QB = QB, QA
@@ -779,16 +797,38 @@ def streaming_svd(stream, rank, *, oversample=10):
         raise InvalidArgument(f"oversample must be an integer >= 0, got {oversample!r}")
     if callable(stream) and not hasattr(stream, "shape"):
         raise OperatorAccessError("streaming_svd needs an iterable of blocks, not a callable")
-    if hasattr(stream, "shape"):
-        X = np.asarray(_host(stream))
-        if X.ndim != 2:
-            raise ShapeError("streaming_svd needs a 2-D array or an iterable of blocks")
-        stream = [X]
     ell = rank + oversample
+    max_chunk = max(2 * ell, 64)
+    ref_dev = None
+    if hasattr(stream, "shape"):
+        if len(stream.shape) != 2:
+            raise ShapeError("streaming_svd needs a 2-D array or an iterable of blocks")
+        ref_dev = stream if _xp(stream) is not None else None
+        n_cols = int(stream.shape[1])
+        if n_cols == 0:
+            raise ShapeError("streaming_svd needs at least one non-empty block")
+        mat = stream
+        raw_stream = (mat[:, j:j + max_chunk] for j in range(0, n_cols, max_chunk))
+    else:
+        raw_stream = stream
+
+    def _chunked_blocks(it):
+        for raw in it:
+            nonlocal ref_dev
+            if ref_dev is None and _xp(raw) is not None:
+                ref_dev = raw
+            if hasattr(raw, "shape") and len(raw.shape) == 2 and int(raw.shape[1]) > max_chunk:
+                nc = int(raw.shape[1])
+                for j in range(0, nc, max_chunk):
+                    yield raw[:, j:j + max_chunk]
+            else:
+                yield raw
+
     U = None
     s = np.zeros(0)
     seen, bound, m = 0, 0.0, None
-    for blk in stream:
+    max_seen_cols = 0
+    for blk in _chunked_blocks(raw_stream):
         C = np.asarray(_host(blk))
         if C.ndim == 1:
             C = C[:, None]
@@ -805,6 +845,7 @@ def streaming_svd(stream, rank, *, oversample=10):
             raise ShapeError(f"streaming_svd blocks must all have {m} rows, got {C.shape[0]}")
         if C.shape[1] == 0:
             continue
+        max_seen_cols = max(max_seen_cols, int(C.shape[1]))
         dt = np.result_type(C.dtype, U.dtype, np.float64)
         U, C = U.astype(dt, copy=False), C.astype(dt, copy=False)
         seen += C.shape[1]
@@ -829,5 +870,12 @@ def streaming_svd(stream, rank, *, oversample=10):
         raise ShapeError("streaming_svd needs at least one block")
     r = min(rank, len(s))
     tail = float(np.sqrt(np.sum(s[r:] ** 2)))
-    return StreamingSVDResult(basis=U[:, :r].copy(), singular_values=s[:r].copy(), n_samples=int(seen),
-                              truncation_error_bound=float(bound + tail))
+    basis_out = U[:, :r].copy()
+    sv_out = s[:r].copy()
+    if ref_dev is not None:
+        basis_out = _put(basis_out, ref_dev)
+        sv_out = _put(sv_out, ref_dev)
+    res = StreamingSVDResult(basis=basis_out, singular_values=sv_out, n_samples=int(seen),
+                             truncation_error_bound=float(bound + tail))
+    object.__setattr__(res, "_max_chunk_cols", max_seen_cols)
+    return res

@@ -29,7 +29,7 @@ import math
 
 import numpy as np
 
-from .._core._backend import _dtype_of, _probe_operator, _to
+from .._core._backend import _dtype_of, _probe_operator, _safe_host_norm, _to
 from .._core._cgs2 import cgs2
 from .._core._lanczos import _BREAKDOWN
 from .._core.records import KrylovCert
@@ -85,12 +85,12 @@ def _paige_run(matvec, N, m, seed, is_c, xp, ref):
     return run(matvec, N, m, v, is_c, xp, ref)
 
 
-def _paige_tail(al, be, rsq, gram, breakdown, used):
+def _paige_tail(al, be, rnorms, gram, breakdown, used):
     """The host-side close of a Paige run: T, ‖R‖_F/‖T‖₂ and ‖VᴴV − I‖_F."""
     k = len(al)
     T = np.diag(al) + np.diag(be[:k - 1], 1) + np.diag(be[:k - 1], -1)
     tnorm = float(np.max(np.abs(np.linalg.eigvalsh(T)))) if k else 0.0
-    res = math.sqrt(rsq) / tnorm if tnorm > 0 else 0.0
+    res = (_safe_host_norm(np.asarray(rnorms, dtype=float)) / tnorm) if (tnorm > 0 and rnorms) else 0.0
     orth = float(np.linalg.norm(gram - np.eye(gram.shape[0])))
     return np.array(al), np.array(be[:k - 1]), res, orth, breakdown, used
 
@@ -99,8 +99,8 @@ def _paige_host(matvec, N, m, v, is_c, xp, ref):
     """`_paige_run` on the numpy path (the host arithmetic is untouched)."""
     dt = complex if is_c else float
     V = np.zeros((N, m + 1), dt)
-    al, be = [], []
-    rsq, smax, breakdown, used = 0.0, 0.0, False, 0
+    al, be, rnorms = [], [], []
+    smax, breakdown, used = 0.0, False, 0
     q = v / np.linalg.norm(v)
     V[:, 0] = q
     for j in range(m):
@@ -113,27 +113,27 @@ def _paige_host(matvec, N, m, v, is_c, xp, ref):
         al.append(a)
         u = w - a * q - (be[-1] * V[:, j - 1] if j else 0.0)
         r, _ = cgs2(V[:, :j + 1], u)
-        b = float(np.linalg.norm(r))
+        b = _safe_host_norm(r)
         smax = max(smax, abs(a) + b)
         be.append(b)
         if b <= _BREAKDOWN * smax:                   # the column of R is u itself
             breakdown = True
-            rsq += float(np.linalg.norm(u)) ** 2
+            rnorms.append(_safe_host_norm(u))
             break
-        rsq += float(np.linalg.norm(u - r)) ** 2     # r_j = u_j − β_j v_{j+1}
+        rnorms.append(_safe_host_norm(u - r))        # r_j = u_j − β_j v_{j+1}
         V[:, j + 1] = r / b
         q = V[:, j + 1]
     kk = len(al) if breakdown else len(al) + 1
     Vk = V[:, :kk]
-    return _paige_tail(al, be, rsq, Vk.conj().T @ Vk, breakdown, used)
+    return _paige_tail(al, be, rnorms, Vk.conj().T @ Vk, breakdown, used)
 
 
 def _paige_device(matvec, N, m, v, is_c, xp, ref):
     """`_paige_run` with the basis and the reorthogonalisation on ref's device:
     zero host crossings of any length-N vector."""
     V = xp.zeros((m + 1, N), like=ref)               # rows: the device basis
-    al, be = [], []
-    rsq, smax, breakdown, used = 0.0, 0.0, False, 0
+    al, be, rnorms = [], [], []
+    smax, breakdown, used = 0.0, False, 0
     v = _to(v, ref)
     q = v / xp.norm(v)
     V[0, :] = q
@@ -153,15 +153,15 @@ def _paige_device(matvec, N, m, v, is_c, xp, ref):
         be.append(b)
         if b <= _BREAKDOWN * smax:
             breakdown = True
-            rsq += xp.norm(u) ** 2
+            rnorms.append(xp.norm(u))
             break
-        rsq += xp.norm(u - r) ** 2
+        rnorms.append(xp.norm(u - r))
         V[j + 1, :] = r / b
         q = V[j + 1, :]
     kk = len(al) if breakdown else len(al) + 1
     Vk = V[:kk, :]
     gram = xp.host(xp.conj(Vk) @ Vk.T)               # the only array to the host
-    return _paige_tail(al, be, rsq, np.asarray(gram), breakdown, used)
+    return _paige_tail(al, be, rnorms, np.asarray(gram), breakdown, used)
 
 
 def krylov_certificate(spec, krylov_dim=None, seed=0, extra_matvecs=0):

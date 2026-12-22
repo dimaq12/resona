@@ -344,23 +344,80 @@ def _window(lmax, beta, L):
     return math.log(lmax) - L / beta, math.log(lmax) + L / (1.0 - beta)
 
 
-def _quadrature(shift_apply, beta, v, y0, y1, h):
+_Y_SAFE = 650.0
+
+
+def _quadrature(shift_apply, beta, v, y0, y1, h, *, Av_lazy=None):
     """(value, nodes, solve defect): the sinc rule and the weighted sum of the true
     residuals of shifted solves that stopped short.  For an accretive normal A,
-    ‖A (t + A)⁻¹‖ ≤ 1, so the defect bounds the error those solves add."""
-    ys = np.arange(y0, y1 + 0.5 * h, h)
+    ‖A (t + A)⁻¹‖ ≤ 1, so the defect bounds the error those solves add.
+
+    When β approaches 1 or 0 so that y1 > 650 or y0 < −650 would overflow / underflow
+    ``exp(y)`` in IEEE-754 float64, the lattice nodes past ±650 are summed in closed
+    form as finite geometric series on the exact sinc grid (where e^{−y}‖A‖ ≪ ε gives
+    e^{βy} A(e^y I + A)⁻¹v = e^{−(1−β)y} Av on the upper tail, and t = e^{−650} pins
+    A(t I + A)⁻¹v on the lower tail), keeping O(1) solves and avoiding overflow.
+    """
+    n_total = max(1, int(math.floor((y1 + 0.5 * h - y0) / h)) + 1)
     acc = None
     defect = 0.0
     box = getattr(shift_apply, "residual", None)
-    for y in ys:
-        wy = math.exp(beta * float(y))
-        term = wy * shift_apply(math.exp(float(y)), v)
-        if box is not None:
-            defect += wy * box[0]
-            box[0] = 0.0
-        acc = term if acc is None else acc + term
+
+    # Lower underflow tail: y_k = y0 + k*h < -_Y_SAFE
+    k_lo = 0
+    if y0 < -_Y_SAFE:
+        k_lo = min(n_total, int(math.floor((-_Y_SAFE - y0) / h)) + 1)
+        if k_lo > 0:
+            y_last_lo = y0 + (k_lo - 1) * h
+            # Sum_{j=0}^{k_lo-1} exp(beta * (y_last_lo - j*h))
+            denom_lo = -math.expm1(-beta * h)
+            g_lo = (math.exp(beta * y_last_lo) * (-math.expm1(-beta * k_lo * h)) / denom_lo
+                    if denom_lo > 0.0 else float(k_lo) * math.exp(beta * y_last_lo))
+            v_lo = shift_apply(math.exp(-_Y_SAFE), v)
+            if box is not None:
+                defect += g_lo * box[0]
+                box[0] = 0.0
+            acc = g_lo * v_lo
+
+    # Upper overflow tail: y_k = y0 + k*h > _Y_SAFE
+    k_hi = n_total
+    if y0 + (n_total - 1) * h > _Y_SAFE:
+        k_hi = max(k_lo, int(math.floor((_Y_SAFE - y0) / h)) + 1)
+
+    # Interior sinc nodes: exact original loop when [y0, y1] lies inside [-650, 650]
+    if k_lo == 0 and k_hi == n_total:
+        ys = np.arange(y0, y1 + 0.5 * h, h)
+        for y in ys:
+            wy = math.exp(beta * float(y))
+            term = wy * shift_apply(math.exp(float(y)), v)
+            if box is not None:
+                defect += wy * box[0]
+                box[0] = 0.0
+            acc = term if acc is None else acc + term
+        n_eval = len(ys)
+    else:
+        for k in range(k_lo, k_hi):
+            yf = y0 + k * h
+            wy = math.exp(beta * yf)
+            term = wy * shift_apply(math.exp(yf), v)
+            if box is not None:
+                defect += wy * box[0]
+                box[0] = 0.0
+            acc = term if acc is None else acc + term
+        if k_hi < n_total:
+            n_up = n_total - k_hi
+            y_first_hi = y0 + k_hi * h
+            om = 1.0 - beta
+            denom_hi = -math.expm1(-om * h)
+            g_hi = (math.exp(-om * y_first_hi) * (-math.expm1(-om * n_up * h)) / denom_hi
+                    if denom_hi > 0.0 else float(n_up) * math.exp(-om * y_first_hi))
+            Av = Av_lazy()
+            term_hi = g_hi * Av
+            acc = term_hi if acc is None else acc + term_hi
+        n_eval = (k_hi - k_lo) + (1 if k_lo > 0 else 0)
+
     c = (math.sin(math.pi * beta) / math.pi) * h
-    return c * acc, len(ys), c * defect
+    return c * acc, n_eval, c * defect
 
 
 def _mode_shift(lam, beta, tau):
@@ -483,7 +540,20 @@ def fractional_power(A, exponent, v, *, n_nodes=None, rtol=None, certify=True):
                                      accept=None if not certify else bool(est <= rtol),
                                      shift_solves=sum(c.shift_solves for c in cols),
                                      n_nodes_fine=c0.n_nodes_fine, rtol=rtol, lambda_max=c0.lambda_max)
-    Q1, m1, d1 = _quadrature(shift_apply, beta, vh, y0, y1, h)
+    av_cache = []
+
+    def _get_av():
+        if not av_cache:
+            if isinstance(A, np.ndarray) or (xa is not None and not hasattr(A, "matvec")
+                                             and len(getattr(A, "shape", ())) == 2):
+                av_cache.append(A @ vh)
+            elif hasattr(A, "matvec"):
+                av_cache.append(A.matvec(vh))
+            else:
+                av_cache.append(A(vh))
+        return av_cache[0]
+
+    Q1, m1, d1 = _quadrature(shift_apply, beta, vh, y0, y1, h, Av_lazy=_get_av)
     if not certify:
         n1 = _norm(Q1)
         if d1 > rtol * n1:
@@ -494,7 +564,7 @@ def fractional_power(A, exponent, v, *, n_nodes=None, rtol=None, certify=True):
                                      estimate=None, accept=None, shift_solves=m1, rtol=rtol,
                                      lambda_max=lmax)
     Q2, m2, d2 = _quadrature(shift_apply, beta, vh, y0 - _WIDEN / beta, y1 + _WIDEN / (1.0 - beta),
-                             0.5 * h)
+                             0.5 * h, Av_lazy=_get_av)
     n2 = _norm(Q2)
     eps_w = float(np.finfo(np.result_type(_dtype_of(vh), np.float32)).eps)
     if dense and xa is None:

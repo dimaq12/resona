@@ -46,6 +46,34 @@ class FreivaldsCertificate:
     def __bool__(self):
         return bool(self.accept)
 
+    @property
+    def certified(self) -> bool:
+        return bool(self.accept)
+
+    @property
+    def kind(self) -> str:
+        return "randomized_freivalds_witness"
+
+    @property
+    def assumptions(self):
+        return ("independent_gaussian_probes",)
+
+    @property
+    def error_bound(self):
+        return None
+
+    @property
+    def failure_probability(self) -> float:
+        return float(2.0 ** (-max(int(self.k), 0)))
+
+    @property
+    def roundoff_accounted(self) -> bool:
+        return True
+
+    @property
+    def scope(self) -> str:
+        return "factorization_identity_psd_and_orthogonality"
+
 
 def unit_roundoff(*arrays) -> float:
     """Unit roundoff u = eps/2 of the working precision of ``arrays``.

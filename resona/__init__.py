@@ -29,7 +29,7 @@ from . import _legacy
 
 _legacy.install()
 
-__version__ = "6.0.1"
+__version__ = "6.0.2"
 __all__ = ["probe", "apply", "quadform", "ResonaError", "operator", "free", "rmt", "algebra",
            "dynamics", "defect", "solve"]
 

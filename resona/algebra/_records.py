@@ -31,6 +31,14 @@ class PolarResult:
     spectral_scale: float
     certificate: Optional[Any] = None
 
+    @property
+    def value(self):
+        return self.factor
+
+    @property
+    def converged(self) -> bool:
+        return True if self.certificate is None else bool(self.certificate.accept)
+
 
 @dataclass(frozen=True)
 class JointDiagResult:
@@ -52,6 +60,10 @@ class JointDiagResult:
     def __iter__(self):
         return iter((self.basis, self.diagonals))
 
+    @property
+    def value(self):
+        return self.basis
+
 
 @dataclass(frozen=True)
 class ProcrustesResult:
@@ -65,6 +77,10 @@ class ProcrustesResult:
     rotation: Any
     scale: Any
     residual: Any
+
+    @property
+    def value(self):
+        return self.rotation
 
 
 @dataclass(frozen=True)
@@ -82,3 +98,11 @@ class StreamingSVDResult:
     singular_values: Any
     n_samples: int
     truncation_error_bound: float
+
+    @property
+    def value(self):
+        return self.basis
+
+    @property
+    def error_estimate(self) -> float:
+        return float(self.truncation_error_bound)

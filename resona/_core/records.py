@@ -18,7 +18,41 @@ import numpy as np
 
 from ._backend import _xp
 
-__all__ = ["Spectrum", "MPDecomposition", "KrylovCert"]
+__all__ = ["Spectrum", "MPDecomposition", "KrylovCert", "CertificateSpec"]
+
+
+@dataclass(frozen=True)
+class CertificateSpec:
+    """Uniform epistemic descriptor exposed on ``result.certificate`` across subsystems.
+
+    ``kind``                mechanism family ('a_posteriori_lanczos_audit',
+                            'randomized_freivalds_witness',
+                            'deterministic_chebyshev_truncation',
+                            'two_grid_quadrature_refinement',
+                            'richardson_order_consistency')
+    ``accept``              overall boolean verdict (also exposed as ``certified``)
+    ``assumptions``         explicit mathematical hypotheses required by the bound
+    ``error_bound``         quantitative error estimate / bound (or None for identity tests)
+    ``failure_probability`` upper bound on false-accept probability (0.0 for deterministic,
+                            None for heuristic grid agreement)
+    ``roundoff_accounted``  whether working-precision roundoff enters the bound
+    ``scope``               what quantity or relation is checked
+    """
+
+    kind: str
+    accept: Optional[bool]
+    assumptions: Tuple[str, ...]
+    error_bound: Optional[float]
+    failure_probability: Optional[float]
+    roundoff_accounted: bool
+    scope: str
+
+    def __bool__(self) -> bool:
+        return bool(self.accept)
+
+    @property
+    def certified(self) -> Optional[bool]:
+        return self.accept
 
 
 def _frozen(a, dtype=None):
@@ -155,3 +189,34 @@ class KrylovCert:
     breakdown: bool = False
     hidden_spike_alert: bool = False
     certified: bool = False
+
+    def __bool__(self) -> bool:
+        return bool(self.certified)
+
+    @property
+    def accept(self) -> bool:
+        return bool(self.certified)
+
+    @property
+    def kind(self) -> str:
+        return "a_posteriori_lanczos_audit"
+
+    @property
+    def assumptions(self) -> Tuple[str, ...]:
+        return ("linear_self_adjoint_matvec", "gaussian_random_probes")
+
+    @property
+    def error_bound(self) -> float:
+        return float(self.residual_bound)
+
+    @property
+    def failure_probability(self) -> float:
+        return 0.0 if self.breakdown else 1e-3
+
+    @property
+    def roundoff_accounted(self) -> bool:
+        return True
+
+    @property
+    def scope(self) -> str:
+        return "lanczos_recurrence_and_edge_visibility"

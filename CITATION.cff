@@ -10,8 +10,8 @@ abstract: >-
   depends only on NumPy, and keeps CuPy, PyTorch and array-API inputs on their
   device.
 type: software
-version: "6.0.0"
-date-released: "2026-12-06"
+version: "6.0.2"
+date-released: "2026-12-22"
 authors:
   - family-names: Sierikov
     given-names: Dmitry

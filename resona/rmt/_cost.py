@@ -390,7 +390,7 @@ def mp_shrink(X, mode: str = "optshrink", center: bool = False, sigma: float | N
     only the d singular values of each matrix go to the host for σ̂ and η, and
     the d weights return — the matrix itself never leaves its device.
     """
-    from .._core._backend import _asarray, _host, _put, _xp
+    from .._core._backend import _asarray, _dtype_of, _host, _put, _xp
     if mode not in _SHRINK_MODES:
         raise InvalidArgument(f"mp_shrink mode must be one of {_SHRINK_MODES}, got {mode!r}")
     if sigma is not None:
@@ -433,7 +433,8 @@ def mp_shrink(X, mode: str = "optshrink", center: bool = False, sigma: float | N
     eps = _real_eps(s.dtype)
     flat = sh.reshape(-1, sh.shape[-1])
     eta = np.stack([_shrink_values(v, m, n, mode, sigma, eps) for v in flat]).reshape(sh.shape)
-    eta = eta.astype(s.dtype) if xp is None else _put(eta, s)   # dtype follows s
+    eta = eta.astype(_dtype_of(s), copy=False)
+    eta = eta if xp is None else _put(eta, s)   # dtype follows s
     out = (U * eta[..., None, :]) @ Vh
     if mean is not None:
         out = out + mean

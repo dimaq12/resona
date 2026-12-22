@@ -18,10 +18,10 @@ from __future__ import annotations
 
 import numpy as np
 
-from .errors import DomainError, InvalidArgument, NonFiniteInput
+from .errors import DomainError, InvalidArgument, NonFiniteInput, OperatorAccessError, ShapeError
 
 __all__ = ["brentq", "linear_sum_assignment", "minres", "gmres", "block_cg",
-           "eigsh", "eigs_shift_invert", "hessenberg"]
+           "eigsh", "eigs_shift_invert", "hessenberg", "_rayleigh_run"]
 
 
 def brentq(f, a: float, b: float, xtol: float = 2e-12, rtol: float = 4 * np.finfo(float).eps,
@@ -650,3 +650,234 @@ def hessenberg(M):
         H[:, j + 1:] -= 2.0 * np.outer(H[:, j + 1:] @ v, v.conj())
         H[j + 2:, j] = 0
     return H
+
+
+def _check_hermitian_polish(A, mv, N, dense):
+    """Verify the symmetric=True declaration of Rayleigh polishing."""
+    from ._backend import _host, _probe_operator, _put
+    if dense:
+        normA = float(np.linalg.norm(A))
+        ok = np.allclose(A, A.conj().T, atol=1e-10 * normA)
+    else:
+        k = np.arange(N)
+        u = np.cos(0.7 * k) + 0.1
+        w = np.sin(0.3 * k) - 0.2
+        _, xp, ref = _probe_operator(mv, N)
+        if xp is not None:
+            ud, wd = _put(u, xp.mod.real(ref)), _put(w, xp.mod.real(ref))
+        else:
+            ud, wd = u.copy(), w.copy()
+        Au = np.asarray(_host(mv(ud)))
+        Aw = np.asarray(_host(mv(wd)))
+        lhs, rhs = np.vdot(Au, w), np.vdot(u, Aw)
+        scale = (np.linalg.norm(Au) * np.linalg.norm(w)
+                 + np.linalg.norm(u) * np.linalg.norm(Aw))
+        ok = abs(lhs - rhs) <= 1e-9 * scale + 1e-300
+    if not ok:
+        raise DomainError("rayleigh_polish(symmetric=True) got a non-Hermitian "
+                          "operator; pass symmetric=False or use resona.operator.probe(..., hermitian=False)")
+
+
+def _rayleigh_run(A, sigma, N, iters, v0, seed, tol, symmetric, stacklevel=2, scale_free=False):
+    """Shared Rayleigh-quotient / shifted-inverse-iteration kernel (solve & operator.condition)."""
+    import warnings
+    if int(iters) != iters or iters < 0:
+        raise InvalidArgument(f"rayleigh_polish needs an integer iters >= 0, got {iters!r}")
+    if not tol >= 0:
+        raise InvalidArgument(f"rayleigh_polish needs tol >= 0, got {tol!r}")
+    iters = int(iters)
+    dense = not callable(A)
+    rmv = None
+    if dense:
+        A = np.asarray(A)
+        A = A.astype(complex if np.iscomplexobj(A) else float, copy=False)
+        if A.ndim != 2 or A.shape[0] != A.shape[1]:
+            raise ShapeError(f"rayleigh_polish needs a square matrix, got shape {A.shape}")
+        N = A.shape[0]
+        mv = lambda x: A @ x
+        if not symmetric:
+            AH = A.conj().T
+            rmv = lambda x: AH @ x
+    else:
+        if N is None:
+            raise OperatorAccessError("rayleigh_polish(matvec, ...) needs N")
+        mv = A
+        if not symmetric:
+            rmv = getattr(A, "rmatvec", None)
+            if not callable(rmv):
+                rmv = getattr(A, "H", None)
+                rmv = rmv if callable(rmv) else None
+    rng = np.random.default_rng(seed)
+    if v0 is not None:
+        v0 = np.asarray(v0)
+        v = v0.astype(complex if np.iscomplexobj(v0) else float)
+    else:
+        v = rng.standard_normal(N)
+    v = v / np.linalg.norm(v)
+    sigma = float(sigma)
+    I = np.eye(N) if dense else None
+    state = dict(checked=not symmetric)
+    stats = dict(solves=0, scale=0.0)
+
+    def shifted_solve(shift, x, adjoint=False):
+        stats["solves"] += 1
+        if dense:
+            M = (AH if adjoint else A).copy()
+            M.flat[::N + 1] -= np.conj(shift) if adjoint else shift
+            try:
+                y = np.linalg.solve(M, x)
+            except np.linalg.LinAlgError:
+                return None
+        else:
+            f = rmv if adjoint else mv
+            sh = np.conj(shift) if adjoint else shift
+            op = lambda z: f(z) - sh * z
+            if symmetric:
+                y, info = minres(op, x, rtol=1e-12, maxiter=4 * N)
+            else:
+                y, info = gmres(op, x, rtol=1e-12, maxiter=4 * N)
+            if info < 0:
+                return None
+        y = np.asarray(y)
+        ny = float(np.linalg.norm(y))
+        if not (np.isfinite(ny) and ny > 0.0):
+            return None
+        return y / ny
+
+    def quotient(x, Ax, u):
+        lam1 = float(np.real(np.vdot(x, Ax))) if (
+            np.iscomplexobj(x) or np.iscomplexobj(Ax)) else float(x @ Ax)
+        if u is not None:
+            c = np.vdot(u, x)
+            if abs(c) > 1e-6:
+                return float(np.real(np.vdot(u, Ax) / c))
+        return lam1
+
+    def span_bound(Vs, AVs):
+        Vm, AVm = np.column_stack(Vs), np.column_stack(AVs)
+        Rm = AVm - sigma * Vm
+        lg, Wg = np.linalg.eigh(Vm.conj().T @ Vm)
+        keep = lg > 1e-14 * lg[-1]
+        Wk = Wg[:, keep] / np.sqrt(lg[keep])
+        _, Wb = np.linalg.eigh(Wk.conj().T @ (Rm.conj().T @ Rm) @ Wk)
+        coeff = Wk @ Wb[:, 0]
+        w = Vm @ coeff
+        nw = float(np.linalg.norm(w))
+        bound = float(np.linalg.norm(Rm @ coeff)) / nw + 1e-14 * float(
+            np.linalg.norm(AVm) * np.linalg.norm(coeff)) / nw
+        return bound, w / nw
+
+    def farther_than_certified(lam, bound):
+        return abs(lam - sigma) > bound + 1e-3 * bound + 1e-13 * max(unit, abs(lam), abs(sigma))
+
+    def escapes_certificate(lam):
+        if Vs is None or len(Vs) < 2:
+            return False
+        bound, _ = span_bound(Vs, AVs)
+        return farther_than_certified(lam, bound)
+
+    n_anchor = 2 if iters >= 4 else 1
+    left = rmv is not None and iters >= 2
+    left_failed = None
+    lam = sigma
+    switched = False
+    r_last = None
+    anchored = 0
+    u = None
+    r_fixed = rho_prev = None
+    in_basin = False
+    Av = np.array(mv(v), copy=True)
+    stats["scale"] = max(stats["scale"], float(np.linalg.norm(Av)))
+    unit = max(abs(sigma), stats["scale"], 1e-300) if scale_free else 1.0
+    Vs, AVs = ([v], [Av]) if symmetric else (None, None)
+    for _ in range(iters - 1 if left else iters):
+        if np.linalg.norm(Av - lam * v) <= 1e-14 * max(unit, abs(lam)):
+            break
+        if not state["checked"]:
+            _check_hermitian_polish(A, mv, N, dense)
+            state["checked"] = True
+        if not switched and anchored >= n_anchor and (
+                symmetric or anchored >= max(iters // 2, n_anchor) or in_basin):
+            switched = not escapes_certificate(lam)
+        shift = lam if switched else sigma
+        anchored += not switched
+        vn = shifted_solve(shift, v)
+        if vn is None:
+            if dense:
+                Us, _, Vh = np.linalg.svd(A - shift * I)
+                v = Vh[-1].conj()
+                u = Us[:, -1] if rmv is not None else None
+                lam = float(np.real(shift))
+                Av = np.array(mv(v), copy=True)
+            break
+        Avn = np.array(mv(vn), copy=True)
+        stats["scale"] = max(stats["scale"], float(np.linalg.norm(Avn)))
+        theta = quotient(vn, Avn, None)
+        res = float(np.linalg.norm(Avn - theta * vn))
+        if Vs is not None:
+            Vs.append(vn)
+            AVs.append(Avn)
+        if switched and r_last is not None and res > 2.0 * r_last:
+            switched, anchored = False, n_anchor - 1
+            continue
+        v, Av = vn, Avn
+        if tol and abs(theta - lam) <= tol * max(unit, abs(theta)):
+            lam = theta
+            break
+        if not switched:
+            rho = res / r_fixed if r_fixed else None
+            in_basin = bool(rho is not None and rho_prev is not None and rho < 1.0
+                            and rho_prev < 1.0
+                            and abs(rho - rho_prev) <= 0.3 * max(rho, rho_prev)
+                            and res <= 0.25 * abs(theta - sigma) * (1.0 / rho - 1.0))
+            r_fixed, rho_prev = res, rho
+        lam, r_last = theta, res
+    if left and u is None:
+        u = shifted_solve(lam, v, adjoint=True)
+        if u is not None:
+            AHu = np.array(rmv(u), copy=True)
+            u_rel = float(np.linalg.norm(AHu - lam * u)) / max(
+                unit, abs(lam), float(np.linalg.norm(AHu)))
+            if not u_rel <= 1e-3:
+                left_failed = u_rel
+                u = None
+            else:
+                c = np.vdot(u, v)
+                if abs(c) > 1e-6:
+                    lam = float(np.real(np.vdot(u, Av) / c))
+    if symmetric and Vs is not None and len(Vs) > 1:
+        bound, _ = span_bound(Vs, AVs)
+        if farther_than_certified(lam, bound):
+            warnings.warn(
+                f"rayleigh_polish converged to lam = {lam!r}, which is not the "
+                f"eigenvalue nearest sigma = {sigma!r} (an eigenvalue lies within "
+                f"{bound:.2e} of sigma); pass a closer sigma or more iters",
+                RuntimeWarning, stacklevel=stacklevel)
+    nAv = float(np.linalg.norm(Av))
+    stats["residual"] = float(np.linalg.norm(Av - lam * v))
+    stats["scale"] = max(stats["scale"], nAv)
+    rel = stats["residual"] / max(unit, abs(lam), nAv)
+    if not rel <= 1e-3:
+        warnings.warn(
+            f"rayleigh_polish did not converge to a real eigenpair: relative "
+            f"residual ||Av - lam v|| / max(1, |lam|, ||Av||) = {rel:.2e} > 1e-3 "
+            f"(complex eigenvalues near sigma, a poor seed, or too few iterations)",
+            RuntimeWarning, stacklevel=stacklevel)
+    elif left_failed is not None:
+        warnings.warn(
+            f"rayleigh_polish(symmetric=False): no left eigenvector was reached at "
+            f"lam = {lam!r} (adjoint relative residual {left_failed:.1e} > 1e-3), so the "
+            f"eigenvalue's conditioning cannot be checked; lam may be only a "
+            f"pseudo-eigenvalue, possibly far from every eigenvalue of A",
+            RuntimeWarning, stacklevel=stacklevel)
+    elif u is not None:
+        c = abs(np.vdot(u, v)) / max(np.linalg.norm(u) * np.linalg.norm(v), 1e-300)
+        if c <= 1e-6:
+            warnings.warn(
+                f"rayleigh_polish(symmetric=False): the eigenvalue near sigma is "
+                f"ill-conditioned (|u^H v| = {c:.1e} between unit left and right "
+                f"vectors, condition number ~{1.0 / max(c, 1e-300):.1e}); lam = {lam!r} "
+                f"is only a pseudo-eigenvalue — exact for a perturbation at the "
+                f"residual level, possibly far from every eigenvalue of A",
+                RuntimeWarning, stacklevel=stacklevel)
+    return lam, stats

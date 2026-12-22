@@ -10,6 +10,7 @@ the device-transparent primitives the Krylov kernels are written in.
 """
 from __future__ import annotations
 
+import math
 import sys
 import warnings
 from typing import Any, Callable, Optional, Sequence, Tuple, Union
@@ -17,7 +18,7 @@ from typing import Any, Callable, Optional, Sequence, Tuple, Union
 import numpy as np
 
 from .errors import (DemandViolated, InvalidArgument, NonFiniteInput, NotHermitian,
-                     OperatorAccessError, ShapeError)
+                     OperatorAccessError, ShapeError, UnsupportedType)
 
 Operator = Any
 Func = Union[Callable[[np.ndarray], np.ndarray], str]
@@ -33,6 +34,42 @@ def _check_finite(*arrays):
     for a in arrays:
         if a is not None and not np.all(np.isfinite(np.asarray(a))):
             raise NonFiniteInput("operator produced non-finite values")
+
+
+def _promote_vec(v, *, complex_out: bool = False):
+    """Centralised working-dtype normalisation for vectors / right-hand-side blocks.
+
+    Rejects non-numeric / object inputs (``UnsupportedType``) and non-finite entries
+    (``NonFiniteInput``) before any inner product, norm or reduction can overflow a
+    narrow integer or half-precision type.  Host arrays promote to float64 or
+    complex128 (zero-copy when already float64 / complex128); device tensors keep
+    float32 / float64 / complex64 / complex128 and promote integer / boolean / fp16
+    tensors to float64 on their own device.
+    """
+    xp = _xp(v)
+    if xp is None:
+        arr = np.asarray(v)
+        if arr.dtype == object or not (np.issubdtype(arr.dtype, np.number) or arr.dtype == np.bool_):
+            raise UnsupportedType(f"vector must be numeric, got dtype {arr.dtype}")
+        if complex_out or np.iscomplexobj(arr):
+            out = arr if arr.dtype == np.complex128 else arr.astype(np.complex128)
+        else:
+            out = arr if arr.dtype == np.float64 else arr.astype(np.float64)
+        if not np.all(np.isfinite(out)):
+            raise NonFiniteInput("input vector contains NaN or inf")
+        return out
+    dt = _dtype_of(v)
+    if dt == object or not (np.issubdtype(dt, np.number) or dt == np.bool_):
+        raise UnsupportedType(f"vector must be numeric, got dtype {dt}")
+    if complex_out:
+        out = xp.as_complex(v if dt.kind in "fc" and dt != np.float16 else _astype(v, np.float64))
+    elif dt.kind in "biu" or dt == np.float16:
+        out = _astype(v, np.float64)
+    else:
+        out = v
+    if not np.isfinite(xp.norm(out)):
+        raise NonFiniteInput("input vector contains NaN or inf")
+    return out
 
 
 def _supports_block(matvec, N):
@@ -223,10 +260,52 @@ def _zeros(shape, dt, like):
     return xp._make(xp.mod.zeros, shape, dtype=xp.dtype(dt), like=like)
 
 
+def _safe_host_norm(x) -> float:
+    """Euclidean / Frobenius 2-norm on host arrays, free of underflow and overflow."""
+    x = np.asarray(x)
+    if x.size == 0:
+        return 0.0
+    if x.dtype == np.float64:
+        hi, lo = float(x.max()), float(x.min())
+        amax = hi if hi >= -lo else -lo
+        if not math.isfinite(amax) or amax == 0.0:
+            return amax
+        if 1e-145 < amax < 1e145:
+            return float(np.linalg.norm(x))
+        _, e2 = math.frexp(amax)
+        return math.ldexp(float(np.linalg.norm(np.ldexp(x, -e2))), e2)
+    with np.errstate(over="ignore", under="ignore"):
+        n = float(np.linalg.norm(x))
+    if 1e-145 < n < 1e145:
+        return n
+    ax = np.abs(x)
+    amax = float(ax.max())
+    if amax == 0.0 or not math.isfinite(amax):
+        return amax
+    _, e2 = math.frexp(amax)
+    return math.ldexp(float(np.linalg.norm(np.ldexp(ax, -e2))), e2)
+
+
+def _unit_and_norm(v):
+    """Return ``(q, nv)`` with ``‖q‖₂ = 1`` and ``nv = ‖v‖₂`` across the full float64 range."""
+    nv = _safe_host_norm(v)
+    if nv == 0.0:
+        return v, 0.0
+    if 1e-145 < nv < 1e145:
+        return v / nv, nv
+    _, e2 = math.frexp(nv)
+    if np.iscomplexobj(v):
+        vs = np.ldexp(v.real, -e2) + 1j * np.ldexp(v.imag, -e2)
+    else:
+        vs = np.ldexp(v, -e2)
+    nvs = math.ldexp(nv, -e2)
+    return vs / nvs, nv
+
+
 def _norm(x):
     """‖x‖₂ → Python float."""
     xp = _xp(x)
-    return float(np.linalg.norm(x)) if xp is None else xp.norm(x)
+    return _safe_host_norm(x) if xp is None else xp.norm(x)
 
 
 def _colnorms(X):
@@ -245,7 +324,13 @@ def _cdots(X, Y):
 
 def _copy(x):
     xp = _xp(x)
-    return x.copy() if xp is None or not hasattr(x, "clone") else x.clone()
+    if xp is None:
+        return x.copy()
+    if hasattr(x, "clone"):
+        return x.clone()
+    if hasattr(x, "copy"):
+        return x.copy()
+    return x * 1
 
 
 def _iscomplex(x):
@@ -593,10 +678,14 @@ def _dense_hermiticity_defect(A):
     """‖A − Aᴴ‖_F / ‖A‖_F for a dense square numpy operand, else None."""
     if not isinstance(A, np.ndarray) or A.ndim != 2 or A.shape[0] != A.shape[1]:
         return None
-    nrm = float(np.linalg.norm(A))
+    nrm = _safe_host_norm(A)
     if nrm == 0.0:
         return 0.0
-    return float(np.linalg.norm(A - A.conj().T)) / nrm
+    if not (1e-145 < nrm < 1e145):
+        _, e2 = math.frexp(nrm)
+        As = (np.ldexp(A.real, -e2) + 1j * np.ldexp(A.imag, -e2)) if np.iscomplexobj(A) else np.ldexp(A, -e2)
+        return _safe_host_norm(As - As.conj().T) / math.ldexp(nrm, -e2)
+    return _safe_host_norm(A - A.conj().T) / nrm
 
 
 def _adjoint_defect(matvec, N, seed=0x5EED):

@@ -5,7 +5,7 @@ import math
 
 import numpy as np
 
-from .._core._backend import _asarray, _host, _put, _xp
+from .._core._backend import _asarray, _astype, _dtype_of, _host, _put, _xp
 from .._core.errors import (DomainError, InvalidArgument, ModeNotSupported, NonFiniteInput,
                             OperatorAccessError, ShapeError, UnsupportedType)
 from .._core.records import MPDecomposition
@@ -153,28 +153,60 @@ def clean_covariance(C, aspect_ratio=None, *, mode="multiplicative", inverse=Fal
     elif noise_sigma is None:
         raise InvalidArgument("mode='additive' needs noise_sigma")
     _require_entries(C, "clean_covariance")
-    A = np.asarray(_host(C) if not isinstance(C, (list, tuple)) else C)
-    if A.dtype == object or not (np.issubdtype(A.dtype, np.number) or A.dtype == np.bool_):
-        raise UnsupportedType(f"clean_covariance needs a numeric array, got dtype {A.dtype}")
-    A = A.astype(complex if np.iscomplexobj(A) else float)
-    if A.ndim == 0:
-        raise ShapeError("C must be eigenvalues (..., n) or Hermitian matrices (..., n, n)")
-    if not np.isfinite(A).all():
-        raise NonFiniteInput("C contains non-finite entries")
-    is_matrix = A.ndim >= 2 and A.shape[-1] == A.shape[-2]
-    if is_matrix:
-        AH = np.swapaxes(A, -1, -2).conj()
-        dev = np.abs(A - AH).max() if A.size else 0.0
-        if dev > 1e-10 * max(float(np.abs(A).max()) if A.size else 0.0, np.finfo(float).tiny):
-            raise ShapeError("a square C is read as a Hermitian matrix and this one is not Hermitian "
-                             "(to clean a stack of n eigenvalue vectors of length n, pass them one at a time)")
-        lam_all, V = np.linalg.eigh(0.5 * (A + AH))
+    xc = _xp(C)
+    dev_V = None
+    if xc is not None and len(getattr(C, "shape", ())) >= 2 and C.shape[-1] == C.shape[-2] \
+            and hasattr(getattr(xc.mod, "linalg", None), "eigh"):
+        dt_c = _dtype_of(C)
+        if dt_c == object or not (np.issubdtype(dt_c, np.number) or dt_c == np.bool_):
+            raise UnsupportedType(f"clean_covariance needs a numeric array, got dtype {dt_c}")
+        if C.shape[-1] < 2:
+            raise ShapeError("clean_covariance needs n >= 2 eigenvalues (a 1×1 covariance has no bulk to "
+                             "deconvolve)")
+        Cd = C if dt_c.kind in "fc" else xc._make(xc.mod.asarray, C, dtype=xc.dtype(np.float64), like=C)
+        if np.prod(Cd.shape) > 0 and not bool(xc.mod.all(xc.mod.isfinite(Cd))):
+            raise NonFiniteInput("C contains non-finite entries")
+        if Cd.shape[-1] > 0 and np.prod(Cd.shape) > 0:
+            CdH = xc.mod.swapaxes(xc.conj(Cd), -1, -2)
+            diff_h = np.asarray(xc.host(xc.mod.amax(xc.mod.abs(Cd - CdH), (-2, -1))))
+            sc_h = np.maximum(
+                np.asarray(xc.host(xc.mod.amax(xc.mod.abs(Cd), (-2, -1)))),
+                np.finfo(float).tiny,
+            )
+            if np.any(diff_h > 1e-10 * sc_h):
+                raise ShapeError("a square C is read as a Hermitian matrix and this one is not Hermitian "
+                                 "(to clean a stack of n eigenvalue vectors of length n, pass them one at a time)")
+            lam_d, dev_V = xc.mod.linalg.eigh(0.5 * (Cd + CdH))
+            lam_all = np.asarray(xc.host(lam_d), dtype=float)
+            V = None
+        else:
+            lam_all = np.empty(tuple(Cd.shape[:-1]), dtype=float)
+            V = None
     else:
-        if np.iscomplexobj(A):
-            if np.abs(A.imag).max(initial=0.0) > 0.0:
-                raise DomainError("eigenvalues of a covariance are real; got complex values")
-            A = A.real
-        lam_all, V = A, None
+        A = np.asarray(_host(C) if not isinstance(C, (list, tuple)) else C)
+        if A.dtype == object or not (np.issubdtype(A.dtype, np.number) or A.dtype == np.bool_):
+            raise UnsupportedType(f"clean_covariance needs a numeric array, got dtype {A.dtype}")
+        A = A.astype(complex if np.iscomplexobj(A) else float)
+        if A.ndim == 0:
+            raise ShapeError("C must be eigenvalues (..., n) or Hermitian matrices (..., n, n)")
+        if not np.isfinite(A).all():
+            raise NonFiniteInput("C contains non-finite entries")
+        is_matrix = A.ndim >= 2 and A.shape[-1] == A.shape[-2]
+        if is_matrix:
+            AH = np.swapaxes(A, -1, -2).conj()
+            if A.size:
+                dev = np.abs(A - AH).max(axis=(-2, -1))
+                sc = np.maximum(np.abs(A).max(axis=(-2, -1)), np.finfo(float).tiny)
+                if np.any(dev > 1e-10 * sc):
+                    raise ShapeError("a square C is read as a Hermitian matrix and this one is not Hermitian "
+                                     "(to clean a stack of n eigenvalue vectors of length n, pass them one at a time)")
+            lam_all, V = np.linalg.eigh(0.5 * (A + AH))
+        else:
+            if np.iscomplexobj(A):
+                if np.abs(A.imag).max(initial=0.0) > 0.0:
+                    raise DomainError("eigenvalues of a covariance are real; got complex values")
+                A = A.real
+            lam_all, V = A, None
     if lam_all.shape[-1] < 2:
         raise ShapeError("clean_covariance needs n >= 2 eigenvalues (a 1×1 covariance has no bulk to "
                          "deconvolve)")
@@ -189,10 +221,15 @@ def clean_covariance(C, aspect_ratio=None, *, mode="multiplicative", inverse=Fal
     xi = np.stack(rows).reshape(lam_all.shape) if rows else lam_all.copy()
     if not batch:
         xi = xi.reshape(lam_all.shape)
-    M = None if V is None else (V * xi[..., None, :]) @ np.swapaxes(V, -1, -2).conj()
     applied = bool(pts[0]) if pts else (preserve_trace is not False and mode == "multiplicative"
                                         and not (inverse and precision == "zeta"))
-    if _xp(C) is not None:                   # device input: results go back to its device and namespace
+    if dev_V is not None:                    # device matrix: eigenvectors never left the device
+        xi_d = _put(np.ascontiguousarray(xi), C)
+        xi_cast = _astype(xi_d, _dtype_of(dev_V), copy=False)
+        Md = (dev_V * xi_cast[..., None, :]) @ xc.mod.swapaxes(xc.conj(dev_V), -1, -2)
+        return CleanCovarianceResult(xi_d, Md, applied, bool(inverse))
+    M = None if V is None else (V * xi[..., None, :]) @ np.swapaxes(V, -1, -2).conj()
+    if xc is not None:                       # device input: results go back to its device and namespace
         xi = _put(np.ascontiguousarray(xi), C)
         M = None if M is None else _put(np.ascontiguousarray(M), C)
     return CleanCovarianceResult(xi, M, applied, bool(inverse))

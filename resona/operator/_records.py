@@ -4,6 +4,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Optional, Tuple
 
+from .._core.records import CertificateSpec
+
 __all__ = ["FractionalPowerResult", "ZResolventResult"]
 
 
@@ -45,6 +47,36 @@ class FractionalPowerResult:
     def __bool__(self):
         return bool(self.accept)
 
+    @property
+    def value(self):
+        return self.y
+
+    @property
+    def error_estimate(self) -> Optional[float]:
+        return self.estimate
+
+    @property
+    def converged(self) -> bool:
+        return bool(self.accept)
+
+    @property
+    def n_matvecs(self) -> int:
+        return int(self.shift_solves)
+
+    @property
+    def certificate(self) -> Optional[CertificateSpec]:
+        if self.accept is None:
+            return None
+        return CertificateSpec(
+            kind="two_grid_quadrature_refinement",
+            accept=bool(self.accept),
+            assumptions=("accretive_spectrum_off_negative_axis", "asymptotic_sinc_regime"),
+            error_bound=self.estimate,
+            failure_probability=None,
+            roundoff_accounted=True,
+            scope="balakrishnan_sinc_quadrature_and_holder_floor",
+        )
+
 
 @dataclass(frozen=True)
 class ZResolventResult:
@@ -81,3 +113,27 @@ class ZResolventResult:
 
     def __bool__(self):
         return bool(self.accept)
+
+    @property
+    def value(self):
+        return self.y
+
+    @property
+    def error_estimate(self) -> Optional[float]:
+        return self.estimate
+
+    @property
+    def converged(self) -> bool:
+        return bool(self.accept)
+
+    @property
+    def certificate(self) -> CertificateSpec:
+        return CertificateSpec(
+            kind="richardson_order_consistency",
+            accept=bool(self.accept),
+            assumptions=("asymptotic_richardson_regime", "convergent_laplace_series"),
+            error_bound=self.estimate,
+            failure_probability=None,
+            roundoff_accounted=True,
+            scope="stepper_resolvent_extrapolation",
+        )

@@ -30,6 +30,11 @@ class RavineResult:
     quasidiff: Optional[dict] = None
     memory_floats: Optional[int] = None
 
+    @property
+    def value(self):
+        """Primary result payload (``x``)."""
+        return self.x
+
 
 @dataclass(frozen=True)
 class RootsResult:
@@ -64,9 +69,19 @@ class RootsResult:
         mult = list(np.asarray(self.multiplicity, dtype=int))
         ivs = list(self.isolating_intervals)
         if multiplicity is not None:
-            multiplicity = list(np.atleast_1d(np.asarray(multiplicity, dtype=int)))
-            if len(multiplicity) != len(claimed):
+            raw_m = list(multiplicity) if isinstance(multiplicity, (list, tuple)) else list(
+                np.atleast_1d(np.asarray(multiplicity, dtype=object)))
+            if len(raw_m) != len(claimed):
                 return False
+            checked_m = []
+            for m_val in raw_m:
+                if isinstance(m_val, (bool, np.bool_)) or not isinstance(m_val, (int, np.integer)):
+                    return False
+                mi = int(m_val)
+                if mi < 1:
+                    return False
+                checked_m.append(mi)
+            multiplicity = checked_m
         hits = [0] * len(ivs)
         for k, z in enumerate(claimed):
             z = complex(z)
@@ -92,6 +107,15 @@ class RootsResult:
         if multiplicity is not None:
             return all(hits)
         return hits == mult
+
+    @property
+    def value(self):
+        """Primary result payload (``roots``)."""
+        return self.roots
+
+    @property
+    def converged(self) -> bool:
+        return True
 
 
 class RayleighResult(float):

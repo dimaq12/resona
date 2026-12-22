@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import functools
+import inspect
+import numbers
 import types
 
 import numpy as np
@@ -77,7 +79,11 @@ def _snapshot_callable(f):
     return g
 
 
-def probe(A, n=None, *, hermitian=True, krylov_dim=48, probes=None, seed=0, **options):
+_UNSET = object()
+_HERM_OPTS = frozenset({"engine", "deflate", "reorth"})
+
+
+def probe(A, n=None, *, hermitian=True, krylov_dim=_UNSET, probes=None, seed=0, **options):
     """Probe an operator and return its spectral read.
 
     probe(A, n=None, *, hermitian=True, krylov_dim=48, probes=None, seed=0, ...)
@@ -86,9 +92,10 @@ def probe(A, n=None, *, hermitian=True, krylov_dim=48, probes=None, seed=0, **op
     matvec (then ``n`` is the dimension).  ``hermitian=True`` runs stochastic
     Lanczos quadrature and returns a ``HermitianSpectrum``; ``hermitian=False``
     pools Arnoldi Ritz values and returns a ``NonHermitianSpectrum``.
-    ``probes`` defaults to 8 (Hermitian) or 4 (non-Hermitian).  Further keyword
-    options are those of the chosen engine (``engine``, ``reorth``, ``deflate``,
-    … for the Hermitian read), plus
+    ``probes`` defaults to 8 (Hermitian) or 4 (non-Hermitian).  ``k`` is
+    accepted as an alias of ``krylov_dim``, and ``certified`` as an alias of
+    ``certify``.  Further keyword options are those of the chosen engine
+    (``engine``, ``reorth``, ``deflate`` for the Hermitian read), plus
 
     ``snapshot=True``  copy the arrays a callable closes over (cells, defaults,
                        the array behind a bound method), so that a later
@@ -115,10 +122,23 @@ def probe(A, n=None, *, hermitian=True, krylov_dim=48, probes=None, seed=0, **op
     """
     if hermitian not in (True, False):
         raise InvalidArgument(f"hermitian must be True or False, got {hermitian!r}")
+    if "k" in options:
+        if krylov_dim is not _UNSET:
+            raise InvalidArgument("probe: pass either krylov_dim or k, not both")
+        krylov_dim = options.pop("k")
+    elif krylov_dim is _UNSET:
+        krylov_dim = 48
+    if isinstance(krylov_dim, bool) or not isinstance(krylov_dim, numbers.Integral) or int(krylov_dim) < 1:
+        raise InvalidArgument(f"krylov_dim must be an integer >= 1, got {krylov_dim!r}")
+    krylov_dim = int(krylov_dim)
     if probes is None:
         probes = 8 if hermitian else 4
     snapshot = options.pop("snapshot", True)
-    certify = options.pop("certify", True)
+    has_certify = "certify" in options
+    has_certified = "certified" in options
+    if has_certify and has_certified:
+        raise InvalidArgument("probe: pass either certify or certified, not both")
+    certify = options.pop("certified") if has_certified else options.pop("certify", True)
     if snapshot not in (True, False) or certify not in (True, False):
         raise InvalidArgument("snapshot and certify must be True or False")
     if snapshot and callable(A) and not hasattr(A, "shape"):
@@ -127,9 +147,23 @@ def probe(A, n=None, *, hermitian=True, krylov_dim=48, probes=None, seed=0, **op
         if options:
             raise InvalidArgument(f"unknown options for hermitian=False: {sorted(options)}")
         return _cloud(A, n, k=krylov_dim, probes=probes, seed=seed)
+    unknown = set(options) - _HERM_OPTS
+    if unknown:
+        raise InvalidArgument(f"unknown options for probe: {sorted(unknown)}")
     extra = _require_self_adjoint(A, n)
     s = HermitianSpectrum.of(A, n, k=krylov_dim, probes=probes, seed=seed, **options)
     s._probe_args = (int(krylov_dim), int(seed), extra)
     if certify and s.matvec is not None:
         s._krylov_cert = krylov_certificate(s, krylov_dim=krylov_dim, seed=seed, extra_matvecs=extra)
     return s
+
+
+probe.__signature__ = inspect.Signature([
+    inspect.Parameter("A", inspect.Parameter.POSITIONAL_OR_KEYWORD),
+    inspect.Parameter("n", inspect.Parameter.POSITIONAL_OR_KEYWORD, default=None),
+    inspect.Parameter("hermitian", inspect.Parameter.KEYWORD_ONLY, default=True),
+    inspect.Parameter("krylov_dim", inspect.Parameter.KEYWORD_ONLY, default=48),
+    inspect.Parameter("probes", inspect.Parameter.KEYWORD_ONLY, default=None),
+    inspect.Parameter("seed", inspect.Parameter.KEYWORD_ONLY, default=0),
+    inspect.Parameter("options", inspect.Parameter.VAR_KEYWORD),
+])

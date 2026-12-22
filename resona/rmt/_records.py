@@ -46,6 +46,10 @@ class CleanCovarianceResult:
     preserve_trace_applied: bool
     inverse: bool = False
 
+    @property
+    def value(self):
+        return self.matrix if self.matrix is not None else self.eigenvalues
+
 
 @dataclass(frozen=True)
 class ConditionalSpikes:

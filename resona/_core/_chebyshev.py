@@ -99,6 +99,30 @@ class ChebyshevCert:
     def __bool__(self):
         return bool(self.accept)
 
+    @property
+    def certified(self) -> bool:
+        return bool(self.accept)
+
+    @property
+    def kind(self) -> str:
+        return "deterministic_chebyshev_truncation"
+
+    @property
+    def assumptions(self) -> Tuple[str, ...]:
+        return ("hermitian_operator", "spectrum_contained_in_interval")
+
+    @property
+    def failure_probability(self) -> float:
+        return 0.0
+
+    @property
+    def roundoff_accounted(self) -> bool:
+        return True
+
+    @property
+    def scope(self) -> str:
+        return "hermitian_exponential_action"
+
 
 # ── Bessel coefficients (Miller backward recurrence, NumPy only) ──────────────
 def bessel_scaled(w, kmax: int):

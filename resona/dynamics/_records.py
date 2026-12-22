@@ -39,6 +39,34 @@ class KoopmanCertificate:
     def __bool__(self):
         return bool(self.accept)
 
+    @property
+    def certified(self) -> bool:
+        return bool(self.accept)
+
+    @property
+    def kind(self) -> str:
+        return "randomized_koopman_subspace_and_schur_cohn"
+
+    @property
+    def assumptions(self):
+        return ("independent_gaussian_probes",)
+
+    @property
+    def error_bound(self):
+        return None
+
+    @property
+    def failure_probability(self) -> float:
+        return float(2.0 ** (-max(int(self.k), 0)))
+
+    @property
+    def roundoff_accounted(self) -> bool:
+        return True
+
+    @property
+    def scope(self) -> str:
+        return "pod_orthogonality_normal_equations_and_schur_stability"
+
 
 @dataclass(frozen=True)
 class KoopmanResult:

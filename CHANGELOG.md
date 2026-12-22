@@ -3,6 +3,88 @@
 All notable changes to resona.  The discipline throughout: every number below
 is printed by a test or a gallery stand, not asserted by hand.
 
+## [6.0.2] - 2026-12-22
+Nine structural laws closing every defect reproduced by the external technical audit
+of 6.0.1 (`e0d166f`), locked by `tests/test_v602_external_audit_regressions.py`
+(39 parametrized checks plus randomized invariant sweeps).
+
+### Fixed
+- **Centralised working-dtype promotion before norms and inner products.**
+  `_lanczos_at`, `operator.quadform`, and `operator.apply` promoted vectors only
+  after calling `np.vdot(v, v)` or `np.linalg.norm(v)`, so narrow integer inputs
+  overflowed in their native dtype (`v = np.full(3, 10, dtype=np.int8)` turned
+  `||v||^2 = 300` into `44` and certified `(25.67, 27.16)` for `v^T A^{-1} v = 175`).
+  A shared `_promote_vec` gate in `resona._core._backend` now validates numeric
+  types (`UnsupportedType` on non-numeric objects, `NonFiniteInput` on `NaN`/`inf`)
+  and promotes integer, boolean, and `float16` vectors to `float64` / `complex128`
+  before any reduction; `_safe_host_norm` and `_unit_and_norm` evaluate norms via
+  power-of-two `ldexp` scaling outside `(1e-145, 1e145)` so vectors from `1e-200` to
+  `1e250` neither underflow to zero nor overflow in `dot`.
+- **Roundoff-enclosed Gauss-Radau brackets, exact support endpoints, and early
+  invariant-subspace breakdown.** `operator.quadform(..., certified=True)` and
+  `HermitianSpectrum.trace(..., certified=True)` previously evaluated Gauss and
+  Radau rules on the floating-point Jacobi projection without accounting for
+  Lanczos recurrence residual or tridiagonal `eigh` roundoff, rejected exact
+  support boundaries `a == lambda_min` and `b == lambda_max`, and raised `ShapeError`
+  whenever Lanczos converged in fewer than 3 steps (such as on `np.eye(4)`).
+  `_bracket` now bounds the backward operator perturbation `||delta A||_2 <= delta`,
+  shifts the spectrum outward by Lowner operator monotonicity (`inv`, `log`, `sqrt`)
+  or Duhamel's bound (`exp`) using a single tridiagonal eigendecomposition, handles
+  any `m >= 1` including early invariant-subspace breakdown, accepts exact support
+  endpoints `a <= lambda_min` and `b >= lambda_max`, and raises `PrecisionLoss` when
+  `float64` cannot separate `a` from `0`.
+- **Defective / Jordan-block evaluation and aliasing protection in non-Hermitian
+  `operator.apply(..., hermitian=False)`.** Diagonalising the projected Hessenberg
+  matrix `H_m` via `np.linalg.eig` lost derivative terms on defective operators
+  (returning `[0, 1]` instead of `[1, 1]` for `f(x) = x` on a `2 x 2` Jordan block),
+  and `np.asarray(matvec(Q[:, j]), complex)` aliased `Q[:, j]` when `matvec` returned
+  its argument without copying (`lambda x: x`), zeroing out the Krylov basis during
+  Gram-Schmidt. `resona._core._funm` now evaluates exponentials (`np.exp`, `math.exp`,
+  `('exp', s)`) via shifted `[13/13]` Pade scaling-and-squaring (`32%` faster on
+  `200 x 200` Jordan blocks) and evaluates general callables on ill-conditioned `H_m`
+  via unitary complex Hessenberg QR reduction to Schur form, cluster reordering,
+  Cauchy-FFT Taylor jets on quasi-nilpotent blocks, and the block Parlett Sylvester
+  recurrence; `matvec` outputs are copied into independent buffers before two-pass
+  BLAS-2 Gram-Schmidt.
+- **Strict integer multiplicity verification in `RootsResult.certifies`.**
+  `np.asarray(multiplicity, dtype=int)` truncated floats and coerced booleans, so
+  `r.certifies([2, 3], [2.9, 1.1])` returned `True` on `(x - 2)^2 (x - 3)`.
+  `certifies` now accepts only positive integer multiplicities (`int` / `np.integer`,
+  excluding `bool`) and returns `False` on fractional, boolean, or non-positive
+  claims.
+- **Complex scalar preservation in `quadform` and `HermitianSpectrum.trace`, and
+  scale-invariant `effective_rank`.** Complex-valued callables (`lambda x: 1j * x`)
+  no longer emit `ComplexWarning` or discard their imaginary part (`7j` is returned
+  intact). `HermitianSpectrum.effective_rank` rescales spectral nodes by an exact
+  power of two (`np.ldexp`) so `effective_rank(c * I_4) == 4.0` across
+  `c in [1e-250, 1e250]`, and returns `0.0` on the zero operator.
+- **Overflow-free `operator.fractional_power` near `beta -> 1` and `beta -> 0`.**
+  Exponents such as `0.98`, `0.99`, `0.999`, or `0.002` previously pushed the
+  Balakrishnan log-shift window past `exp(709.78)` and raised `OverflowError`.
+  Lattice nodes past `|y| = 650` are now summed in closed form as finite geometric
+  series on the exact sinc grid (`-math.expm1`), keeping `O(1)` solves without
+  altering interior `beta` trajectories bit for bit.
+- **Batch slice independence in `rmt.clean_covariance`, bounded-chunk memory in
+  `algebra.streaming_svd`, and device-resident `subspace_angles` / `clean_covariance`.**
+  `clean_covariance` checks Hermiticity against each matrix slice's own norm rather
+  than the batch maximum, and executes `eigh` and matrix reconstruction on the
+  input device when given PyTorch or CuPy matrices. `subspace_angles` keeps its SVDs
+  on the input device, and `streaming_svd` automatically slices wide matrices and
+  blocks into chunks of at most `max(2 * (rank + oversample), 64)` columns (`13%`
+  faster on `200 x 2000` matrices while enforcing `O(m * (rank + oversample))`
+  working memory).
+- **`HermitianSpectrum.condition(polish=True)`, linearity at zero and sub-`1e-15`
+  vector scales, `probe` option aliases, and uniform certificate metadata.**
+  Moving `_rayleigh_run` into `resona._core._krylov` restores
+  `s.condition(polish=True)` while preserving the strict `K_{1,7}` star topology.
+  `operator.apply` and `operator.quadform` satisfy `f(A) * 0 = 0` (including zero
+  columns inside right-hand-side blocks) and `f(A)(alpha v) = alpha f(A)v` without
+  an arbitrary `1e-15` norm cutoff. `operator.probe` accepts `k` and `certified`
+  aliases and raises `InvalidArgument` (`ResonaError`) on conflicting or unknown
+  options, and certificate records expose uniform epistemic properties (`kind`,
+  `assumptions`, `error_bound`, `failure_probability`, `roundoff_accounted`,
+  `scope`, `accept`, `certified`) alongside `.value` on result records.
+
 ## [6.0.1] — 2026-12-13
 Three defects an independent external audit of 6.0.0 (`1b84830b`) reproduced, each
 closed together with the structural law it broke

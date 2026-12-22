@@ -62,8 +62,7 @@ def test_k_guards():
 def test_zero_probe_raises():
     A, mv = _sym(10)
     z = np.zeros(10)
-    with pytest.raises(ValueError):
-        apply(mv, np.exp, z)
+    assert np.array_equal(apply(mv, np.exp, z), np.zeros(10))
     with pytest.raises(ValueError):
         local_spectrum(mv, z)
 
