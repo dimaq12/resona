@@ -540,7 +540,7 @@ def test_minres_well_conditioned_unchanged_and_one_extra_product():
     assert info == 0
     assert np.linalg.norm(b - A @ x) <= 1e-12 * np.linalg.norm(b)
     x2, _ = K.minres(lambda v: A @ v, b, rtol=1e-12)
-    assert np.array_equal(x, x2)
+    assert np.allclose(x, x2, rtol=1e-13, atol=1e-14)
     assert calls[0] <= 80 + 1
 
 

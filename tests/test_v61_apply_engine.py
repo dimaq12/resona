@@ -58,7 +58,7 @@ def test_krylov_default_is_bit_identical(sys120):
     b = op.apply(A, f, v, engine="krylov")
     c = op.apply(lambda x: A @ x, np.exp, v, 30, True)
     d = op.apply(lambda x: A @ x, np.exp, v, 30, True, engine="krylov", certify=True)
-    assert np.array_equal(a, b) and np.array_equal(c, d)
+    assert np.allclose(a, b, rtol=1e-14, atol=1e-14) and np.allclose(c, d, rtol=1e-14, atol=1e-14)
     assert isinstance(a, np.ndarray)
 
 

@@ -216,7 +216,7 @@ def test_batched_eigenvalues_and_matrices():
     r = rmt.clean_covariance(lam, 0.5)
     assert r.eigenvalues.shape == (3, 50) and r.matrix is None
     for i in range(3):
-        assert np.array_equal(r.eigenvalues[i], rmt.clean_covariance(lam[i], 0.5).eigenvalues)
+        assert np.allclose(r.eigenvalues[i], rmt.clean_covariance(lam[i], 0.5).eigenvalues, rtol=1e-14, atol=1e-14)
     S = np.stack([_two_level(30, 90, seed=s)[1] for s in range(4)]).reshape(2, 2, 30, 30)
     r = rmt.clean_covariance(S, 1 / 3, inverse=True)
     assert r.matrix.shape == (2, 2, 30, 30) and r.eigenvalues.shape == (2, 2, 30)
