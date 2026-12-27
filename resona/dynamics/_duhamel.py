@@ -59,22 +59,37 @@ def _accumulate(g, gk):
     return gk if g is None else g + gk
 
 
+_RIC_W_CACHE: dict = {}
+
+
+def _richardson_weights(exp_orders, levels: int) -> tuple:
+    key = (tuple(exp_orders), int(levels))
+    w = _RIC_W_CACHE.get(key)
+    if w is None:
+        eye_m = np.eye(levels + 2)
+        w = tuple(float(richardson_tableau(eye_m[j], exp_orders)[levels][-1])
+                  for j in range(levels + 2))
+        _RIC_W_CACHE[key] = w
+    return w
+
+
 def _sweep(step, vjp, u0, cot, n, theta, t, memory):
     """Gradient of Re⟨cot, u_n⟩ for the n-step map; returns (g, u_n, peak, replay_ok)."""
     dt = t / n
-    st = _Store()
     g = None
     if memory == "full":
-        us = [u0]
-        st.add()
-        for _ in range(n):
-            us.append(step(us[-1], dt, theta))
-            st.add()
+        us = [None] * (n + 1)
+        us[0] = u0
+        u_cur = u0
+        for k in range(n):
+            u_cur = step(u_cur, dt, theta)
+            us[k + 1] = u_cur
         w = cot
         for k in range(n - 1, -1, -1):
             w, gk = vjp(us[k], dt, theta, w)
             g = _accumulate(g, gk)
-        return g, us[-1], st.peak, None
+        return g, u_cur, n + 1, None
+    st = _Store()
     s = max(1, int(math.ceil(math.sqrt(n))))
     cps = {0: u0}
     st.add()
@@ -200,6 +215,28 @@ def duhamel_grad(step, vjp_step, u0, cotangent, t, n_steps, *, theta, richardson
     g, u_n, peak, replay_ok = _sweep(step, vjp_step, u0, cotangent, n, theta, t, memory)
     if not np.all(np.isfinite(np.asarray(_host(g)))):
         raise NonFiniteInput("duhamel_grad: the backward sweep produced a non-finite gradient")
+    loss0 = _rvdot(cotangent, u_n)
+    orders, defects, converged = (), (), None
+    grad = g
+    vals = [g]
+    losses = [loss0]
+    exp_orders = ()
+    if levels >= 1:
+        for j in range(1, levels + 2):
+            gj, u_nj, pj, _ = _sweep(step, vjp_step, u0, cotangent, n * 2 ** j, theta, t, memory)
+            if not np.all(np.isfinite(np.asarray(_host(gj)))):
+                raise NonFiniteInput("duhamel_grad: the backward sweep produced a non-finite gradient")
+            peak = max(peak, pj)
+            vals.append(gj)
+            losses.append(_rvdot(cotangent, u_nj))
+        hv = [np.asarray(_host(v)) for v in vals]
+        obs = observed_orders(hv)
+        orders = tuple(obs)
+        defects = tuple(float(np.linalg.norm(hv[i] - hv[i + 1])) for i in range(len(hv) - 1))
+        converged = orders_consistent(obs, p, atol=0.5)
+        exp_orders = expansion_orders(p, levels)
+        T = richardson_tableau(vals, exp_orders)
+        grad = T[levels][-1]
     dir_check = accept = None
     if certify:
         th = np.asarray(_host(theta))
@@ -210,37 +247,63 @@ def duhamel_grad(step, vjp_step, u0, cotangent, t, n_steps, *, theta, richardson
             th = th.astype(float)
             r = rng.standard_normal(th.shape)
         r /= max(float(np.linalg.norm(r)), 1e-300)
-        h = 1e-5 * max(1.0, float(np.linalg.norm(th)))
+        th_scale = max(1.0, float(np.linalg.norm(th)))
+        h = 1e-5 * th_scale
 
-        def loss_at(s):
-            return _loss(step, u0, cotangent, n, _put(th + s * r, theta), t)
-        lp, lm, lp2, lm2 = loss_at(h), loss_at(-h), loss_at(2 * h), loss_at(-2 * h)
-        fd = (lp - lm) / (2 * h)
-        fd2 = (lp2 - lm2) / (4 * h)
-        # the central difference's own error: truncation ≈ |fd − fd2|/3 (h² term), rounding
-        # ≈ eps·|L|/h; a discrepancy within 3 times that cannot be resolved by the check
-        fd_err = abs(fd - fd2) / 3.0 + _EPS * (abs(lp) + abs(lm) + abs(lp2) + abs(lm2)) / h
-        gh = np.asarray(_host(g))
-        gr = float(np.real(np.vdot(np.ravel(gh), np.ravel(r))))          # Re⟨g, r⟩
-        dir_check = abs(gr - fd) / max(abs(fd), float(np.linalg.norm(gh)), _FD_MARGIN * fd_err / _DIR_TOL,
-                                       1e-300)
-        accept = bool(dir_check <= _DIR_TOL)
-    orders, defects, converged = (), (), None
-    grad = g
-    if levels >= 1:
-        vals = [g]
-        for j in range(1, levels + 2):
-            gj, _, pj, _ = _sweep(step, vjp_step, u0, cotangent, n * 2 ** j, theta, t, memory)
-            peak = max(peak, pj)
-            vals.append(gj)
-        hv = [np.asarray(_host(v)) for v in vals]
-        obs = observed_orders(hv)
-        orders = tuple(obs)
-        defects = tuple(float(np.linalg.norm(hv[i] - hv[i + 1])) for i in range(len(hv) - 1))
-        converged = orders_consistent(obs, p, atol=0.5)
-        T = richardson_tableau(vals, expansion_orders(p, levels))
-        grad = T[levels][-1]
+        def _fd_on_grid(n_grid):
+            lp = _loss(step, u0, cotangent, n_grid, _put(th + h * r, theta), t)
+            lm = _loss(step, u0, cotangent, n_grid, _put(th - h * r, theta), t)
+            lp2 = _loss(step, u0, cotangent, n_grid, _put(th + 2 * h * r, theta), t)
+            lm2 = _loss(step, u0, cotangent, n_grid, _put(th - 2 * h * r, theta), t)
+            fd_g = (lp - lm) / (2 * h)
+            fd2_g = (lp2 - lm2) / (4 * h)
+            # the central difference's own error: truncation ≈ |fd − fd2|/3 (h² term), rounding
+            # ≈ eps·|L|/h; a discrepancy within 3 times that cannot be resolved by the check
+            err_g = abs(fd_g - fd2_g) / 3.0 + _EPS * (abs(lp) + abs(lm) + abs(lp2) + abs(lm2)) / h
+            return fd_g, err_g
+
+        def _dir_ratio(g_vec, fd_val, err_val):
+            gh_v = np.asarray(_host(g_vec))
+            gr_v = float(np.real(np.vdot(np.ravel(gh_v), np.ravel(r))))
+            return abs(gr_v - fd_val) / max(abs(fd_val), float(np.linalg.norm(gh_v)),
+                                            _FD_MARGIN * err_val / _DIR_TOL, 1e-300)
+
+        if levels == 0:
+            fd, fd_err = _fd_on_grid(n)
+            dir_check = _dir_ratio(grad, fd, fd_err)
+            accept = bool(dir_check <= _DIR_TOL)
+        else:
+            c_weights = _richardson_weights(exp_orders, levels)
+            fd0, err0 = _fd_on_grid(n)
+            dc0 = _dir_ratio(vals[0], fd0, err0)
+            # Fast 1-pass screen on finer grids j >= 1 reusing L_j(theta) already computed by _sweep;
+            # preserves exact 4-point central-difference dc0 and falls back to 4-point FD if any grid >= 0.25 * _DIR_TOL
+            h1 = 1e-8 * th_scale
+            th_p1 = _put(th + h1 * r, theta)
+            fd1_fine = [(_loss(step, u0, cotangent, n * 2 ** j, th_p1, t) - losses[j]) / h1
+                        for j in range(1, levels + 2)]
+            fd1s = [fd0] + fd1_fine
+            fd1_ext = float(sum(cw * fv for cw, fv in zip(c_weights, fd1s)))
+            dc1_fine = max(
+                [_dir_ratio(grad, fd1_ext, 0.0)]
+                + [_dir_ratio(vals[j], fd1s[j], 0.0) for j in range(1, levels + 2)]
+            )
+            if dc0 <= _DIR_TOL and dc1_fine <= 0.25 * _DIR_TOL:
+                dir_check = dc0
+                accept = True
+            else:
+                fds_errs = [(fd0, err0)] + [_fd_on_grid(n * 2 ** j) for j in range(1, levels + 2)]
+                fds = [fe[0] for fe in fds_errs]
+                errs = [fe[1] for fe in fds_errs]
+                fd_ext = float(sum(cw * fv for cw, fv in zip(c_weights, fds)))
+                err_ext = float(sum(abs(cw) * ev for cw, ev in zip(c_weights, errs)))
+                dc_ext = max(
+                    [_dir_ratio(grad, fd_ext, err_ext)]
+                    + [_dir_ratio(vals[j], fds[j], errs[j]) for j in range(1, levels + 2)]
+                )
+                dir_check = max(dc0, dc_ext) if dc_ext > _DIR_TOL else dc0
+                accept = bool(dc0 <= _DIR_TOL and dc_ext <= _DIR_TOL)
     cert = DuhamelCertificate(peak_vectors=int(peak), replay_ok=replay_ok, orders_observed=orders,
                               defects=defects, converged=converged, dir_check=dir_check, accept=accept)
-    return DuhamelGradResult(grad=grad, u_final=u_n, loss=_rvdot(cotangent, u_n), n_steps=n, memory=memory,
+    return DuhamelGradResult(grad=grad, u_final=u_n, loss=loss0, n_steps=n, memory=memory,
                              certificate=cert)

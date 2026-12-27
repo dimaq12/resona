@@ -19,7 +19,7 @@ from __future__ import annotations
 import math
 import numpy as np
 
-from .errors import DomainError, InvalidArgument, NonFiniteInput, OperatorAccessError, ShapeError
+from .errors import DomainError, InvalidArgument, NonFiniteInput, OperatorAccessError, ShapeError, UnsupportedType
 
 __all__ = ["brentq", "linear_sum_assignment", "minres", "gmres", "block_cg",
            "eigsh", "eigs_shift_invert", "hessenberg", "_rayleigh_run"]
@@ -120,6 +120,39 @@ def _tol_floor(dt):
     return 10.0 * float(np.finfo(np.result_type(dt, np.float32)).eps)
 
 
+def _check_tol(val, name: str) -> float:
+    if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, float, np.floating, np.integer)):
+        raise InvalidArgument(f"{name} must be a finite non-negative real number, got {val!r}")
+    fv = float(val)
+    if not math.isfinite(fv) or fv < 0.0:
+        raise InvalidArgument(f"{name} must be a finite non-negative real number, got {val!r}")
+    return fv
+
+
+def _check_pos_int(val, name: str) -> int:
+    if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, np.integer)) or int(val) < 1:
+        raise InvalidArgument(f"{name} must be an integer >= 1, got {val!r}")
+    return int(val)
+
+
+def _safe_colnorms_any(X):
+    from ._backend import _colnorms, _safe_host_norm, _xp
+    if _xp(X) is not None:
+        return _colnorms(X)
+    arr = np.asarray(X)
+    with np.errstate(over="ignore", under="ignore"):
+        cn = np.linalg.norm(arr, axis=0)
+    if arr.size == 0:
+        return cn
+    bad = (cn == 0.0) | (~np.isfinite(cn))
+    if not np.any(bad):
+        return cn
+    cn = np.array(cn, dtype=float, copy=True)
+    for idx in np.nonzero(bad)[0]:
+        cn[idx] = _safe_host_norm(arr[:, idx])
+    return cn
+
+
 def minres(op, b, rtol: float = 1e-12, maxiter: int | None = None, atol: float = 0.0):
     """MINRES (Paige–Saunders) for Hermitian, possibly indefinite op with CONJUGATED
     inner products (complex right-hand sides are exact).  Returns (x, info):
@@ -135,14 +168,25 @@ def minres(op, b, rtol: float = 1e-12, maxiter: int | None = None, atol: float =
     rounding floor ~ ε·‖A‖·‖x‖ is reported as info = 2 without refinement.
     A device b (CuPy) keeps every vector on the device."""
     from ._backend import _asarray, _dtype_of, _norm, _zeros, _xp
+    rtol = _check_tol(rtol, "minres: rtol")
+    atol = _check_tol(atol, "minres: atol")
+    if maxiter is not None:
+        maxiter = _check_pos_int(maxiter, "minres: maxiter")
     b = _asarray(b)
-    n = b.shape[0]; maxiter = maxiter or 5 * n
     xp = _xp(b)
+    if xp is None:
+        if b.dtype == object or not (np.issubdtype(b.dtype, np.number) or b.dtype == np.bool_):
+            raise UnsupportedType(f"minres: right-hand side b must be numeric, got dtype {b.dtype}")
+        if not np.all(np.isfinite(b)):
+            raise NonFiniteInput("minres: right-hand side b contains non-finite values")
+    n = b.shape[0]; maxiter = maxiter if maxiter is not None else max(1, 5 * n)
     dt = (complex if np.iscomplexobj(np.zeros(0, _dtype_of(b))) else float) if xp is None \
         else np.result_type(_dtype_of(b), np.float32)            # a device b keeps its precision
     rdot = (lambda a, c: float(np.real(np.vdot(a, c)))) if xp is None else xp.rdot
     rtol = max(rtol, _tol_floor(dt))
     beta1 = _norm(b)
+    if not math.isfinite(beta1):
+        raise NonFiniteInput("minres: right-hand side b contains non-finite values")
     if beta1 == 0:
         return _zeros(b.shape, dt, b), 0
     target = max(rtol * beta1, float(atol))
@@ -236,8 +280,15 @@ def gmres(op, b, restart: int = 32, rtol: float = 1e-12, maxiter: int | None = N
     -1 breakdown on a (numerically) singular operator — x is then the best iterate
     from the non-singular part of the Krylov space, never inf/nan."""
     from ._backend import _promote_vec, _safe_host_norm, _unit_and_norm
+    rtol = _check_tol(rtol, "gmres: rtol")
+    restart = _check_pos_int(restart, "gmres: restart")
+    if maxiter is not None:
+        maxiter = _check_pos_int(maxiter, "gmres: maxiter")
     b_in = _promote_vec(b)
-    n = b_in.shape[0]; maxiter = maxiter or 10 * n
+    n = b_in.shape[0]
+    if n == 0:
+        return np.zeros(0, b_in.dtype), 0
+    maxiter = maxiter if maxiter is not None else 10 * n
     z_probe = np.asarray(op(np.zeros_like(b_in)))
     dt = np.result_type(b_in.dtype, z_probe.dtype, float)
     b_in = b_in.astype(dt, copy=False)
@@ -264,6 +315,29 @@ def gmres(op, b, restart: int = 32, rtol: float = 1e-12, maxiter: int | None = N
     beta = bnorm
     have_r = True
     it = 0
+
+    def _finish(x_s, code: int):
+        if e2 == 0:
+            if not np.all(np.isfinite(x_s)):
+                x_safe = best_x if np.all(np.isfinite(best_x)) else np.zeros(n, dt)
+                return x_safe, (2 if code == 0 else code)
+            return x_s, code
+        with np.errstate(over="ignore", under="ignore"):
+            x_out = _ldexp_arr(x_s, e2)
+        if not np.all(np.isfinite(x_out)):
+            with np.errstate(over="ignore", under="ignore"):
+                fb = _ldexp_arr(best_x, e2)
+            x_safe = fb if np.all(np.isfinite(fb)) else np.zeros(n, dt)
+            return x_safe, (2 if code == 0 else code)
+        if code == 0:
+            r_true = b_in - np.asarray(op(x_out), dt)
+            rn_true = _safe_host_norm(r_true)
+            if not math.isfinite(rn_true):
+                raise NonFiniteInput("operator produced non-finite values")
+            if rn_true > rtol_eff * bnorm_raw:
+                return x_out, 2
+        return x_out, code
+
     while it < maxiter:
         if not have_r:
             r = b_s - np.asarray(op(x), dt)
@@ -275,7 +349,7 @@ def gmres(op, b, restart: int = 32, rtol: float = 1e-12, maxiter: int | None = N
             best_rn = beta
             best_x = x.copy()
         if beta <= target:
-            return _ldexp_arr(x, e2), 0
+            return _finish(x, 0)
         m = min(restart, n)
         V = np.zeros((n, m + 1), dt); H = np.zeros((m + 1, m), dt)
         cs = np.zeros(m, dt); sn = np.zeros(m, dt); g = np.zeros(m + 1, dt); g[0] = beta
@@ -283,6 +357,7 @@ def gmres(op, b, restart: int = 32, rtol: float = 1e-12, maxiter: int | None = N
         V[:, 0] = q0
         j_done = 0
         broke_down = False
+        it_before = it
         for j in range(m):
             it += 1
             w_raw = np.asarray(op(V[:, j]), dt)
@@ -309,6 +384,8 @@ def gmres(op, b, restart: int = 32, rtol: float = 1e-12, maxiter: int | None = N
             j_done = j + 1
             if abs(g[j + 1]) <= target or it >= maxiter:
                 break
+        if it <= it_before:
+            break
         if j_done:
             try:
                 y = np.linalg.solve(np.triu(H[:j_done, :j_done]), g[:j_done])
@@ -330,7 +407,7 @@ def gmres(op, b, restart: int = 32, rtol: float = 1e-12, maxiter: int | None = N
             if not have_r:
                 r = b_s - np.asarray(op(x), dt)
                 beta = _safe_host_norm(r)
-            return _ldexp_arr(best_x, e2), (0 if best_rn <= target else -1)
+            return _finish(best_x, 0 if best_rn <= target else -1)
         if not have_r:
             r = b_s - np.asarray(op(x), dt)
             beta = _safe_host_norm(r)
@@ -338,25 +415,30 @@ def gmres(op, b, restart: int = 32, rtol: float = 1e-12, maxiter: int | None = N
                 raise NonFiniteInput("operator produced non-finite values")
             have_r = True
         if beta <= target:
-            return _ldexp_arr(x, e2), 0
+            return _finish(x, 0)
         if abs(g[j_done]) <= target:
             floor = 10.0 * eps * (anorm * _safe_host_norm(x) + bnorm)
             if beta <= floor or not (beta < 0.8 * prev_true_rn) or it >= maxiter:
-                return _ldexp_arr(best_x, e2), 2
+                return _finish(best_x, 2)
             prev_true_rn = beta
-    return _ldexp_arr(best_x, e2), (0 if best_rn <= target else 1)
+    return _finish(best_x, 0 if best_rn <= target else 1)
 
 
 def block_cg(op, B, X0=None, rtol: float = 1e-7, maxiter: int = 2000):
     """Conjugate gradients on every column of B at once (one block op per step);
     converged columns leave the block.  op must accept (N, p) blocks.
     Returns (X, n_unconverged).  A device B (CuPy) keeps the block on the device."""
-    from ._backend import _asarray, _astype, _cdots, _colnorms, _copy, _dtype_of, _host, _put, _xp, _zeros
+    from ._backend import _asarray, _astype, _cdots, _copy, _dtype_of, _host, _put, _xp, _zeros
+    rtol = _check_tol(rtol, "block_cg: rtol")
+    maxiter = _check_pos_int(maxiter, "block_cg: maxiter")
     B = _asarray(B); vec = len(B.shape) == 1
     if vec:
         B = B[:, None]
     xp = _xp(B)
-    dt = np.result_type(_dtype_of(B), float if xp is None else np.float32)   # device: keeps fp32
+    raw_dt = _dtype_of(B)
+    if raw_dt == object or not (np.issubdtype(raw_dt, np.number) or raw_dt == np.bool_):
+        raise UnsupportedType(f"block_cg: right-hand side B must be numeric, got dtype {raw_dt}")
+    dt = np.result_type(raw_dt, float if xp is None else np.float32)   # device: keeps fp32
     B_w = _astype(B, dt, copy=True)
     Bh = np.asarray(_host(B_w))
     if not np.all(np.isfinite(Bh)):
@@ -394,13 +476,23 @@ def block_cg(op, B, X0=None, rtol: float = 1e-7, maxiter: int = 2000):
                 scales_inv = np.array([2.0 ** (-int(e)) for e in exps], dtype=np.float64)
                 X = X * _astype(_put(scales_inv, B_w), _dtype_of(B_w), copy=False)[None, :]
     AX0 = _asarray(op(X)).reshape(B_w.shape)
+    ax_dt = _dtype_of(AX0)
+    if ax_dt == object or not np.issubdtype(ax_dt, np.number):
+        raise UnsupportedType(f"block_cg: operator returned unsupported dtype {ax_dt}")
+    work_dt = np.result_type(dt, ax_dt)
+    if work_dt != dt:
+        dt = work_dt
+        B_w = _astype(B_w, dt, copy=False)
+        X = _astype(X, dt, copy=False)
+        AX0 = _astype(AX0, dt, copy=False)
+        rtol = max(float(rtol), _tol_floor(dt))
     R = B_w - AX0
     P = _copy(R)
     put = lambda a: _put(a, X)                                   # per-column scalars → X's device
     rr = _cdots(R, R).real
     if not np.all(np.isfinite(rr)):
         raise NonFiniteInput("operator produced non-finite values")
-    tol = rtol * _colnorms(B_w)
+    tol = rtol * _safe_colnorms_any(B_w)
     failed = np.zeros(p_cols, dtype=bool)
     act = np.nonzero(np.sqrt(rr) > tol)[0]
     it_used = 0
@@ -409,6 +501,15 @@ def block_cg(op, B, X0=None, rtol: float = 1e-7, maxiter: int = 2000):
             break
         it_used += 1
         Pa = P[:, act]; AP = _asarray(op(Pa)).reshape(Pa.shape)
+        ap_dt = _dtype_of(AP)
+        if not np.issubdtype(dt, np.complexfloating) and np.issubdtype(ap_dt, np.complexfloating):
+            dt = np.result_type(dt, ap_dt)
+            B_w = _astype(B_w, dt, copy=False)
+            X = _astype(X, dt, copy=False)
+            R = _astype(R, dt, copy=False)
+            P = _astype(P, dt, copy=False)
+            Pa = P[:, act]
+            AP = _astype(AP, dt, copy=False)
         pap = _cdots(Pa, AP).real
         if not np.all(np.isfinite(pap)):
             raise NonFiniteInput("operator produced non-finite values")
@@ -429,8 +530,15 @@ def block_cg(op, B, X0=None, rtol: float = 1e-7, maxiter: int = 2000):
         rr[act] = rr_new
         act = act[np.sqrt(rr_new) > tol[act]]
     # Verify true residual before reporting convergence (0 unconverged requires true residual <= tol)
-    R_true = B_w - _asarray(op(X)).reshape(B_w.shape)
-    rn_true = _colnorms(R_true)
+    AX_end = _asarray(op(X)).reshape(B_w.shape)
+    if not np.issubdtype(dt, np.complexfloating) and np.issubdtype(_dtype_of(AX_end), np.complexfloating):
+        dt = np.result_type(dt, _dtype_of(AX_end))
+        B_w = _astype(B_w, dt, copy=False)
+        X = _astype(X, dt, copy=False)
+        R = _astype(R, dt, copy=False)
+        P = _astype(P, dt, copy=False)
+    R_true = B_w - AX_end
+    rn_true = _safe_colnorms_any(R_true)
     if not np.all(np.isfinite(rn_true)):
         raise NonFiniteInput("operator produced non-finite values")
     missed = np.nonzero((~failed) & (rn_true > tol))[0]
@@ -443,6 +551,15 @@ def block_cg(op, B, X0=None, rtol: float = 1e-7, maxiter: int = 2000):
             if act2.size == 0:
                 break
             Pa = P[:, act2]; AP = _asarray(op(Pa)).reshape(Pa.shape)
+            ap_dt = _dtype_of(AP)
+            if not np.issubdtype(dt, np.complexfloating) and np.issubdtype(ap_dt, np.complexfloating):
+                dt = np.result_type(dt, ap_dt)
+                B_w = _astype(B_w, dt, copy=False)
+                X = _astype(X, dt, copy=False)
+                R = _astype(R, dt, copy=False)
+                P = _astype(P, dt, copy=False)
+                Pa = P[:, act2]
+                AP = _astype(AP, dt, copy=False)
             pap = _cdots(Pa, AP).real
             if not np.all(np.isfinite(pap)):
                 raise NonFiniteInput("operator produced non-finite values")
@@ -463,18 +580,36 @@ def block_cg(op, B, X0=None, rtol: float = 1e-7, maxiter: int = 2000):
             rr[act2] = rr_new
             act2 = act2[np.sqrt(rr_new) > tol[act2]]
         R_true = B_w - _asarray(op(X)).reshape(B_w.shape)
-        rn_true = _colnorms(R_true)
+        rn_true = _safe_colnorms_any(R_true)
         if not np.all(np.isfinite(rn_true)):
             raise NonFiniteInput("operator produced non-finite values")
-    n_unconv = int(np.sum(failed | (rn_true > tol)))
+    unconv_mask = failed | (rn_true > tol)
     if need_scale:
-        if xp is None:
-            for j in range(p_cols):
-                if exps[j] != 0:
-                    X[:, j] = _ldexp_arr(X[:, j], int(exps[j]))
-        else:
-            scales_fwd = np.array([2.0 ** int(e) for e in exps], dtype=np.float64)
-            X = X * _astype(_put(scales_fwd, B_w), _dtype_of(X), copy=False)[None, :]
+        with np.errstate(over="ignore", under="ignore"):
+            if xp is None:
+                for j in range(p_cols):
+                    if exps[j] != 0:
+                        X[:, j] = _ldexp_arr(X[:, j], int(exps[j]))
+            else:
+                scales_fwd = np.array([2.0 ** int(e) if -1022 <= int(e) <= 1023 else math.inf for e in exps],
+                                      dtype=np.float64)
+                X = X * _astype(_put(scales_fwd, B_w), _dtype_of(X), copy=False)[None, :]
+        Xh = np.asarray(_host(X))
+        nonfin_cols = ~np.all(np.isfinite(Xh), axis=0) if Xh.size else np.zeros(p_cols, dtype=bool)
+        if np.any(nonfin_cols):
+            unconv_mask |= nonfin_cols
+            for j in np.nonzero(nonfin_cols)[0]:
+                X[:, j] = 0
+        need_recheck = (exps != 0) & (~unconv_mask)
+        if np.any(need_recheck):
+            B_orig = _astype(B, dt, copy=False)
+            R_orig = B_orig - _asarray(op(X)).reshape(B_orig.shape)
+            rn_orig = _safe_colnorms_any(R_orig)
+            if not np.all(np.isfinite(rn_orig)):
+                raise NonFiniteInput("operator produced non-finite values")
+            tol_orig = rtol * _safe_colnorms_any(B_orig)
+            unconv_mask |= need_recheck & (rn_orig > tol_orig)
+    n_unconv = int(np.sum(unconv_mask))
     return (X[:, 0] if vec else X), n_unconv
 
 
@@ -497,9 +632,21 @@ def eigsh(op, N: int, k: int = 1, which: str = "SA", v0=None, tol: float = 1e-10
     found so far — until the deflated operator holds nothing beyond the k-th
     returned eigenvalue; each round that finds a further copy merges it by an
     exact Rayleigh–Ritz (no extra matvecs) and at most k rounds run."""
-    k = int(k)
+    from ._backend import _xp
+    N = _check_pos_int(N, "eigsh: N")
+    k = _check_pos_int(k, "eigsh: k")
     if k >= N:
         raise InvalidArgument("eigsh needs k < N")
+    if not (isinstance(which, str) and which in ("SA", "LA")):
+        raise InvalidArgument(f"eigsh: which must be 'SA' or 'LA', got {which!r}")
+    tol = _check_tol(tol, "eigsh: tol")
+    maxiter = _check_pos_int(maxiter, "eigsh: maxiter")
+    if ncv is not None:
+        ncv = _check_pos_int(ncv, "eigsh: ncv")
+    if v0 is not None and _xp(v0) is None:
+        v0_arr = np.asarray(v0)
+        if not np.all(np.isfinite(v0_arr)):
+            raise NonFiniteInput("eigsh: v0 contains non-finite values")
     m = min(N, int(ncv)) if ncv is not None else min(N, max(2 * k + 16, 36))
     m = max(m, min(N, k + 2))
     info = {}
@@ -556,7 +703,11 @@ def _eigsh_run(op, N, k, which, v0, tol, maxiter, m, ceiling=None, margin=0.0, s
     Krylov window (its leading j×j blocks are the j-step Lanczos matrices).
     With ``s_op`` given, v0 is a ready start vector (the basis' device and
     dtype) and s_op the known operator scale: no probe matvec is spent."""
-    from ._backend import _asarray, _astype, _colnorms, _device_ref, _dtype_of, _host, _norm, _put, _to, _xp, _zeros
+    from ._backend import _asarray, _astype, _device_ref, _dtype_of, _host, _norm, _put, _to, _xp, _zeros
+    if not (isinstance(which, str) and which in ("SA", "LA")):
+        raise InvalidArgument(f"eigsh: which must be 'SA' or 'LA', got {which!r}")
+    maxiter = _check_pos_int(maxiter, "eigsh: maxiter")
+    tol = _check_tol(tol, "eigsh: tol")
     rng = np.random.default_rng(seed)
     if s_op is None:
         q = probe = None
@@ -587,6 +738,27 @@ def _eigsh_run(op, N, k, which, v0, tol, maxiter, m, ceiling=None, margin=0.0, s
     q = _astype(q, dt) / nq0
     qscale = 1.0                                     # the size q had before orthogonalization
     xq = _xp(q)
+    exp2 = 0
+    if xq is None and math.isfinite(s_op) and s_op > 0.0 and not (1e-100 <= s_op <= 1e100):
+        _, exp2 = math.frexp(s_op)
+        op_orig = op
+        op = lambda x, _op=op_orig, _e=-exp2: _ldexp_arr(np.asarray(_op(x)), _e)
+        s_op = math.ldexp(s_op, -exp2)
+        if pending is not None:
+            pending = _ldexp_arr(pending, -exp2)
+        if ceiling is not None:
+            ceiling = math.ldexp(ceiling, -exp2)
+            margin = math.ldexp(margin, -exp2)
+
+    def _ret(th_r, X_r, AX_r, st_r, sc_r, tl_r):
+        if exp2 != 0:
+            th_r = _ldexp_arr(th_r, exp2)
+            AX_r = _ldexp_arr(AX_r, exp2)
+            sc_r = math.ldexp(sc_r, exp2) if sc_r != 0.0 else 0.0
+            if info is not None and "T0" in info:
+                info["T0"] = _ldexp_arr(info["T0"], exp2)
+        return th_r, X_r, AX_r, st_r, sc_r, tl_r
+
     put = (lambda a: a) if xq is None else (lambda a: _to(a, q))   # host → the basis' device AND dtype
     H = (lambda X: X.conj().T) if xq is None else (lambda X: xq.conj(X).T)   # conjugate transpose
     V = _zeros((N, m), dt, q); AV = _zeros((N, m), dt, q); j = 0
@@ -627,7 +799,7 @@ def _eigsh_run(op, N, k, which, v0, tol, maxiter, m, ceiling=None, margin=0.0, s
             V[:, j] = q; AV[:, j] = Aq; j += 1
             q = Aq; qscale = s_op
         if j == 0:
-            return np.zeros(0), V[:, :0], AV[:, :0], ("below" if ceiling is not None else "converged"), 0.0, tol
+            return _ret(np.zeros(0), V[:, :0], AV[:, :0], ("below" if ceiling is not None else "converged"), 0.0, tol)
         Vj, AVj = (V, AV) if j == m else (V[:, :j], AV[:, :j])
         T = _host(H(Vj) @ AVj); T = 0.5 * (T + T.conj().T)
         if not np.all(np.isfinite(T)):
@@ -638,7 +810,7 @@ def _eigsh_run(op, N, k, which, v0, tol, maxiter, m, ceiling=None, margin=0.0, s
         o = np.argsort(sign * th); th, Y = th[o], Y[:, o]
         kc = min(k, j)
         Yk = put(Y[:, :kc]); X = Vj @ Yk; AX = AVj @ Yk
-        res = _colnorms(AX - X * put(th[:kc]))
+        res = _safe_colnorms_any(AX - X * put(th[:kc]))
         scale = float(np.abs(th).max())                          # relative: A → cA covariant
         s_op = max(s_op, scale)
         if ceiling is not None:
@@ -648,22 +820,22 @@ def _eigsh_run(op, N, k, which, v0, tol, maxiter, m, ceiling=None, margin=0.0, s
                 still = still + 1 if th0_prev is not None and abs(th[0] - th0_prev) < margin else 0
                 th0_prev = th[0]
                 if not found and (still >= 3 or exhausted):
-                    return th[:kc], X, AX, "below", scale, tol   # stalled at or under the ceiling
+                    return _ret(th[:kc], X, AX, "below", scale, tol)   # stalled at or under the ceiling
             elif not found and (better + res[0] <= cb + margin or m >= N or exhausted):
-                return th[:kc], X, AX, "below", scale, tol
+                return _ret(th[:kc], X, AX, "below", scale, tol)
             if first:                                            # short window done
                 first = False
                 if not found and cb - better > 0.35 * res[0]:
-                    return th[:kc], X, AX, "below", scale, tol   # nowhere near the ceiling
+                    return _ret(th[:kc], X, AX, "below", scale, tol)   # nowhere near the ceiling
                 continue                                         # close: extend the same sequence
         if np.all(res <= tol * scale) or m >= N or exhausted:       # m = N or subspace exhausted: exact
-            return th[:kc], X, AX, "converged", scale, tol
+            return _ret(th[:kc], X, AX, "converged", scale, tol)
         Yk = put(Y[:, :keep])                                      # thick restart: keep wanted Ritz pairs
         V[:, :keep] = V @ Yk; AV[:, :keep] = AV @ Yk; j = keep
         r_all = AV[:, :k] - V[:, :k] * put(th[:k])                 # continue from the worst wanted residual
-        rn = _colnorms(r_all); i = int(np.argmax(rn))
+        rn = _safe_colnorms_any(r_all); i = int(np.argmax(rn))
         q = r_all[:, i]; qscale = float(rn[i])
-    return th[:k], V[:, :k], AV[:, :k], "unconverged", float(np.abs(th).max()), tol
+    return _ret(th[:k], V[:, :k], AV[:, :k], "unconverged", float(np.abs(th).max()), tol)
 
 
 def _crossing_step(T0, ceiling, which, margin):
@@ -750,7 +922,12 @@ def _complete_multiplicity(op, N, k, which, th, X, AX, tol, scale, maxiter=300, 
         Z[:, nz] = x; AZ[:, nz] = ax; nz += 1
         Zc, AZc = Z[:, :nz], AZ[:, :nz]
         T = _host(H(Zc) @ AZc); T = 0.5 * (T + T.conj().T)
-        w, Y = np.linalg.eigh(T)
+        if xq is None and math.isfinite(scale) and scale > 0.0 and not (1e-100 <= scale <= 1e100):
+            _, e2_cm = math.frexp(scale)
+            w_s, Y = np.linalg.eigh(_ldexp_arr(T, -e2_cm))
+            w = _ldexp_arr(w_s, e2_cm)
+        else:
+            w, Y = np.linalg.eigh(T)
         o = np.argsort(sign * w)[:k]
         th, Yk = w[o], put(Y[:, o])
         X = Zc @ Yk; AX = AZc @ Yk
@@ -838,10 +1015,15 @@ def hessenberg(M):
 
 def _check_hermitian_polish(A, mv, N, dense):
     """Verify the symmetric=True declaration of Rayleigh polishing."""
-    from ._backend import _host, _probe_operator, _put
+    from ._backend import _host, _probe_operator, _put, _safe_host_norm
     if dense:
-        normA = float(np.linalg.norm(A))
-        ok = np.allclose(A, A.conj().T, atol=1e-10 * normA)
+        normA = _safe_host_norm(A)
+        if normA > 0.0 and not (1e-100 <= normA <= 1e100):
+            _, e2 = math.frexp(normA)
+            As = _ldexp_arr(A, -e2)
+            ok = np.allclose(As, As.conj().T, atol=1e-10 * math.ldexp(normA, -e2))
+        else:
+            ok = np.allclose(A, A.conj().T, atol=1e-10 * normA)
     else:
         k = np.arange(N)
         u = np.cos(0.7 * k) + 0.1
@@ -854,8 +1036,8 @@ def _check_hermitian_polish(A, mv, N, dense):
         Au = np.asarray(_host(mv(ud)))
         Aw = np.asarray(_host(mv(wd)))
         lhs, rhs = np.vdot(Au, w), np.vdot(u, Aw)
-        scale = (np.linalg.norm(Au) * np.linalg.norm(w)
-                 + np.linalg.norm(u) * np.linalg.norm(Aw))
+        scale = (_safe_host_norm(Au) * float(np.linalg.norm(w))
+                 + float(np.linalg.norm(u)) * _safe_host_norm(Aw))
         ok = abs(lhs - rhs) <= 1e-9 * scale + 1e-300
     if not ok:
         raise DomainError("rayleigh_polish(symmetric=True) got a non-Hermitian "
@@ -865,11 +1047,14 @@ def _check_hermitian_polish(A, mv, N, dense):
 def _rayleigh_run(A, sigma, N, iters, v0, seed, tol, symmetric, stacklevel=2, scale_free=False):
     """Shared Rayleigh-quotient / shifted-inverse-iteration kernel (solve & operator.condition)."""
     import warnings
-    if int(iters) != iters or iters < 0:
+    from ._backend import _safe_host_norm, _unit_and_norm
+    if isinstance(iters, (bool, np.bool_)) or int(iters) != iters or iters < 0:
         raise InvalidArgument(f"rayleigh_polish needs an integer iters >= 0, got {iters!r}")
-    if not tol >= 0:
-        raise InvalidArgument(f"rayleigh_polish needs tol >= 0, got {tol!r}")
+    tol = _check_tol(tol, "rayleigh_polish: tol")
     iters = int(iters)
+    sigma = float(sigma)
+    if not math.isfinite(sigma):
+        raise NonFiniteInput(f"rayleigh_polish: sigma must be finite, got {sigma!r}")
     dense = not callable(A)
     rmv = None
     if dense:
@@ -877,6 +1062,8 @@ def _rayleigh_run(A, sigma, N, iters, v0, seed, tol, symmetric, stacklevel=2, sc
         A = A.astype(complex if np.iscomplexobj(A) else float, copy=False)
         if A.ndim != 2 or A.shape[0] != A.shape[1]:
             raise ShapeError(f"rayleigh_polish needs a square matrix, got shape {A.shape}")
+        if not np.all(np.isfinite(A)):
+            raise NonFiniteInput("rayleigh_polish: matrix A contains non-finite entries")
         N = A.shape[0]
         mv = lambda x: A @ x
         if not symmetric:
@@ -895,13 +1082,40 @@ def _rayleigh_run(A, sigma, N, iters, v0, seed, tol, symmetric, stacklevel=2, sc
     if v0 is not None:
         v0 = np.asarray(v0)
         v = v0.astype(complex if np.iscomplexobj(v0) else float)
+        if not np.all(np.isfinite(v)):
+            raise NonFiniteInput("rayleigh_polish: v0 contains non-finite entries")
     else:
         v = rng.standard_normal(N)
-    v = v / np.linalg.norm(v)
-    sigma = float(sigma)
+    v, nv0 = _unit_and_norm(v)
+    if nv0 == 0.0:
+        raise InvalidArgument("rayleigh_polish: v0 must be non-zero")
     I = np.eye(N) if dense else None
     state = dict(checked=not symmetric)
     stats = dict(solves=0, scale=0.0)
+
+    Av = np.array(mv(v), copy=True)
+    nAv0 = _safe_host_norm(Av)
+    if not math.isfinite(nAv0):
+        raise NonFiniteInput("operator produced non-finite values")
+    s0 = max(abs(sigma), nAv0)
+    exp2 = 0
+    if s0 > 0.0 and not (1e-100 <= s0 <= 1e100):
+        _, exp2 = math.frexp(s0)
+        if dense:
+            A = _ldexp_arr(A, -exp2)
+            mv = lambda x, _A=A: _A @ x
+            if not symmetric:
+                AH = A.conj().T
+                rmv = lambda x, _AH=AH: _AH @ x
+        else:
+            mv_orig = mv
+            mv = lambda x, _mv=mv_orig, _e=-exp2: _ldexp_arr(np.asarray(_mv(x)), _e)
+            if rmv is not None:
+                rmv_orig = rmv
+                rmv = lambda x, _rmv=rmv_orig, _e=-exp2: _ldexp_arr(np.asarray(_rmv(x)), _e)
+        sigma = math.ldexp(sigma, -exp2)
+        Av = _ldexp_arr(Av, -exp2)
+        nAv0 = math.ldexp(nAv0, -exp2)
 
     def shifted_solve(shift, x, adjoint=False):
         stats["solves"] += 1
@@ -923,10 +1137,10 @@ def _rayleigh_run(A, sigma, N, iters, v0, seed, tol, symmetric, stacklevel=2, sc
             if info < 0:
                 return None
         y = np.asarray(y)
-        ny = float(np.linalg.norm(y))
+        qy, ny = _unit_and_norm(y)
         if not (np.isfinite(ny) and ny > 0.0):
             return None
-        return y / ny
+        return qy
 
     def quotient(x, Ax, u):
         lam1 = float(np.real(np.vdot(x, Ax))) if (
@@ -946,9 +1160,9 @@ def _rayleigh_run(A, sigma, N, iters, v0, seed, tol, symmetric, stacklevel=2, sc
         _, Wb = np.linalg.eigh(Wk.conj().T @ (Rm.conj().T @ Rm) @ Wk)
         coeff = Wk @ Wb[:, 0]
         w = Vm @ coeff
-        nw = float(np.linalg.norm(w))
-        bound = float(np.linalg.norm(Rm @ coeff)) / nw + 1e-14 * float(
-            np.linalg.norm(AVm) * np.linalg.norm(coeff)) / nw
+        nw = _safe_host_norm(w)
+        bound = _safe_host_norm(Rm @ coeff) / nw + 1e-14 * (
+            _safe_host_norm(AVm) * _safe_host_norm(coeff)) / nw
         return bound, w / nw
 
     def farther_than_certified(lam, bound):
@@ -970,12 +1184,11 @@ def _rayleigh_run(A, sigma, N, iters, v0, seed, tol, symmetric, stacklevel=2, sc
     u = None
     r_fixed = rho_prev = None
     in_basin = False
-    Av = np.array(mv(v), copy=True)
-    stats["scale"] = max(stats["scale"], float(np.linalg.norm(Av)))
-    unit = max(abs(sigma), stats["scale"], 1e-300) if scale_free else 1.0
+    stats["scale"] = max(stats["scale"], nAv0)
+    unit = max(abs(sigma), stats["scale"], 1e-300) if scale_free else math.ldexp(1.0, max(-1022, min(1023, -exp2)))
     Vs, AVs = ([v], [Av]) if symmetric else (None, None)
     for _ in range(iters - 1 if left else iters):
-        if np.linalg.norm(Av - lam * v) <= 1e-14 * max(unit, abs(lam)):
+        if _safe_host_norm(Av - lam * v) <= 1e-14 * max(unit, abs(lam)):
             break
         if not state["checked"]:
             _check_hermitian_polish(A, mv, N, dense)
@@ -995,9 +1208,9 @@ def _rayleigh_run(A, sigma, N, iters, v0, seed, tol, symmetric, stacklevel=2, sc
                 Av = np.array(mv(v), copy=True)
             break
         Avn = np.array(mv(vn), copy=True)
-        stats["scale"] = max(stats["scale"], float(np.linalg.norm(Avn)))
+        stats["scale"] = max(stats["scale"], _safe_host_norm(Avn))
         theta = quotient(vn, Avn, None)
-        res = float(np.linalg.norm(Avn - theta * vn))
+        res = _safe_host_norm(Avn - theta * vn)
         if Vs is not None:
             Vs.append(vn)
             AVs.append(Avn)
@@ -1026,8 +1239,8 @@ def _rayleigh_run(A, sigma, N, iters, v0, seed, tol, symmetric, stacklevel=2, sc
             left_failed = 1.0
         else:
             AHu = np.array(rmv(u), copy=True)
-            u_rel = float(np.linalg.norm(AHu - lam * u)) / max(
-                unit, abs(lam), float(np.linalg.norm(AHu)))
+            nAHu = _safe_host_norm(AHu)
+            u_rel = _safe_host_norm(AHu - lam * u) / max(unit, abs(lam), nAHu)
             if not u_rel <= 1e-3:
                 left_failed = u_rel
                 u = None
@@ -1035,18 +1248,29 @@ def _rayleigh_run(A, sigma, N, iters, v0, seed, tol, symmetric, stacklevel=2, sc
                 c = np.vdot(u, v)
                 if abs(c) > 1e-6:
                     lam = float(np.real(np.vdot(u, Av) / c))
+    far_bound = None
     if symmetric and Vs is not None and len(Vs) > 1:
         bound, _ = span_bound(Vs, AVs)
         if farther_than_certified(lam, bound):
-            warnings.warn(
-                f"rayleigh_polish converged to lam = {lam!r}, which is not the "
-                f"eigenvalue nearest sigma = {sigma!r} (an eigenvalue lies within "
-                f"{bound:.2e} of sigma); pass a closer sigma or more iters",
-                RuntimeWarning, stacklevel=stacklevel)
-    nAv = float(np.linalg.norm(Av))
-    stats["residual"] = float(np.linalg.norm(Av - lam * v))
-    stats["scale"] = max(stats["scale"], nAv)
-    rel = stats["residual"] / max(unit, abs(lam), nAv)
+            far_bound = math.ldexp(bound, exp2) if exp2 else bound
+    nAv = _safe_host_norm(Av)
+    res_scaled = _safe_host_norm(Av - lam * v)
+    scale_scaled = max(stats["scale"], nAv)
+    rel = res_scaled / max(unit, abs(lam), nAv)
+    if exp2 != 0:
+        lam = math.ldexp(lam, exp2)
+        sigma = math.ldexp(sigma, exp2)
+        stats["residual"] = math.ldexp(res_scaled, exp2)
+        stats["scale"] = math.ldexp(scale_scaled, exp2)
+    else:
+        stats["residual"] = res_scaled
+        stats["scale"] = scale_scaled
+    if far_bound is not None:
+        warnings.warn(
+            f"rayleigh_polish converged to lam = {lam!r}, which is not the "
+            f"eigenvalue nearest sigma = {sigma!r} (an eigenvalue lies within "
+            f"{far_bound:.2e} of sigma); pass a closer sigma or more iters",
+            RuntimeWarning, stacklevel=stacklevel)
     if not rel <= 1e-3:
         warnings.warn(
             f"rayleigh_polish did not converge to a real eigenpair: relative "

@@ -14,7 +14,7 @@ from __future__ import annotations
 import math
 import numpy as np
 
-from .errors import DomainError, NonFiniteInput
+from .errors import DomainError, NonFiniteInput, PrecisionLoss
 
 _PADE13 = tuple(
     float(math.factorial(26 - k) // (math.factorial(k) * math.factorial(13 - k)))
@@ -236,68 +236,134 @@ def _eval_callable_array(f, z: np.ndarray) -> np.ndarray:
 def _funm_cluster_block(T_cc: np.ndarray, f) -> np.ndarray:
     """Evaluate f(T_cc) on a single clustered upper-triangular Schur block T_cc."""
     q = T_cc.shape[0]
+    diag_vals = np.diag(T_cc)
+    try:
+        f_diag = _eval_callable_array(f, np.asarray(diag_vals, dtype=complex))
+    except Exception as exc:
+        raise NonFiniteInput("f failed to evaluate on Ritz eigenvalue") from exc
+    if not np.all(np.isfinite(f_diag)):
+        raise NonFiniteInput("f evaluated to non-finite value on Ritz eigenvalue")
     if q == 1:
-        val = _eval_callable_array(f, np.array([T_cc[0, 0]], dtype=complex))[0]
-        if not np.isfinite(val):
-            raise NonFiniteInput("f evaluated to non-finite value on Ritz eigenvalue")
-        return np.array([[val]], dtype=complex)
+        return np.array([[f_diag[0]]], dtype=complex)
 
     mu = complex(np.trace(T_cc) / q)
     Nc = T_cc - mu * np.eye(q, dtype=complex)
     eps = float(np.finfo(float).eps)
-    tnorm = max(float(np.linalg.norm(T_cc, 1)), 1.0)
+    tnorm = max(float(np.linalg.norm(T_cc, 1)), 1e-300)
 
-    # Precompute powers Nc^r until negligible
+    # Precompute non-negligible powers Nc^r
     max_deg = min(max(3 * q + 8, 20), 64)
     powers = [np.eye(q, dtype=complex)]
     cur = np.eye(q, dtype=complex)
     for _ in range(1, max_deg + 1):
         cur = cur @ Nc
-        powers.append(cur)
         if float(np.linalg.norm(cur, 1)) <= 1e-2 * eps * tnorm:
             break
+        powers.append(cur)
     deg = len(powers) - 1
+    if deg == 0:
+        return f_diag[0] * np.eye(q, dtype=complex)
+
+    try:
+        f_mu = complex(_eval_callable_array(f, np.array([mu], dtype=complex))[0])
+        has_f_mu = bool(np.isfinite(f_mu.real) and np.isfinite(f_mu.imag))
+    except Exception:
+        f_mu = 0.0j
+        has_f_mu = False
 
     # Choose circle radius rho > max|diag(Nc)| and safely inside f's domain of analyticity
-    spread = float(np.max(np.abs(np.diag(Nc))))
-    rho = max(4.0 * spread, 0.125 * max(abs(mu), 1.0), 1e-2)
+    spread = float(np.max(np.abs(diag_vals - mu)))
+    mu_scale = abs(mu) if abs(mu) > 0.0 else max(tnorm, 1.0)
+    rho = max(4.0 * spread, 0.125 * mu_scale)
+    rho_min = max(1.25 * spread, 1e-13 * mu_scale)
     M = max(64, 1 << int(math.ceil(math.log2(max(2 * deg + 16, 64)))))
     ang = 2.0 * math.pi * np.arange(M) / M
     unit_circle = np.exp(1j * ang)
 
-    coeffs = None
-    for _ in range(24):
-        if rho <= max(spread * 1.05, 1e-13 * max(abs(mu), 1.0)):
-            break
-        z = mu + rho * unit_circle
+    def _probe_circle(rad: float):
+        z = mu + rad * unit_circle
         try:
             fz = _eval_callable_array(f, z)
         except Exception:
-            rho *= 0.5
-            continue
+            return None
         if not np.all(np.isfinite(fz)):
-            rho *= 0.5
-            continue
+            return None
         hat = np.fft.fft(fz) / M
-        # Check spectral decay at Nyquist modes to ensure contour did not cross a singularity or branch cut
         fmax = max(float(np.max(np.abs(fz))), 1e-300)
-        nyq = float(np.max(np.abs(hat[M // 2 - 2:M // 2 + 3])))
-        if nyq <= 1e-10 * fmax or rho <= 4.0 * max(spread, 1e-4):
-            # c_r = f^(r)(mu) / r! = hat[r] / rho^r
-            # Note: numpy fft computes sum_k f(mu + rho e^{i theta_k}) e^{-i r theta_k}, exact match!
-            rho_pows = rho ** np.arange(deg + 1)
-            coeffs = hat[:deg + 1] / rho_pows
+        # Check BOTH Nyquist modes AND all negative Laurent harmonics hat[M//2 - 2:]:
+        # any pole or branch cut inside |z - mu| < rad excites negative harmonics c_{-k}.
+        upper = float(np.max(np.abs(hat[M // 2 - 2:])))
+        if upper > 1e-10 * fmax:
+            return None
+        if has_f_mu and abs(hat[0] - f_mu) > 1e-9 * max(abs(f_mu), fmax):
+            return None
+        c = hat[:deg + 1] / (rad ** np.arange(deg + 1))
+        F_cand = np.zeros((q, q), dtype=complex)
+        for r_idx in range(deg + 1):
+            F_cand += c[r_idx] * powers[r_idx]
+        if not np.all(np.isfinite(F_cand)):
+            return None
+        return F_cand, fmax
+
+    F_best = None
+    for _ in range(44):
+        if rho <= rho_min:
             break
+        res1 = _probe_circle(rho)
+        if res1 is not None:
+            F1, fmax1 = res1
+            # Verify radial stability on a smaller circle so poles inside the contour cannot alias
+            rho2 = max(0.5 * rho, 1.5 * spread)
+            if rho2 > rho_min and rho2 < 0.85 * rho:
+                res2 = _probe_circle(rho2)
+                if res2 is not None:
+                    F2, fmax2 = res2
+                    fnorm = max(float(np.linalg.norm(F1, 1)), float(np.linalg.norm(F2, 1)),
+                                1e-12 * min(fmax1, fmax2), 1e-300)
+                    if float(np.linalg.norm(F1 - F2, 1)) <= 1e-7 * fnorm:
+                        F_best = F2 if rho2 >= 1e-4 * mu_scale else F1
+                        break
+            elif spread > 0.0 and rho <= 2.5 * spread:
+                F_best = F1
+                break
         rho *= 0.5
 
-    if coeffs is None:
-        raise DomainError("callable f is not analytic or finite around defective eigenvalue cluster")
+    if F_best is None and spread > 0.0:
+        # Sub-split cluster if a singularity lay between distinct clustered eigenvalues
+        T_sub = T_cc.copy()
+        U_sub = np.eye(q, dtype=complex)
+        sub_blocks = _cluster_and_order_schur(T_sub, U_sub, 0.1 * spread)
+        if len(sub_blocks) > 1:
+            F_sub = _eval_ordered_schur_blocks(T_sub, sub_blocks, f)
+            out_sub = U_sub @ F_sub @ U_sub.conj().T
+            if not np.all(np.isfinite(out_sub)):
+                raise NonFiniteInput("f(H_m) produced non-finite values on cluster block")
+            return out_sub
 
-    F = np.zeros((q, q), dtype=complex)
-    for r in range(deg + 1):
-        F += coeffs[r] * powers[r]
-    if not np.all(np.isfinite(F)):
-        raise NonFiniteInput("f(H_m) produced non-finite values on cluster block")
+    if F_best is None:
+        raise PrecisionLoss("callable f is not analytic or cannot be certified around defective eigenvalue cluster")
+
+    return F_best
+
+
+def _eval_ordered_schur_blocks(T: np.ndarray, blocks, f) -> np.ndarray:
+    """Evaluate f(T) on upper-triangular T given ordered disjoint diagonal blocks."""
+    m = T.shape[0]
+    nb = len(blocks)
+    F = np.zeros((m, m), dtype=complex)
+    for a0, a1 in blocks:
+        F[a0:a1, a0:a1] = _funm_cluster_block(T[a0:a1, a0:a1], f)
+    for d in range(1, nb):
+        for bi in range(nb - d):
+            bj = bi + d
+            r0, r1 = blocks[bi]
+            c0, c1 = blocks[bj]
+            T_ij = T[r0:r1, c0:c1]
+            rhs = F[r0:r1, r0:r1] @ T_ij - T_ij @ F[c0:c1, c0:c1]
+            for bk in range(bi + 1, bj):
+                k0, k1 = blocks[bk]
+                rhs += F[r0:r1, k0:k1] @ T[k0:k1, c0:c1] - T[r0:r1, k0:k1] @ F[k0:k1, c0:c1]
+            F[r0:r1, c0:c1] = _solve_sylvester_tri(T[r0:r1, r0:r1], T[c0:c1, c0:c1], rhs)
     return F
 
 
@@ -346,25 +412,10 @@ def funm_hessenberg_e1(Hm: np.ndarray, f, *, exp_scale: complex | float | None =
 
     # Defective / near-defective path: Complex Schur + Cluster Ordering + Block Parlett
     T, U = complex_schur_hessenberg(Hm)
-    scale = max(float(np.linalg.norm(T, "fro")), 1.0)
-    gap = 0.05 * scale
+    scale = float(np.linalg.norm(T, "fro"))
+    gap = 0.05 * (scale if scale > 0.0 else 1.0)
     blocks = _cluster_and_order_schur(T, U, gap)
-    nb = len(blocks)
-    F = np.zeros((m, m), dtype=complex)
-    for a0, a1 in blocks:
-        F[a0:a1, a0:a1] = _funm_cluster_block(T[a0:a1, a0:a1], f)
-    # Block Parlett recurrence by superdiagonal block distance d = 1 .. nb - 1
-    for d in range(1, nb):
-        for bi in range(nb - d):
-            bj = bi + d
-            r0, r1 = blocks[bi]
-            c0, c1 = blocks[bj]
-            T_ij = T[r0:r1, c0:c1]
-            rhs = F[r0:r1, r0:r1] @ T_ij - T_ij @ F[c0:c1, c0:c1]
-            for bk in range(bi + 1, bj):
-                k0, k1 = blocks[bk]
-                rhs += F[r0:r1, k0:k1] @ T[k0:k1, c0:c1] - T[r0:r1, k0:k1] @ F[k0:k1, c0:c1]
-            F[r0:r1, c0:c1] = _solve_sylvester_tri(T[r0:r1, r0:r1], T[c0:c1, c0:c1], rhs)
+    F = _eval_ordered_schur_blocks(T, blocks, f)
     # f(Hm) e_1 = U F U^H e_1 = U (F @ conj(U[0, :]))
     out = U @ (F @ U[0, :].conj())
     if not np.all(np.isfinite(out)):

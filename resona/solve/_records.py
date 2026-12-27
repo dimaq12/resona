@@ -2,9 +2,148 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from fractions import Fraction as _Fr
+import math
 from typing import Any, Optional
 
+import numpy as np
+
 __all__ = ["RavineResult", "RootsResult", "RayleighResult"]
+
+
+def _isqrt_ceil_frac(r2: _Fr) -> _Fr:
+    """Exact rational upper bound R >= sqrt(r2) for non-negative Fraction r2 (never overflows float)."""
+    r2 = _Fr(r2)
+    if r2 <= 0:
+        return _Fr(0)
+    num, den = r2.numerator, r2.denominator
+    k = max(64, (den.bit_length() - num.bit_length()) // 2 + 64)
+    if k >= 0:
+        q = ((num << (2 * k)) + den - 1) // den
+        s = math.isqrt(q)
+        if s * s < q:
+            s += 1
+        return _Fr(s, 1 << k)
+    sh = -k
+    den_s = den << (2 * sh)
+    q = (num + den_s - 1) // den_s
+    s = math.isqrt(q)
+    if s * s < q:
+        s += 1
+    return _Fr(s << sh)
+
+
+def _complex_accept_radius_f64(cen: complex, rad: float) -> float:
+    """Exact float64 acceptance radius around complex center cen for isolating radius rad."""
+    if not (math.isfinite(cen.real) and math.isfinite(cen.imag) and math.isfinite(rad)):
+        return math.inf
+    with np.errstate(all="ignore"):
+        mag = max(abs(cen.real), abs(cen.imag), abs(cen), 1e-300)
+        if not math.isfinite(mag):
+            return math.inf
+        r1 = float(np.nextafter(rad, np.inf))
+        sp = float(np.spacing(mag))
+        return float(np.nextafter(r1 + sp, np.inf))
+
+
+class _ExactComplex:
+    """Hashable exact Gaussian rational re + im*i for sub-ULP / post-float64 complex roots."""
+    __slots__ = ("real", "imag")
+
+    def __init__(self, real, imag=0):
+        self.real = _Fr(real)
+        self.imag = _Fr(imag)
+
+    @property
+    def re(self) -> _Fr:
+        return self.real
+
+    @property
+    def im(self) -> _Fr:
+        return self.imag
+
+    def __complex__(self) -> complex:
+        return complex(float(self.real), float(self.imag))
+
+    def __abs__(self) -> float:
+        return math.hypot(float(self.real), float(self.imag))
+
+    def conjugate(self) -> "_ExactComplex":
+        return _ExactComplex(self.real, -self.imag)
+
+    def _coerce(self, other):
+        if isinstance(other, _ExactComplex):
+            return other.real, other.imag
+        if isinstance(other, (bool, np.bool_)):
+            return None
+        if isinstance(other, (int, np.integer, _Fr)):
+            return _Fr(other), _Fr(0)
+        if isinstance(other, (float, np.floating)):
+            fv = float(other)
+            return (_Fr(fv), _Fr(0)) if math.isfinite(fv) else None
+        if isinstance(other, (complex, np.complexfloating)):
+            zr, zi = float(other.real), float(other.imag)
+            return (_Fr(zr), _Fr(zi)) if (math.isfinite(zr) and math.isfinite(zi)) else None
+        return None
+
+    def __eq__(self, other) -> bool:
+        c = self._coerce(other)
+        if c is None:
+            return False
+        return self.real == c[0] and self.imag == c[1]
+
+    def __hash__(self) -> int:
+        if self.imag == 0:
+            return hash(self.real)
+        try:
+            fr, fi = float(self.real), float(self.imag)
+            if math.isfinite(fr) and math.isfinite(fi) and _Fr(fr) == self.real and _Fr(fi) == self.imag:
+                return hash(complex(fr, fi))
+        except OverflowError:
+            pass
+        return hash((self.real, self.imag))
+
+    def __neg__(self) -> "_ExactComplex":
+        return _ExactComplex(-self.real, -self.imag)
+
+    def __add__(self, other):
+        c = self._coerce(other)
+        if c is None:
+            return NotImplemented
+        return _ExactComplex(self.real + c[0], self.imag + c[1])
+
+    __radd__ = __add__
+
+    def __sub__(self, other):
+        c = self._coerce(other)
+        if c is None:
+            return NotImplemented
+        return _ExactComplex(self.real - c[0], self.imag - c[1])
+
+    def __rsub__(self, other):
+        c = self._coerce(other)
+        if c is None:
+            return NotImplemented
+        return _ExactComplex(c[0] - self.real, c[1] - self.imag)
+
+    def __mul__(self, other):
+        c = self._coerce(other)
+        if c is None:
+            return NotImplemented
+        return _ExactComplex(self.real * c[0] - self.imag * c[1], self.real * c[1] + self.imag * c[0])
+
+    __rmul__ = __mul__
+
+    def __truediv__(self, other):
+        c = self._coerce(other)
+        if c is None:
+            return NotImplemented
+        den = c[0] * c[0] + c[1] * c[1]
+        return _ExactComplex((self.real * c[0] + self.imag * c[1]) / den,
+                             (self.imag * c[0] - self.real * c[1]) / den)
+
+    def __repr__(self) -> str:
+        return f"ExactComplex({self.real!r}, {self.imag!r})"
 
 
 @dataclass(frozen=True)
@@ -109,6 +248,8 @@ class RootsResult:
         def _to_exact_real(v):
             if isinstance(v, (bool, np.bool_)):
                 return None
+            if isinstance(v, _ExactComplex):
+                return v.real if v.imag == 0 else None
             if isinstance(v, Fr):
                 return v
             if isinstance(v, (int, np.integer)):
@@ -124,6 +265,32 @@ class RootsResult:
                 return Fr(float(v.real))
             return None
 
+        def _to_exact_complex(v):
+            if isinstance(v, (bool, np.bool_)):
+                return None
+            if isinstance(v, _ExactComplex):
+                return (v.real, v.imag)
+            if hasattr(v, "re") and hasattr(v, "im") and not isinstance(v, (int, float, complex, Fr)):
+                return (Fr(v.re), Fr(v.im))
+            if isinstance(v, tuple) and len(v) == 2:
+                try:
+                    return (Fr(v[0]), Fr(v[1]))
+                except (TypeError, ValueError):
+                    return None
+            if isinstance(v, Fr):
+                return (v, Fr(0))
+            if isinstance(v, (int, np.integer)):
+                return (Fr(int(v)), Fr(0))
+            if isinstance(v, Decimal):
+                return (Fr(v), Fr(0)) if v.is_finite() else None
+            if isinstance(v, (float, np.floating)):
+                fv = float(v)
+                return (Fr(fv), Fr(0)) if math.isfinite(fv) else None
+            if isinstance(v, (complex, np.complexfloating)):
+                zr, zi = float(v.real), float(v.imag)
+                return (Fr(zr), Fr(zi)) if (math.isfinite(zr) and math.isfinite(zi)) else None
+            return None
+
         hits = [0] * len(ivs)
         for k, z in enumerate(claimed_list):
             if isinstance(z, (bool, np.bool_)):
@@ -132,28 +299,52 @@ class RootsResult:
             for i, iv in enumerate(ivs):
                 if hits[i] >= caps[i]:
                     continue
-                if isinstance(iv[0], Fr) or (not f64_sep and exact_ivs is not None and isinstance(exact_ivs[i][0], Fr)):
-                    elo, ehi = exact_ivs[i] if exact_ivs is not None else iv
+                eiv = exact_ivs[i] if exact_ivs is not None else None
+                if not f64_sep and eiv is not None:
+                    if isinstance(eiv[0], Fr):
+                        elo, ehi = eiv
+                        zr = _to_exact_real(z)
+                        ok = (zr is not None and elo <= zr <= ehi)
+                    else:
+                        (cx, cy), r2n = eiv
+                        zc_ex = _to_exact_complex(z)
+                        ok = (zc_ex is not None and (zc_ex[0] - cx) ** 2 + (zc_ex[1] - cy) ** 2 <= r2n)
+                elif isinstance(iv[0], Fr):
+                    elo, ehi = eiv if (eiv is not None and isinstance(eiv[0], Fr)) else iv
                     zr = _to_exact_real(z)
                     ok = (zr is not None and elo <= zr <= ehi)
+                elif isinstance(iv[0], _ExactComplex):
+                    if eiv is not None and not isinstance(eiv[0], Fr):
+                        (cx, cy), r2n = eiv
+                    else:
+                        cx, cy = iv[0].real, iv[0].imag
+                        r2n = Fr(iv[1]) ** 2
+                    zc_ex = _to_exact_complex(z)
+                    ok = (zc_ex is not None and (zc_ex[0] - cx) ** 2 + (zc_ex[1] - cy) ** 2 <= r2n)
                 elif isinstance(iv[0], complex):
-                    try:
-                        zc = complex(z)
-                    except (TypeError, ValueError):
-                        return False
-                    if not (math.isfinite(zc.real) and math.isfinite(zc.imag)):
-                        return False
-                    c, r = iv
-                    ok = abs(zc - c) <= np.nextafter(r, np.inf) + np.spacing(max(abs(c), 1e-300))
+                    zc_ex = _to_exact_complex(z)
+                    if zc_ex is None:
+                        ok = False
+                    else:
+                        c, r = iv
+                        r_acc = _complex_accept_radius_f64(c, r)
+                        if not math.isfinite(r_acc):
+                            ok = False
+                        else:
+                            r_acc_fr = Fr(r_acc)
+                            ok = ((zc_ex[0] - Fr(c.real)) ** 2 + (zc_ex[1] - Fr(c.imag)) ** 2 <= r_acc_fr * r_acc_fr)
                 else:
                     zr = _to_exact_real(z)
                     if zr is None:
                         ok = False
                     else:
                         lo, hi = iv
-                        lo_pad = Fr(float(np.nextafter(lo, -np.inf)))
-                        hi_pad = Fr(float(np.nextafter(hi, np.inf)))
-                        ok = (lo_pad <= zr <= hi_pad)
+                        lo_pad_f = float(np.nextafter(lo, -np.inf))
+                        hi_pad_f = float(np.nextafter(hi, np.inf))
+                        if not (math.isfinite(lo_pad_f) and math.isfinite(hi_pad_f)):
+                            ok = False
+                        else:
+                            ok = (Fr(lo_pad_f) <= zr <= Fr(hi_pad_f))
                 if ok:
                     found = i
                     break

@@ -44,7 +44,8 @@ import warnings
 import numpy as np
 
 from .._core._backend import (_as_operator, _astype, _colstack, _complexified, _dtype_of, _eye,
-                              _host, _iscomplex, _norm, _put, _to, _xp, _zeros)
+                              _host, _iscomplex, _norm, _put, _safe_host_norm, _to, _unit_and_norm,
+                              _xp, _zeros)
 from .._core._chebyshev import _adjoint_probe, _dense_defect, _resolve_conj
 from .._core._krylov import eigsh, gmres, minres
 from .._core._richardson import (expansion_orders, observed_orders, orders_consistent,
@@ -309,6 +310,70 @@ def _matrix_free_shift_apply(mv, N, rtol, like=None):
     return shift_apply, ev
 
 
+def _pow2_scale(x, exp2: int):
+    """Exact 0-ULP multiplication by 2**exp2 across host, sparse, and device arrays."""
+    if exp2 == 0:
+        return x
+    rem = int(exp2)
+    out = x
+    while rem != 0:
+        step = max(-1000, min(1000, rem))
+        out = out * math.ldexp(1.0, step)
+        rem -= step
+    return out
+
+
+def _estimate_operator_scale(A, N: int, vh, xa, like):
+    """Estimate operator norm scale without O(N^2) allocation so extreme scales (1e+-300)
+    can be power-of-two normalized into O(1) before quadrature."""
+    if isinstance(A, np.ndarray):
+        if A.size == 0:
+            return 0.0
+        if np.iscomplexobj(A):
+            return max(float(np.max(np.abs(A.real))), float(np.max(np.abs(A.imag))))
+        return float(np.max(np.abs(A)))
+    if xa is not None and len(getattr(A, "shape", ())) == 2 and not hasattr(A, "matvec"):
+        return _norm(A.reshape(-1))
+    if hasattr(A, "data") and hasattr(A, "shape") and not hasattr(A, "matvec"):
+        data = np.asarray(A.data)
+        return float(np.max(np.abs(data))) if data.size else 0.0
+    mv, _ = _as_operator(A, N) if hasattr(A, "shape") else (A, N)
+    xp = None if like is None else _xp(like)
+    if xp is not None:
+        if xp.iscomplex(vh):
+            mv = _complexified(mv, xp)
+        v0 = vh[:, 0] if len(vh.shape) == 2 else vh
+        nv0 = _norm(v0)
+        if nv0 > 0.0:
+            q0 = v0 / nv0
+            return _norm(mv(q0))
+        e0 = _put(np.eye(N, 1).ravel(), vh)
+        return _norm(mv(e0))
+    v0 = vh[:, 0] if vh.ndim == 2 else vh
+    q0, nv0 = _unit_and_norm(v0)
+    if nv0 > 0.0 and np.all(np.isfinite(q0)):
+        w0 = np.asarray(mv(q0))
+        sc = _safe_host_norm(w0)
+        if sc > 0.0:
+            return sc
+    pvec = np.cos(np.arange(N, dtype=float) * 0.7) + 0.1
+    qp, _ = _unit_and_norm(pvec)
+    return _safe_host_norm(np.asarray(mv(qp)))
+
+
+def _operator_matvec(A, N, like=None):
+    """Unified operator action callable for dense, sparse, LinearOperator, device, and callable A."""
+    if isinstance(A, np.ndarray):
+        M_work = A.astype(complex) if A.dtype.kind == "c" else A.astype(float)
+        return lambda x, M_work=M_work: M_work @ x
+    xa = _xp(A)
+    if xa is not None and len(A.shape) == 2 and not hasattr(A, "matvec"):
+        return lambda x, A=A: A @ x
+    mv, _ = _as_operator(A, N) if hasattr(A, "shape") else (A, N)
+    xp_l = None if like is None else _xp(like)
+    return _complexified(mv, xp_l) if (xp_l is not None and xp_l.iscomplex(like)) else mv
+
+
 def _shift_apply_factory(A, N, rtol, like=None):
     """(shift_apply, eigenvalue sample) for a dense matrix or a matrix-free operator."""
     if isinstance(A, np.ndarray):
@@ -511,8 +576,74 @@ def fractional_power(A, exponent, v, *, n_nodes=None, rtol=None, certify=True):
         vh = _astype(vh, wdt, copy=False)
     N = vh.shape[0]
     like = vh if _xp(vh) is not None else None
-    shift_apply, ev = (_shift_apply_factory(A, N, rtol) if like is None
-                       else _shift_apply_factory(A, N, rtol, like=like))
+    dense = isinstance(A, np.ndarray) or (xa is not None and not hasattr(A, "matvec")
+                                          and len(getattr(A, "shape", ())) == 2)
+    if len(vh.shape) == 2 and not dense:
+        # Validate operator dimensions/type once even before splitting columns
+        if hasattr(A, "shape"):
+            _, n_op = _as_operator(A)
+            if n_op != N:
+                raise ShapeError(f"operator dimension {n_op} does not match len(v) = {N}")
+        elif not callable(A):
+            raise InvalidArgument("A must be a matrix, a LinearOperator or a matvec callable")
+        cols = [fractional_power(A, beta, vh[:, j], n_nodes=n_nodes, rtol=rtol, certify=certify)
+                for j in range(vh.shape[1])]
+        y = _colstack([c.y for c in cols])
+        est = None if not certify else max(c.estimate for c in cols)
+        c0 = cols[0]
+        return FractionalPowerResult(y=_out(y, ref), exponent=beta, n_nodes=c0.n_nodes, h=c0.h,
+                                     window=c0.window, estimate=est,
+                                     accept=None if not certify else bool(est <= rtol),
+                                     shift_solves=sum(c.shift_solves for c in cols),
+                                     n_nodes_fine=c0.n_nodes_fine, rtol=rtol, lambda_max=c0.lambda_max)
+
+    # Validate shape/finiteness before scale probing
+    if isinstance(A, np.ndarray):
+        if A.ndim != 2 or A.shape[0] != A.shape[1]:
+            raise ShapeError(f"A must be a square matrix; got shape {A.shape}")
+        if A.shape[0] != N:
+            raise ShapeError(f"A is {A.shape[0]}×{A.shape[0]} but len(v) = {N}")
+        if not np.all(np.isfinite(A)):
+            raise NonFiniteInput("A contains NaN or inf")
+    elif xa is not None and len(getattr(A, "shape", ())) == 2 and not hasattr(A, "matvec"):
+        if A.shape[0] != A.shape[1]:
+            raise ShapeError(f"A must be a square matrix; got shape {tuple(A.shape)}")
+        if A.shape[0] != N:
+            raise ShapeError(f"A is {A.shape[0]}×{A.shape[0]} but len(v) = {N}")
+    elif hasattr(A, "shape"):
+        _, n_op = _as_operator(A)
+        if n_op != N:
+            raise ShapeError(f"operator dimension {n_op} does not match len(v) = {N}")
+    elif not callable(A):
+        raise InvalidArgument("A must be a matrix, a LinearOperator or a matvec callable")
+
+    # Power-of-two operator & vector rescaling when outside safe logarithmic window scales
+    exp2_A = 0
+    op_sc = _estimate_operator_scale(A, N, vh, xa, like)
+    if not math.isfinite(op_sc):
+        raise NonFiniteInput("A produced non-finite values")
+    if op_sc > 0.0 and (op_sc < 1e-40 or op_sc > 1e40):
+        _, exp2_A = math.frexp(op_sc)
+        if isinstance(A, np.ndarray) or (xa is not None and len(getattr(A, "shape", ())) == 2
+                                         and not hasattr(A, "matvec")):
+            A_work = _pow2_scale(A, -exp2_A)
+        else:
+            mv_base, _ = _as_operator(A, N) if hasattr(A, "shape") else (A, N)
+            A_work = lambda u, mv_base=mv_base, eA=exp2_A: _pow2_scale(mv_base(u), -eA)
+    else:
+        A_work = A
+
+    exp2_v = 0
+    nv_in = _norm(vh.reshape(-1)) if _xp(vh) is not None else _safe_host_norm(vh)
+    if nv_in > 0.0 and (nv_in < 1e-100 or nv_in > 1e100):
+        _, exp2_v = math.frexp(nv_in)
+        vh_work = _pow2_scale(vh, -exp2_v)
+    else:
+        vh_work = vh
+
+    shift_apply, ev = (_shift_apply_factory(A_work, N, rtol) if like is None
+                       else _shift_apply_factory(A_work, N, rtol, like=like))
+    mv_op = _operator_matvec(A_work, N, like=like)
     lmax = _check_branch(np.asarray(ev), N)
     L = math.log(1.0 / rtol) + math.log(4.0 / (beta * (1.0 - beta)))
     if lmax == 0.0:                            # A = 0: every mode is a zero mode
@@ -527,57 +658,60 @@ def fractional_power(A, exponent, v, *, n_nodes=None, rtol=None, certify=True):
         h = 2.0 * math.pi ** 2 / math.log(4.0 / rtol)
     else:
         h = (L / beta + L / (1.0 - beta)) / (n_nodes - 1)
-    dense = isinstance(A, np.ndarray) or (xa is not None and not hasattr(A, "matvec")
-                                          and len(getattr(A, "shape", ())) == 2)
-    if len(vh.shape) == 2 and not dense:
-        cols = [fractional_power(A, beta, vh[:, j], n_nodes=n_nodes, rtol=rtol, certify=certify)
-                for j in range(vh.shape[1])]
-        y = _colstack([c.y for c in cols])
-        est = None if not certify else max(c.estimate for c in cols)
-        c0 = cols[0]
-        return FractionalPowerResult(y=_out(y, ref), exponent=beta, n_nodes=c0.n_nodes, h=c0.h,
-                                     window=c0.window, estimate=est,
-                                     accept=None if not certify else bool(est <= rtol),
-                                     shift_solves=sum(c.shift_solves for c in cols),
-                                     n_nodes_fine=c0.n_nodes_fine, rtol=rtol, lambda_max=c0.lambda_max)
     av_cache = []
 
     def _get_av():
         if not av_cache:
-            if isinstance(A, np.ndarray) or (xa is not None and not hasattr(A, "matvec")
-                                             and len(getattr(A, "shape", ())) == 2):
-                av_cache.append(A @ vh)
-            elif hasattr(A, "matvec"):
-                av_cache.append(A.matvec(vh))
-            else:
-                av_cache.append(A(vh))
+            av_cache.append(mv_op(vh_work))
         return av_cache[0]
 
-    Q1, m1, d1 = _quadrature(shift_apply, beta, vh, y0, y1, h, Av_lazy=_get_av)
+    def _unscale_output(Q_val):
+        if exp2_A == 0 and exp2_v == 0:
+            return Q_val
+        tot_exp2 = exp2_A * beta + float(exp2_v)
+        k2 = int(math.floor(tot_exp2))
+        frac2 = tot_exp2 - k2
+        scaled = Q_val * (2.0 ** frac2) if frac2 != 0.0 else Q_val
+        if k2 > 2098:
+            raise PrecisionLoss("A^exponent @ v overflows working float64 range")
+        scaled = _pow2_scale(scaled, k2)
+        if _xp(scaled) is None:
+            if not np.all(np.isfinite(scaled)):
+                raise PrecisionLoss("A^exponent @ v overflows working float64 range")
+        else:
+            if not math.isfinite(_norm(scaled.reshape(-1))):
+                raise PrecisionLoss("A^exponent @ v overflows working precision")
+        return scaled
+
+    lmax_out = float(_pow2_scale(lmax, exp2_A))
+    win_shift = exp2_A * math.log(2.0)
+    win_out = (y0 + win_shift, y1 + win_shift)
+
+    Q1, m1, d1 = _quadrature(shift_apply, beta, vh_work, y0, y1, h, Av_lazy=_get_av)
     if not certify:
         n1 = _norm(Q1)
         if d1 > rtol * n1:
             raise PrecisionLoss(f"shifted solves stopped short: their weighted residual "
                                 f"{d1 / max(n1, 1e-300):.3g} of ‖A^β v‖ exceeds rtol = {rtol:g}")
-        y = _realify(Q1, vh)
-        return FractionalPowerResult(y=_out(y, ref), exponent=beta, n_nodes=m1, h=h, window=(y0, y1),
+        y = _realify(_unscale_output(Q1), vh)
+        return FractionalPowerResult(y=_out(y, ref), exponent=beta, n_nodes=m1, h=h, window=win_out,
                                      estimate=None, accept=None, shift_solves=m1, rtol=rtol,
-                                     lambda_max=lmax)
-    Q2, m2, d2 = _quadrature(shift_apply, beta, vh, y0 - _WIDEN / beta, y1 + _WIDEN / (1.0 - beta),
+                                     lambda_max=lmax_out)
+    Q2, m2, d2 = _quadrature(shift_apply, beta, vh_work, y0 - _WIDEN / beta, y1 + _WIDEN / (1.0 - beta),
                              0.5 * h, Av_lazy=_get_av)
     n2 = _norm(Q2)
     eps_w = float(np.finfo(np.result_type(_dtype_of(vh), np.float32)).eps)
     if dense and xa is None:
         eps_w = EPS                            # a host matrix is reduced in float64 / complex128
     tau = math.sqrt(N) * eps_w * lmax
-    diff = _norm(Q1 - Q2) + d1 + d2 + _rounding_floor(shift_apply, ev, vh, beta, tau)
+    diff = _norm(Q1 - Q2) + d1 + d2 + _rounding_floor(shift_apply, ev, vh_work, beta, tau)
     est = diff / n2 if n2 > 0 else (0.0 if diff == 0 else math.inf)
     if not (math.isfinite(est) and math.isfinite(n2)):
         raise NonFiniteInput("the quadrature produced non-finite values")
-    y = _realify(Q2, vh)
-    return FractionalPowerResult(y=_out(y, ref), exponent=beta, n_nodes=m1, h=h, window=(y0, y1),
+    y = _realify(_unscale_output(Q2), vh)
+    return FractionalPowerResult(y=_out(y, ref), exponent=beta, n_nodes=m1, h=h, window=win_out,
                                  estimate=est, accept=bool(est <= rtol), shift_solves=m1 + m2,
-                                 n_nodes_fine=m2, rtol=rtol, lambda_max=lmax)
+                                 n_nodes_fine=m2, rtol=rtol, lambda_max=lmax_out)
 
 
 def _realify(y, v):
@@ -766,7 +900,19 @@ def z_resolvent(step, z, rhs, dt, *, nominal_order=None, richardson_levels=3, gr
     consistent = bool(obs) and orders_consistent(obs, nominal)
     scale = _vnorm(y)
     roundoff = bool(d) and max(d) <= 1e3 * EPS * scale
-    accept = bool((consistent or roundoff) and est is not None and est <= max(rtol, 1e3 * EPS))
+    dt_min = dt / 2 ** (levels - 1)
+    # Nyquist / Euler-Maclaurin convergence gate: |Im(z)| * dt >= pi aliases frequency across dyadic steps
+    aliased = bool(abs(z.imag) * dt >= math.pi or abs(z.imag) * dt_min >= 0.5 * math.pi)
+    accept = bool((not aliased) and (consistent or roundoff)
+                  and est is not None and est <= max(rtol, 1e3 * EPS))
+    if accept:
+        # Incommensurate golden-ratio 1-step check catches generator frequency wrapping on dyadic grids
+        phi = 0.5 * (math.sqrt(5.0) - 1.0)
+        d_dyad = _vnorm(step(rhs, dt_min) - rhs)
+        d_phi = _vnorm(step(rhs, phi * dt_min) - rhs)
+        nrhs = _vnorm(rhs)
+        if d_phi > 1e3 * EPS * nrhs and d_dyad < 0.05 * d_phi:
+            accept = False
     if z.imag == 0.0 and not _iscomplex(rhs):
         y = _realify(y, rhs)
     return ZResolventResult(y=_out(y, ref), orders_assumed=tuple(int(p) for p in orders),

@@ -3,6 +3,34 @@
 All notable changes to resona.  The discipline throughout: every number below
 is printed by a test or a gallery stand, not asserted by hand.
 
+## [6.0.4] - 2026-12-28
+Sixty mathematical, certification, scale-invariance, and domain-validation fixes
+closing all 70 parameterized counterexamples from the Round-3 external numerical
+audit of 6.0.3 (`3f201b5`) across every subsystem, locked by
+`tests/test_v604_external_audit_round3.py` with zero CPU or memory regression.
+
+### Fixed
+- **Operator functions, certified quadratures, and thermal spectroscopy (`resona.operator`, `resona._core`).**
+  - Scale-covariant Schur-Parlett clustering (`0.05 * ||T||_F`) and full Laurent-harmonic Cauchy contour checks in `_funm` accurately evaluate `f(J)` on small-scale Jordan blocks (`0.01 * I_2 + 0.01 * N_2`) and split or fail closed (`PrecisionLoss`) when a pole or branch cut separates clustered eigenvalues.
+  - Exact rational midpoint widening and arbitrary-precision stdlib `Decimal` quadrant reduction in `chebyshev_propagate` prevent catastrophic phase drift when `|s * c| >> 1` (`c = 2^{50} + 1`).
+  - `quadform(..., certified=True)` bounds operator matvec cancellation roundoff in `O(N)` chunked storage, evaluates `"exp"` brackets in Cody-Waite split-`ln(2)` log-space across extreme vector scales (`||v|| = 1e174`, `A = -800`), and `trace(..., certified=True)` propagates measured per-probe Lanczos residuals while refusing brackets when `KrylovCert` fails.
+  - Scale-safe `_unit_and_norm` normalisation in block Lanczos, Nyquist and golden-ratio aliasing gates in `z_resolvent`, unified `.dot()` / matvec adaptation and exact power-of-two scaling (`1e-300` to `1e300`) in `fractional_power`, shift-invariant log-sum-exp Boltzmann weights in `thermal_state` and `thermal_expectation` (with documented `Z = E_r[weight]` convention), and conjugated Hermitian inner products in `grad_trace`.
+- **Exact polynomial root isolation, Krylov solvers, and nonsmooth ravine (`resona.solve`, `resona._core`).**
+  - `polynomial_roots_exact` enforces pairwise strict disjointness across distinct Yun square-free factors (refining real intervals via exact integer Horner bisection and complex Weierstrass discs via adaptive `dps`), verifies unrounded Gaussian-rational disc inclusion in `RootsResult.certifies()` when `float64` ULP margins overlap, and preserves exact `Fraction` roots outside IEEE 754 `float64` range (`10^{400}`).
+  - Power-of-two rescaling and underflow-safe norms keep `rayleigh_polish` and `eigsh` accurate at `1e-200` and `1e200`; `gmres` and `block_cg` re-verify finiteness and the true unscaled residual `||b - A x||` after restoring RHS scale, promote `block_cg` workspaces when a complex HPD operator acts on a real RHS, and validate tolerances, `NaN`/`Inf` inputs, `restart`/`maxiter` bounds, and `eigsh` arguments at entry.
+  - Corrected the sign of the Demyanov-Rubinov steepest-descent witness in `quasidiff.dr_inclusion` and enforced strict oracle evaluation caps (`calls <= max_calls`) across initial and escape probes in `nonsmooth_ravine`.
+- **Certified factorisations, batch slice isolation, and Freivalds scope (`resona.algebra`, `resona._core`).**
+  - Randomized batched `polar` determines effective basis width per slice so zero or low-rank neighbours never truncate independent slices; explicit `rtol` is honoured on well-conditioned Gram paths; power-of-two slice pre-scaling preserves `rank`, `weights`, and `retained_energy` at `1e-200`; `streaming_svd`, `procrustes`, and `joint_diag` preserve scale invariance across extreme magnitudes.
+  - `freivalds` verifies full-domain partial isometry (`Q Q^H Q = Q` or `Q^H Q = V diag(w^2) V^H`) to catch defects inside `ker(X)`, avoids `1e-300` denominator clamping on underflowed operators, and sets `scope="joint_diagonalization_orthogonality_and_stationarity"` on `joint_diag` certificates.
+- **Branch tracking, Birkhoff regularity, and Duhamel adjoints (`resona.dynamics`).**
+  - `track_branches` slices `[-m:]` consistently for top modes (`modes < 0`) with `guard=True`, preserves `complex128` Hermitian families without `ComplexWarning`, and refreshes endpoint eigenvectors at `path[-1]`.
+  - `conserved_quantities` orthonormalises scale-normalised candidate operators and reports true commutator norms on the returned unit operators; `birkhoff_probe` scales features invariantly, restricts period detection to resolved features, and prioritises verified multi-cycle recurrence (`T >= 2 * period`) as `"periodic"`.
+  - `duhamel_grad(..., certify=True)` verifies Richardson-extrapolated directional derivatives across the refined step ladder, `design_perturbation` returns the minimum-norm zero perturbation when `W = 0`, and `thermal_correlator` handles zero observables cleanly.
+- **Free probability, Wasserstein distances, semigroup consistency, and RMT cleaning (`resona.free`, `resona.defect`, `resona.rmt`).**
+  - Rank-revealing Hankel-Jacobi quadrature in `_gauss_from_moments` preserves finite-support measures under `boxplus(..., level="spectrum")` (`mu ⊞ delta_0 = mu`), `cross_moment` retains complex mixed traces and modulus-squared standard errors, `s_transform` validates non-negative positive-mean domains up front and solves a pole-free concave Newton equation accurate down to `w = 1e-300` (`9x` faster), `cumulants(..., with_err=True)` handles complete deflation (`deflate == N`), and `log_potential` preserves arbitrary `z` grid shapes while using `log(hypot(sigma, |eta|))` against overflow.
+  - `defect.spectral_mismatch` merges duplicate atoms, uses exact cross-multiplied integer / `Fraction` quantile couplings when tiny tail masses collapse in `float64`, and scales `W_2` without underflow or overflow; `semigroup_certificate` checks generator consistency at interior trajectory snapshots `(t/4, t/2)` in addition to endpoints; `smallest_singular_value` pre-scales matrix-free `(A - z I)` before normal-equation composition.
+  - `rmt.clean_covariance` rejects singular `q = 1` zero-eigenvalue denominators and impossible ranks `r > floor(N / q)` for all `q > 1` with `DomainError`, reports the actual `preserve_trace_applied` flag from the structural-zero branch, and validates finite non-negative `noise_sigma`.
+
 ## [6.0.3] - 2026-12-22
 Ten structural laws and differential verification stands closing every counterexample
 from the Round-2 mathematical audit of 6.0.2 (`a52a16b`), locked by

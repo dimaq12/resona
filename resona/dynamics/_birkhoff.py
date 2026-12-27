@@ -158,11 +158,29 @@ def birkhoff_probe(trajectory, *, max_period=None, rtol=None) -> BirkhoffResult:
         raise InvalidArgument(f"birkhoff_probe: n_times = {T} < T_min = {T_MIN}")
 
     h = T // 2
-    a, b = _wb(x[:, :h]), _wb(x[:, h:2 * h])
-    avg = _wb(x)
-    sd = x.std(axis=1)
-    amax = np.abs(x).max(axis=1)
-    live = sd > 1e-14 * amax
+    amax_raw = np.abs(x).max(axis=1)
+    need_scale = bool(np.any((amax_raw > 0.0) & ((amax_raw < 1e-100) | (amax_raw > 1e100))))
+    if need_scale:
+        row_scale = np.array([
+            math.ldexp(1.0, math.frexp(float(am))[1]) if (am > 0.0 and (am < 1e-100 or am > 1e100)) else 1.0
+            for am in amax_raw
+        ], dtype=float)
+        x_s = x / row_scale[:, None]
+        a_s, b_s = _wb(x_s[:, :h]), _wb(x_s[:, h:2 * h])
+        avg_s = _wb(x_s)
+        sd_s = x_s.std(axis=1)
+        amax_s = np.abs(x_s).max(axis=1)
+        a, b = a_s * row_scale, b_s * row_scale
+        avg = avg_s * row_scale
+        sd = sd_s * row_scale
+    else:
+        x_s = x
+        a = a_s = _wb(x[:, :h])
+        b = b_s = _wb(x[:, h:2 * h])
+        avg = _wb(x)
+        sd = sd_s = x.std(axis=1)
+        amax_s = amax_raw
+    live = sd_s > 1e-14 * amax_s
     if not np.any(live):
         return BirkhoffResult(orbit_class="constant", drift_rel=0.0, period=1, rotation_number=None,
                               average=avg, half_averages=(a, b), scale=sd, rtol_effective=rtol,
@@ -170,29 +188,33 @@ def birkhoff_probe(trajectory, *, max_period=None, rtol=None) -> BirkhoffResult:
     # every feature carries its own precision floor 16·eps·max|x_i|/std_i: a nearly
     # constant observable cannot resolve the bands, but it must not blind the others
     with np.errstate(divide="ignore", invalid="ignore"):
-        drift = np.where(live, np.abs(a - b) / np.where(live, sd, 1.0), 0.0)
-        floor = np.where(live, 16 * _EPS * amax / np.where(live, sd, 1.0), np.inf)
+        drift = np.where(live, np.abs(a_s - b_s) / np.where(live, sd_s, 1.0), 0.0)
+        floor = np.where(live, 16 * _EPS * amax_s / np.where(live, sd_s, 1.0), np.inf)
     resolved = live & (floor < _PRECISION_CEILING)
     rtol_i = np.maximum(rtol, floor)
-    tol = np.where(live, np.where(live, rtol_i, 0.0) * sd, 16 * _EPS * amax)
-    period = _find_period(x, mp, tol)
     if not np.any(resolved):
+        period = None
         drift_rel = float(np.max(drift[live]))
         rtol_eff = max(rtol, float(np.max(floor[live])))
         cls = "undetermined"
     else:
+        tol_res = rtol_i[resolved] * sd_s[resolved]
+        cand_p = _find_period(x_s[resolved], mp, tol_res)
+        period = cand_p if (cand_p is not None and T >= 2 * cand_p) else None
         drift_rel = float(np.max(drift[resolved]))
         rtol_eff = float(np.max(rtol_i[resolved]))
-        if np.any(drift[resolved] >= np.sqrt(rtol_i[resolved])):
+        if period is not None:
+            cls = "periodic"
+        elif np.any(drift[resolved] >= np.sqrt(rtol_i[resolved])):
             cls = "chaotic"
         elif np.all(drift[resolved] <= rtol_i[resolved]):
-            cls = "periodic" if period is not None else "quasi_periodic"
+            cls = "quasi_periodic"
         else:
             cls = "undetermined"
     rot = None
     if cls in ("periodic", "quasi_periodic"):
-        i = int(np.argmax(np.where(resolved, sd, -1.0)))
-        y = x[i] - x[i].mean()
+        i = int(np.argmax(np.where(resolved, sd_s, -1.0)))
+        y = x_s[i] - x_s[i].mean()
         rot = _rotation_number(y if cplx else y.real, cplx)
     return BirkhoffResult(orbit_class=cls, drift_rel=drift_rel, period=period, rotation_number=rot,
                           average=avg, half_averages=(a, b), scale=sd, rtol_effective=rtol_eff,

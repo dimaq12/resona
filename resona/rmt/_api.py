@@ -14,7 +14,7 @@ from ._cost import mp_shrink, mp_spikes
 from ._ensembles import dyson_eigenvalues, save_spikes
 from ._precision import reciprocal_precision, rie_precision
 from ._records import CleanCovarianceResult, ConditionalSpikes, SpikeModel
-from ._rie import rie_clean, rie_clean_additive
+from ._rie import _rie_clean_with_flag, rie_clean, rie_clean_additive
 
 __all__ = ["shrink_singular", "spikes", "marchenko_pastur", "clean_covariance", "levels",
            "dyson_ensemble", "conditional_covariance_spikes"]
@@ -77,7 +77,8 @@ def _clean_vector(lam, aspect_ratio, mode, inverse, preserve_trace, noise_sigma,
                                     preserve_trace=preserve_trace is not False)
     if mode == "multiplicative":
         pt = True if preserve_trace is None else bool(preserve_trace)
-        return np.asarray(rie_clean(lam, aspect_ratio, eta=eta, loo=loo, preserve_trace=pt)), pt
+        xi, applied = _rie_clean_with_flag(lam, aspect_ratio, eta=eta, loo=loo, preserve_trace=pt)
+        return np.asarray(xi), bool(applied)
     return np.asarray(rie_clean_additive(lam, noise_sigma, eta=eta)), False
 
 
@@ -152,6 +153,14 @@ def clean_covariance(C, aspect_ratio=None, *, mode="multiplicative", inverse=Fal
             raise DomainError("inverse=True needs aspect_ratio < 1 (the sample covariance is singular)")
     elif noise_sigma is None:
         raise InvalidArgument("mode='additive' needs noise_sigma")
+    if noise_sigma is not None:
+        if isinstance(noise_sigma, bool) or not isinstance(noise_sigma, (int, float, np.integer, np.floating)):
+            raise InvalidArgument(f"noise_sigma must be a real non-negative number, got {noise_sigma!r}")
+        sig_f = float(noise_sigma)
+        if not math.isfinite(sig_f):
+            raise NonFiniteInput(f"noise_sigma must be finite, got {noise_sigma!r}")
+        if sig_f < 0.0:
+            raise InvalidArgument(f"noise_sigma must be >= 0, got {noise_sigma!r}")
     _require_entries(C, "clean_covariance")
     xc = _xp(C)
     dev_V = None
@@ -221,8 +230,7 @@ def clean_covariance(C, aspect_ratio=None, *, mode="multiplicative", inverse=Fal
     xi = np.stack(rows).reshape(lam_all.shape) if rows else lam_all.copy()
     if not batch:
         xi = xi.reshape(lam_all.shape)
-    applied = bool(pts[0]) if pts else (preserve_trace is not False and mode == "multiplicative"
-                                        and not (inverse and precision == "zeta"))
+    applied = bool(all(pts)) if pts else False
     if dev_V is not None:                    # device matrix: eigenvectors never left the device
         xi_d = _put(np.ascontiguousarray(xi), C)
         xi_cast = _astype(xi_d, _dtype_of(dev_V), copy=False)

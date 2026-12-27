@@ -37,8 +37,12 @@ def _evolve_all(Hmv, v, ts, k, tol):
     columns of an (N, len(ts)) array, or None if the a-posteriori Krylov
     error β_k·|e_kᵀ e^{−iT t} e₁| exceeds tol·‖v‖ at some t."""
     from .._core._lanczos import _lanczos_core
-    nv = float(np.linalg.norm(v))
-    al, be, V = _lanczos_core(Hmv, np.asarray(v, complex) / nv, k + 1, True)
+    va = np.asarray(v, complex)
+    vmax = float(np.max(np.abs(va))) if va.size else 0.0
+    if vmax == 0.0:
+        return np.zeros((len(va), len(ts)), dtype=complex)
+    nv = float(np.linalg.norm(va)) if 1e-100 <= vmax <= 1e100 else vmax * float(np.linalg.norm(va / vmax))
+    al, be, V = _lanczos_core(Hmv, va / nv, k + 1, True)
     m = len(al)
     if m > k:                                   # no breakdown: estimate the error
         beta_k = float(be[k - 1])
@@ -62,13 +66,16 @@ def _correlator_one_basis(Hmv, Omv, beta, ts, N, probes, k, seed, tol=1e-12):
         psi, w = _thermal_state(Hmv, beta, N, seed=seed + p, k=k)
         wts[p] = w
         phi = np.asarray(Omv(psi), complex)
+        if not np.any(phi):
+            continue
         Ps = _evolve_all(Hmv, psi, ts, k, tol)
         Fs = None if Ps is None else _evolve_all(Hmv, phi, ts, k, tol)
         if Fs is None:
             return None
         for i in range(len(ts)):
             out[p, i] = np.vdot(Ps[:, i], np.asarray(Omv(Fs[:, i]), complex))
-    return (out * wts[:, None]).sum(0) / wts.sum()
+    wsum = float(wts.sum())
+    return np.zeros(len(ts), dtype=complex) if wsum == 0.0 else (out * wts[:, None]).sum(0) / wsum
 
 
 def correlator(Hmv: Callable, Omv: Callable, beta: float, ts, N: int,
@@ -93,6 +100,8 @@ def correlator(Hmv: Callable, Omv: Callable, beta: float, ts, N: int,
         psi, w = _thermal_state(Hmv, beta, N, seed=seed + p, k=k)
         wts[p] = w
         phi = np.asarray(Omv(psi), complex)
+        if not np.any(phi):
+            continue
         if uniform:
             # incremental stepping: ONE Δt-evolution per time point instead of
             # evolving from t=0 each time — O(len(ts)) instead of O(len(ts)²)
@@ -124,4 +133,5 @@ def correlator(Hmv: Callable, Omv: Callable, beta: float, ts, N: int,
                     phi_t = _apply(Hmv, lambda lam: np.exp(-1j * t * lam),
                                   phi, k=k, hermitian=False)
                 out[p, i] = np.vdot(psi_t, np.asarray(Omv(phi_t), complex))
-    return (out * wts[:, None]).sum(0) / wts.sum()
+    wsum = float(wts.sum())
+    return np.zeros(len(ts), dtype=complex) if wsum == 0.0 else (out * wts[:, None]).sum(0) / wsum

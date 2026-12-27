@@ -561,7 +561,8 @@ def polar(X, denoise: bool = False, rtol: float = 1e-12):
     if not denoise:
         w, V = mod.linalg.eigh(_mH(Xb) @ Xb)          # ascending, (B, n)
         wh = _host(w)
-        good = (wh[:, -1] > 0) & (wh[:, 0] >= wh[:, -1] * eps ** 0.5)   # κ ≤ ε^{−1/4}
+        cut2 = max(eps ** 0.5, (float(rtol) * 1.01) ** 2)
+        good = (float(rtol) < 1.0) & (wh[:, -1] > 0) & (wh[:, 0] > wh[:, -1] * cut2)   # κ ≤ ε^{−1/4} and s_min > rtol·s_max
         if good.all():
             return _orth_correct(_gram_polar(Xb, w, V)).reshape(shape)
         Q = _zeros_like((B, m_, n_), Xb)

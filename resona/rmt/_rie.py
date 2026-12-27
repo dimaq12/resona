@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from .._core.errors import DomainError, InvalidArgument, NonFiniteInput, ShapeError
 
+import math
 import warnings
 from typing import Callable, Mapping, Sequence
 
@@ -52,16 +53,25 @@ def _rie_shrink(lam, q, eta, loo):
         im2 = g_loo.imag ** 2
         w = im2 / (im2 + 0.25)                              # … re-admit by density
         g = ((n - 1) * g_loo + w * (1j / eta_r)) / ((n - 1) + w)
-        return lam / np.abs(1.0 - q + q * x * g) ** 2, w
+        denom = np.abs(1.0 - q + q * x * g) ** 2
+        if np.any(denom == 0.0) or not np.all(np.isfinite(denom)):
+            raise DomainError("rie_clean: singular RIE denominator (zero eigenvalue at q = 1)")
+        return lam / denom, w
     if eta is None:
         # dimensionless units, as for loo=True: η = N^{-1/2} on λ / median|λ|,
         # so that ξ(c·λ) = c·ξ(λ) (an absolute η would mix units)
         scale = float(np.median(np.abs(lam))) or 1.0
         x = lam / scale
         g = _stieltjes_at(x, x, 1.0 / np.sqrt(n))
-        return lam / np.abs(1.0 - q + q * x * g) ** 2, np.ones(n)
+        denom = np.abs(1.0 - q + q * x * g) ** 2
+        if np.any(denom == 0.0) or not np.all(np.isfinite(denom)):
+            raise DomainError("rie_clean: singular RIE denominator (zero eigenvalue at q = 1)")
+        return lam / denom, np.ones(n)
     g = _stieltjes_at(lam, lam, eta)
-    return lam / np.abs(1.0 - q + q * lam * g) ** 2, np.ones(n)
+    denom = np.abs(1.0 - q + q * lam * g) ** 2
+    if np.any(denom == 0.0) or not np.all(np.isfinite(denom)):
+        raise DomainError("rie_clean: singular RIE denominator (zero eigenvalue at q = 1)")
+    return lam / denom, np.ones(n)
 
 
 def _fit_trace(xi, target, cap, w, uniform=False):
@@ -164,6 +174,12 @@ def rie_clean(eigenvalues: Sequence[float], q: float, eta: float | None = None,
     Note: optimal *given E's eigenvectors* — it cannot repair the
     eigenbasis itself; for q → 0 it converges to no-op (E is already good).
     """
+    return _rie_clean_with_flag(eigenvalues, q, eta=eta, loo=loo, preserve_trace=preserve_trace)[0]
+
+
+def _rie_clean_with_flag(eigenvalues: Sequence[float], q: float, eta: float | None = None,
+                         loo: bool = True, preserve_trace: bool = True) -> tuple[np.ndarray, bool]:
+    """Core multiplicative RIE cleaning returning ``(cleaned_eigenvalues, trace_applied)``."""
     lam = np.asarray(eigenvalues, float)
     if lam.ndim != 1:
         raise ShapeError(f"eigenvalues must be a 1-D sequence; got shape {lam.shape}")
@@ -176,39 +192,48 @@ def rie_clean(eigenvalues: Sequence[float], q: float, eta: float | None = None,
         raise InvalidArgument(f"eta must be positive; got {eta}")
     n = len(lam)
     if n == 0:
-        return lam.copy()
+        return lam.copy(), False
     if n < 30:
         warnings.warn(f"rie_clean: N = {n} < 30 — the RIE is an asymptotic "
                       "(large-N) formula; treat the cleaned values as rough",
-                      RuntimeWarning, stacklevel=2)
+                      RuntimeWarning, stacklevel=3)
     top = float(np.abs(lam).max())
     psd = bool(lam.min() >= -1e-12 * max(top, 1.0)) and lam.sum() > 0.0
     pos = lam > 1e-10 * top
     r = int(pos.sum())
-    if q > 1.0 and psd and r < n:                       # N > T: structural zeros
-        if r > np.ceil(n / q * (1.0 + 1e-9)):
-            raise DomainError(f"q = {q} implies at most N/q = {n / q:.4g} positive "
-                             f"eigenvalues; got {r} — check which way your data "
+    if q > 1.0:
+        max_pos = int(math.floor(n / q + 1e-9))
+        if not psd or r > max_pos:
+            raise DomainError(f"q = {q} > 1 implies at most N/q = {n / q:.4g} positive "
+                             f"eigenvalues; got {r} of {n} — check which way your data "
                              "matrix is oriented")
-        lp = lam[pos]
-        c = min(q * r / n, 1.0)
-        xi = np.zeros_like(lam)
-        if r == 1:
-            xi[pos] = lp                                # nothing to deconvolve against
-        else:
-            xi[pos] = np.clip(_rie_shrink(lp, c, eta, loo)[0], 0.0, float(lp.max()))
-        return xi
-    if q > 1.1:
-        raise DomainError(f"q = {q} > 1 requires N − T structural zeros in the "
-                         f"spectrum; got {r} positive of {n} — check which way "
-                         "your data matrix is oriented")
+        if r < n:                                       # N > T: structural zeros, trace not rescaled
+            lp = lam[pos]
+            c = min(q * r / n, 1.0)
+            xi = np.zeros_like(lam)
+            if r == 1:
+                xi[pos] = lp                            # nothing to deconvolve against
+            elif r > 1:
+                shrunk = _rie_shrink(lp, c, eta, loo)[0]
+                if not np.all(np.isfinite(shrunk)):
+                    raise DomainError("rie_clean: non-finite cleaned spectrum")
+                xi[pos] = np.clip(shrunk, 0.0, float(lp.max()))
+            return xi, False
+    if abs(q - 1.0) <= 1e-15 and (top == 0.0 or np.any(lam <= 0.0)):
+        raise DomainError("rie_clean: zero or non-positive eigenvalue at q = 1 makes RIE singular")
     xi, w = _rie_shrink(lam, q, eta, loo)
+    if not np.all(np.isfinite(xi)):
+        raise DomainError("rie_clean: non-finite cleaned spectrum")
+    trace_applied = False
     if np.all(lam >= 0.0) or psd:
         cap = float(lam.max())
         xi = np.clip(xi, 0.0, cap)
         if preserve_trace and psd:
             xi = _fit_trace(xi, float(lam.sum()), cap, w)
-    return xi
+            if not np.all(np.isfinite(xi)):
+                raise DomainError("rie_clean: trace rescaling produced non-finite eigenvalues")
+            trace_applied = True
+    return xi, trace_applied
 
 
 def rie_clean_additive(eigenvalues: Sequence[float], sigma: float,
@@ -230,6 +255,25 @@ def rie_clean_additive(eigenvalues: Sequence[float], sigma: float,
           η = N^{-1/2}, which mixed units.)
     """
     lam = np.asarray(eigenvalues, float)
+    if lam.ndim != 1:
+        raise ShapeError(f"eigenvalues must be a 1-D sequence; got shape {lam.shape}")
+    if not np.isfinite(lam).all():
+        raise NonFiniteInput("eigenvalues must be finite")
+    if isinstance(sigma, bool) or not isinstance(sigma, (int, float, np.integer, np.floating)):
+        raise InvalidArgument(f"noise_sigma must be a real non-negative number; got {sigma!r}")
+    sigma = float(sigma)
+    if not math.isfinite(sigma):
+        raise NonFiniteInput(f"noise_sigma must be finite; got {sigma}")
+    if sigma < 0.0:
+        raise InvalidArgument(f"noise_sigma must be non-negative; got {sigma}")
+    if eta is not None:
+        if isinstance(eta, bool) or not isinstance(eta, (int, float, np.integer, np.floating)):
+            raise InvalidArgument(f"eta must be a positive real number; got {eta!r}")
+        eta = float(eta)
+        if not math.isfinite(eta):
+            raise NonFiniteInput(f"eta must be finite; got {eta}")
+        if eta <= 0.0:
+            raise InvalidArgument(f"eta must be positive; got {eta}")
     if eta is None:
         n = max(len(lam), 1)
         top = float(np.abs(lam).max()) if len(lam) else 0.0

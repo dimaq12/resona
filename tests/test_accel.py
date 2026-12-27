@@ -19,18 +19,43 @@ def test_golub_welsch_matches_dense_eigh():
 
 
 def test_free_cumulants_c_matches_numpy_recursion():
+    import json
+    import subprocess
+    import sys
+    import resona._core._backend as rb
     import resona.spectral as rs
     from resona import free
+    assert rb._ACCEL is not None
     m = list(np.random.default_rng(1).standard_normal(14))
     c = free.free_cumulants(m)
-    saved, rs._ACCEL = rs._ACCEL, None
+    saved_rs, saved_rb = rs._ACCEL, rb._ACCEL
+    rs._ACCEL = None
+    rb._ACCEL = None
     try:
-        import importlib; f2 = importlib.reload(free)
-        ref = f2.free_cumulants(m); back = f2.moments_from_cumulants(ref)
+        ref = free.free_cumulants(m)
+        back = free.moments_from_cumulants(ref)
     finally:
-        rs._ACCEL = saved; importlib.reload(free)
+        rs._ACCEL = saved_rs
+        rb._ACCEL = saved_rb
     assert np.allclose(c, ref, rtol=1e-12, atol=1e-12)
     assert np.allclose(back, m, rtol=1e-9, atol=1e-9)
+    # Independent process verification blocking resona._accel import completely.
+    import os
+    from pathlib import Path
+    repo_root = str(Path(__file__).resolve().parents[1])
+    code = (
+        "import json, sys; sys.modules['resona._accel'] = None; sys.modules['resona._core._accel'] = None; "
+        "import resona._core._backend as rb; assert rb._ACCEL is None; "
+        "from resona import free; "
+        f"m = {json.dumps(m)}; "
+        "c = free.free_cumulants(m); b = free.moments_from_cumulants(c); "
+        "print(json.dumps([list(map(float, c)), list(map(float, b))]))"
+    )
+    env = {**os.environ, "PYTHONPATH": repo_root + (os.pathsep + os.environ["PYTHONPATH"] if os.environ.get("PYTHONPATH") else "")}
+    out = subprocess.check_output([sys.executable, "-c", code], cwd=repo_root, env=env, text=True)
+    ref_sub, back_sub = json.loads(out)
+    assert np.allclose(c, ref_sub, rtol=1e-12, atol=1e-12)
+    assert np.allclose(back_sub, m, rtol=1e-9, atol=1e-9)
 
 
 def test_hessenberg_logabsdet_c_matches_slogdet():

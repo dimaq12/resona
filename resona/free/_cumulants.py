@@ -33,7 +33,7 @@ _OLD_ALL = ["free_cumulants", "moments_from_cumulants", "freeness_defect", "cros
            "order_matrix", "rie_clean", "rie_clean_additive"]
 
 
-from .._core._backend import _ACCEL
+from .._core import _backend
 
 def free_cumulants(moments: Sequence[float]) -> list[float]:
     """Free cumulants κ_1..κ_N from moments m_1..m_N.
@@ -44,8 +44,9 @@ def free_cumulants(moments: Sequence[float]) -> list[float]:
     N = len(moments)
     if N == 0:
         return []
-    if _ACCEL is not None:
-        out = np.empty(N); _ACCEL.free_cumulants(np.ascontiguousarray(moments, float), out)
+    accel = _backend._ACCEL
+    if accel is not None:
+        out = np.empty(N); accel.free_cumulants(np.ascontiguousarray(moments, float), out)
         return out.tolist()
     m = np.concatenate([[1.0], np.asarray(moments, float)])
     P = np.zeros((N + 1, N + 1)); P[0, 0] = 1.0           # P[n] = M(z)ⁿ mod z^{N+1}
@@ -67,8 +68,9 @@ def moments_from_cumulants(kappa: Sequence[float]) -> list[float]:
     kap = np.asarray(kappa, float); N = len(kap)
     if N == 0:
         return []
-    if _ACCEL is not None:
-        out = np.empty(N); _ACCEL.free_cumulants(np.ascontiguousarray(kap), out, True)
+    accel = _backend._ACCEL
+    if accel is not None:
+        out = np.empty(N); accel.free_cumulants(np.ascontiguousarray(kap), out, True)
         return out.tolist()
     m = np.zeros(N + 1); m[0] = 1.0
     P = np.zeros((N + 1, N + 1)); P[0, 0] = 1.0           # P[n][d] = [z^d] M(z)ⁿ
@@ -84,21 +86,41 @@ def moments_from_cumulants(kappa: Sequence[float]) -> list[float]:
 
 def _htrace(matvec, N, probes, rng, samples=False):
     """Hutchinson estimate of Tr(matvec) with Rademacher probes (the per-probe
-    quadratic forms too, when ``samples=True``)."""
-    from .._core._backend import _supports_block, _supports_block_xp, _probe_operator
+    quadratic forms too, when ``samples=True``).  Preserves complex values when
+    the operator action is complex (e.g. non-commuting products of Hermitian
+    matrices such as Pauli X Y Z = i I)."""
+    from .._core._backend import _supports_block, _supports_block_xp, _probe_operator, _host
     X = rng.choice([-1.0, 1.0], size=(probes, N))               # same draws as one probe at a time
-    _, xp, ref = _probe_operator(matvec, N)
+    is_cplx, xp, ref = _probe_operator(matvec, N)
     if xp is not None:                                           # device operator: probes moved once
         Xd = xp.asarray(X.T, like=ref)
         if probes > 1 and _supports_block_xp(matvec, N, xp, ref):
-            q = xp.colsum(xp.mod.real(Xd * matvec(Xd)))
+            prod = Xd * matvec(Xd)
+            if is_cplx:
+                q = np.asarray(_host(xp.mod.sum(prod, axis=0)), dtype=complex)
+            else:
+                q = xp.colsum(xp.mod.real(prod))
         else:
-            q = np.array([xp.rdot(Xd[:, p], matvec(Xd[:, p])) for p in range(probes)])
+            if is_cplx:
+                q = np.array([
+                    complex(np.sum(np.asarray(_host(Xd[:, p])) * np.asarray(_host(matvec(Xd[:, p])))))
+                    for p in range(probes)
+                ], dtype=complex)
+            else:
+                q = np.array([xp.rdot(Xd[:, p], matvec(Xd[:, p])) for p in range(probes)])
     elif probes > 1 and _supports_block(matvec, N):              # one block matvec (BLAS-3)
-        q = np.einsum('pn,np->p', X, np.asarray(matvec(X.T))).real
+        Y = np.asarray(matvec(X.T))
+        q = np.einsum('pn,np->p', X, Y)
+        if not np.iscomplexobj(Y):
+            q = np.asarray(q.real, dtype=float)
     else:
-        q = np.array([float(x @ matvec(x)) for x in X])
-    return (float(q.mean()), q) if samples else float(q.mean())
+        ys = [np.asarray(matvec(x)) for x in X]
+        if any(np.iscomplexobj(y) for y in ys):
+            q = np.array([complex(np.dot(x, y)) for x, y in zip(X, ys)], dtype=complex)
+        else:
+            q = np.array([float(np.dot(x, y)) for x, y in zip(X, ys)], dtype=float)
+    mean_val = complex(q.mean()) if np.iscomplexobj(q) else float(q.mean())
+    return (mean_val, q) if samples else mean_val
 
 
 #: the alternating centered words the default diagnostic maximizes over —
@@ -194,10 +216,15 @@ def cross_moment(matvecs: Mapping[str, Callable], word: str, N: int,
             x = matvecs[ch](x)
         return x
     tr, q = _htrace(wordmv, N, probes, rng, samples=True)
-    scale = N if normalize else 1.0
+    scale = float(N) if normalize else 1.0
+    val = tr / scale
     if with_err:
-        se = float(np.std(q, ddof=1) / np.sqrt(probes)) / scale if probes > 1 else float("nan")
-        return tr / scale, se
-    return tr / scale
+        if probes > 1:
+            centered = np.abs(q - q.mean())
+            se = float(np.sqrt(np.sum(centered ** 2) / (probes - 1)) / np.sqrt(probes)) / scale
+        else:
+            se = float("nan")
+        return val, se
+    return val
 
 

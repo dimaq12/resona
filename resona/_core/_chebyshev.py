@@ -32,11 +32,13 @@ from __future__ import annotations
 import math
 import warnings
 from dataclasses import dataclass
+from decimal import Decimal, ROUND_HALF_EVEN, localcontext
+from fractions import Fraction
 from typing import Any, Optional, Tuple
 
 import numpy as np
 
-from ._backend import _as_operator, _complexified, _xp
+from ._backend import _as_operator, _complexified, _safe_host_norm, _xp
 from .errors import (DemandViolated, DomainError, InvalidArgument, NonFiniteInput, NotHermitian,
                      PrecisionLoss, ShapeError)
 
@@ -45,6 +47,68 @@ __all__ = ["ChebyshevCert", "chebyshev_propagate", "bessel", "bessel_scaled", "c
 
 EPS = float(np.finfo(float).eps)
 LOG_REALMAX = math.log(np.finfo(float).max)
+_PI_CACHE: Tuple[int, Any] = (0, None)
+
+
+def _decimal_pi(prec: int) -> Decimal:
+    """Gauss-Legendre AGM pi to ``prec`` decimal digits (pure stdlib, cached)."""
+    global _PI_CACHE
+    if _PI_CACHE[0] >= prec and _PI_CACHE[1] is not None:
+        return _PI_CACHE[1]
+    work = prec + 12
+    with localcontext() as ctx:
+        ctx.prec = work
+        a = Decimal(1)
+        b = Decimal(1) / Decimal(2).sqrt()
+        t = Decimal(1) / Decimal(4)
+        p = Decimal(1)
+        for _ in range(int(math.ceil(math.log2(work))) + 2):
+            an = (a + b) / 2
+            b = (a * b).sqrt()
+            t -= p * (a - an) ** 2
+            a = an
+            p *= 2
+        pi_val = +(a + b) ** 2 / (4 * t)
+    _PI_CACHE = (prec, pi_val)
+    return pi_val
+
+
+def _exact_exp_center(s: complex, c: float, shift: complex) -> complex:
+    """Evaluate exp(s * c + shift) accurately to < 1 ULP even when |s * c| >> 1."""
+    if (abs(s.real) + abs(s.imag)) * abs(c) <= 16.0:
+        return complex(np.exp(s * c + shift))
+    re_q = Fraction(s.real) * Fraction(c) + Fraction(shift.real)
+    im_q = Fraction(s.imag) * Fraction(c) + Fraction(shift.imag)
+    re_approx = float(re_q)
+    if re_approx > LOG_REALMAX:
+        raise PrecisionLoss("e^(s*c + shift) overflows working precision")
+    if re_approx < -746.0:
+        return 0.0 + 0.0j
+    im_abs = abs(float(im_q))
+    mag_digits = int(math.ceil(math.log10(im_abs))) + 1 if im_abs >= 1.0 else 1
+    prec = max(64, mag_digits + 32)
+    with localcontext() as ctx:
+        ctx.prec = prec
+        re_dec = Decimal(re_q.numerator) / Decimal(re_q.denominator)
+        mag = float(re_dec.exp())
+        if im_q == 0:
+            return complex(mag, 0.0)
+        pi_dec = _decimal_pi(prec)
+        half_pi = pi_dec / 2
+        im_dec = Decimal(im_q.numerator) / Decimal(im_q.denominator)
+        q_quad = int((im_dec / half_pi).to_integral_value(rounding=ROUND_HALF_EVEN))
+        theta = float(im_dec - q_quad * half_pi)
+    ct, st = math.cos(theta), math.sin(theta)
+    quad = q_quad & 3
+    if quad == 0:
+        cs, sn = ct, st
+    elif quad == 1:
+        cs, sn = -st, ct
+    elif quad == 2:
+        cs, sn = -ct, -st
+    else:
+        cs, sn = st, -ct
+    return complex(mag * cs, mag * sn)
 
 
 @dataclass(frozen=True)
@@ -265,10 +329,12 @@ def _dense_defect(A):
     """‖A − Aᴴ‖_F / ‖A‖_F of a dense numpy matrix, else None."""
     if not isinstance(A, np.ndarray) or A.ndim != 2 or A.shape[0] != A.shape[1]:
         return None
-    nA = float(np.linalg.norm(A))
+    if not np.all(np.isfinite(A)):
+        return math.nan
+    nA = _safe_host_norm(A)
     if nA == 0.0:
         return 0.0
-    return float(np.linalg.norm(A - A.conj().T)) / nA
+    return _safe_host_norm(A - A.conj().T) / nA
 
 
 def _adjoint_probe(mv, N, like=None, seed=20261206, cplx=False):
@@ -509,7 +575,17 @@ def chebyshev_propagate(A, s, v, *, spectral_interval=None, rtol=None, certify: 
     else:
         a, b = _parse_interval(spectral_interval)
     setup_mv = counter.n
-    c, r = 0.5 * (a + b), 0.5 * (b - a)
+    if abs(a + b) > 8.0 * abs(b - a):
+        fc_exact = (Fraction(a) + Fraction(b)) / 2
+        fr_exact = (Fraction(b) - Fraction(a)) / 2
+        c = float(fc_exact)
+        c_mid_err = float(abs(fc_exact - Fraction(c)))
+        r = float(fr_exact + abs(fc_exact - Fraction(c)))
+        if c_mid_err > 0.0:
+            r *= (1.0 + 2.0 * EPS)
+    else:
+        c = 0.5 * (a + b)
+        r = 0.5 * (b - a)
     lam_star = b if s.real >= 0 else a
     log_scale = s.real * lam_star
     if log_scale > LOG_REALMAX - 1.0:
@@ -587,8 +663,8 @@ def chebyshev_propagate(A, s, v, *, spectral_interval=None, rtol=None, certify: 
             y = y + (2.0 * coef[k]) * t2
             t0, t1 = t1, t2
     rec_mv = counter.n - setup_mv
-    phase = np.exp(s * c + shift)
-    if phase.imag == 0.0 and np.isrealobj(g):
+    phase = _exact_exp_center(s, c, complex(shift))
+    if phase.imag == 0.0 and s.imag == 0.0 and np.isrealobj(g):
         y = float(phase.real) * y
     else:
         y = complex(phase) * y
@@ -619,10 +695,11 @@ def chebyshev_propagate(A, s, v, *, spectral_interval=None, rtol=None, certify: 
     else:
         kappa_shift = ((abs(c) + r) / r) if r > 0.0 else 1.0
     if kappa_shift <= 4.0:
-        rounding = float(2.0 * (K + 1) * math.sqrt(N) * eps_v * gsum * kappa_shift)
+        rounding = float(2.0 * (K + 1) * math.sqrt(N) * eps_v * gsum * kappa_shift
+                         + 2.0 * eps_v * (abs(w) + 1.0))
     else:
         delta_x = eps_v * (math.sqrt(N) * kappa_shift + 2.0)
-        rounding = float((2.0 * (K + 1) * gsum + abs(w)) * delta_x)
+        rounding = float((2.0 * (K + 1) * gsum + abs(w)) * delta_x + 2.0 * eps_v * (abs(w) + 1.0))
     err_tail = float(tail)
     if K == 0 and ratio is not None:           # the dropped linear term, measured: 2|g_1|‖Xv‖ ≤ |s|·r·‖Xv‖
         err_tail = max(err_tail, abs(w) * ratio)

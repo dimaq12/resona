@@ -53,6 +53,14 @@ def s_transform(spectrum, w, tol=1e-7, *, on="measure", with_err=False):
     return _read(spectrum, w, lambda s, x: _s_transform(s, x, tol=tol), on, with_err)
 
 
+class _IterableSpectrum(Spectrum):
+    """Spectrum subclass supporting ``nodes, weights = boxplus(..., level='spectrum')``."""
+
+    def __iter__(self):
+        yield self.nodes
+        yield self.weights
+
+
 def cumulants(x, order=6, *, on="moments", with_err=False):
     """Free cumulants κ_1..κ_order.
 
@@ -71,8 +79,18 @@ def cumulants(x, order=6, *, on="moments", with_err=False):
         return kappa
     sizes, _ = x._probe_blocks()
     sizes = np.asarray(sizes, int); p = len(sizes); S = int(sizes.sum())
+    if S == 0:
+        return kappa, np.zeros(len(kappa), dtype=float)
     V = x.weights[:, None] * x.nodes[:, None] ** np.arange(1, order + 1)
-    blk = np.add.reduceat(V[:S], np.concatenate([[0], np.cumsum(sizes)[:-1]]), axis=0) * p
+    if np.all(sizes > 0):
+        blk = np.add.reduceat(V[:S], np.concatenate([[0], np.cumsum(sizes)[:-1]]), axis=0) * p
+    else:
+        blk = np.zeros((p, order), dtype=V.dtype)
+        pos = 0
+        for idx_p, sz in enumerate(sizes):
+            if sz > 0:
+                blk[idx_p] = V[pos:pos + sz].sum(axis=0) * p
+                pos += sz
     per_probe = [free_cumulants(list(row)) for row in blk + V[S:].sum(axis=0)]
     return kappa, np.std(np.stack(per_probe), axis=0, ddof=1) / np.sqrt(p)
 
@@ -91,7 +109,7 @@ def boxplus(a, b, order=6, *, level="moments"):
         return m
     nodes, weights = _gauss_from_moments(m)
     n = getattr(a, "N", None) or getattr(b, "N", None)
-    return Spectrum(nodes, weights, n)
+    return _IterableSpectrum(nodes, weights, n)
 
 
 def shock_time(spectral, *, t_max=4.0, eta=2e-3):

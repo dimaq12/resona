@@ -23,7 +23,7 @@ Everything else is read off the same object:
 """
 from __future__ import annotations
 
-from .._core.errors import DomainError, InvalidArgument, OperatorAccessError, ShapeError
+from .._core.errors import DomainError, InvalidArgument, OperatorAccessError, PrecisionLoss, ShapeError
 
 import math
 import warnings
@@ -38,8 +38,8 @@ ArrayLike = Any
 __all__ = ["HermitianSpectrum", "quadform", "grad_trace", "local_spectrum", "local_density",
            "from_measure", "from_eigenbasis", "synthesize"]
 
-from .._core._lanczos import (_BREAKDOWN, _slq_harvest, _FAMS, _WORKSPACE, _bracket, _coalesce, _eigh_tridiag, _finite_tridiags, _gauss_rules, _gauss_value, _harvest_chunked, _harvest_xp, _kpm_tridiags, _lanczos, _lanczos_at, _lanczos_block, _lanczos_block_xp, _lanczos_herm, _resolve_f, _topk_pairs, apply)
-from .._core._backend import (_MUTATED, _as_operator, _norm, _promote_vec, _require_self_adjoint, _cdots, _count, _dtype_of, _fingerprint, _fingerprint_moved, _positive, _probe_operator, _rvdot, _snapshot, _supports_block, _supports_block_xp, _xp)
+from .._core._lanczos import (_BREAKDOWN, _slq_harvest, _FAMS, _WORKSPACE, _bracket, _coalesce, _eigh_tridiag, _exp_with_norm_sq, _finite_tridiags, _gauss_rules, _gauss_value, _harvest_chunked, _harvest_xp, _kpm_tridiags, _lanczos, _lanczos_at, _lanczos_block, _lanczos_block_xp, _lanczos_herm, _resolve_f, _topk_pairs, apply)
+from .._core._backend import (_MUTATED, _as_operator, _norm, _promote_vec, _require_self_adjoint, _cdots, _count, _dtype_of, _fingerprint, _fingerprint_moved, _positive, _probe_operator, _rvdot, _safe_host_norm, _snapshot, _supports_block, _supports_block_xp, _unit_and_norm, _xp)
 
 
 
@@ -69,6 +69,7 @@ def quadform(matvec: Operator, f: Func, v: ArrayLike, k: int = 48,
                                   "must be known for the bracket to be a theorem")
     vh = _promote_vec(v)
     N = int(vh.shape[0])
+    raw_op = matvec
     matvec, _ = _as_operator(matvec, N)
     nv = _norm(vh)
     if nv == 0.0:
@@ -86,10 +87,55 @@ def quadform(matvec: Operator, f: Func, v: ArrayLike, k: int = 48,
         return 0.0, 0.0
     al, be, nv, broke_down, b_stop = _lanczos_at(matvec, vh, k, return_residual=True)
     if not certified:
+        if fam == "exp" or f is np.exp or f is math.exp:
+            kk = len(al)
+            th, S = _eigh_tridiag(al, be[:kk - 1])
+            w0 = S[0, :] ** 2
+            return float(np.sum(w0 * _exp_with_norm_sq(th, float(nv))))
         val, _, _ = _gauss_value(al, be, func)
         return (nv * val) * nv
-    lo, hi = _bracket(al, be, fam, support, broke_down=broke_down, b_stop=b_stop)
-    return (nv * lo) * nv, (nv * hi) * nv
+    eps = float(np.finfo(float).eps)
+    xv = _xp(vh)
+    matvec_err = 0.0
+    if isinstance(raw_op, np.ndarray) and raw_op.ndim == 2 and xv is None:
+        q0, _ = _unit_and_norm(vh)
+        aq = np.abs(q0)
+        s2 = 0.0
+        for r0 in range(0, N, 8):
+            row_abs = np.abs(raw_op[r0:r0 + 8]) @ aq
+            s2 += float(np.dot(row_abs, row_abs))
+        matvec_err = (math.sqrt(N) + 2.0) * eps * math.sqrt(s2)
+    elif xv is None and (hasattr(raw_op, "tocsr") or (hasattr(raw_op, "data") and hasattr(raw_op, "__abs__"))):
+        q0, _ = _unit_and_norm(vh)
+        abs_Aq = abs(raw_op) @ np.abs(q0)
+        matvec_err = (math.sqrt(N) + 2.0) * eps * _safe_host_norm(abs_Aq)
+    elif xv is None:
+        q0, _ = _unit_and_norm(vh)
+        w0 = np.asarray(matvec(q0))
+        err0 = 0.0
+        if nv != 1.0 and 1e-140 < nv < 1e140:
+            err0 = _safe_host_norm(np.asarray(matvec(vh)) / nv - w0)
+        idx = np.arange(N, dtype=float)
+        eta = 8.0 * eps * np.cos(1.618033988749895 * (idx + 1.0) + 0.37)
+        q_tilde = q0 * (1.0 + eta)
+        dq_n = _safe_host_norm(q_tilde - q0)
+        dw_n = _safe_host_norm(np.asarray(matvec(q_tilde)) - w0)
+        lip = (dw_n / dq_n) if dq_n > 0.0 else 0.0
+        matvec_err = max(1.5 * err0, (math.sqrt(N) + 2.0) * eps * lip)
+    else:
+        q0 = vh / nv
+        w0 = matvec(q0)
+        if nv != 1.0 and 1e-30 < nv < 1e30:
+            matvec_err = 1.5 * float(xv.norm(matvec(vh) / nv - w0))
+    if fam == "exp":
+        return _bracket(al, be, fam, support, broke_down=broke_down, b_stop=b_stop,
+                        matvec_err=matvec_err, nv_scale=float(nv))
+    lo, hi = _bracket(al, be, fam, support, broke_down=broke_down, b_stop=b_stop,
+                      matvec_err=matvec_err)
+    lo_out, hi_out = (nv * lo) * nv, (nv * hi) * nv
+    if not (math.isfinite(lo_out) and math.isfinite(hi_out)):
+        raise PrecisionLoss("certified quadratic-form bracket overflowed working float64 range")
+    return lo_out, hi_out
 
 
 class HermitianSpectrum:
@@ -112,6 +158,7 @@ class HermitianSpectrum:
         self.N = N
         self.probe_sizes = probe_sizes      # per-probe node counts (error bars)
         self._tridiags = None               # per-probe (α, β) when built by of()
+        self._b_stops = None                # per-probe (broke_down, b_stop) when built by of()
         self._slq_scale = 1.0               # complement mass (deflate)
         self._n_atoms = 0                   # exact deflated atoms at the tail
         self._fp = None                     # operator fingerprint (built by of())
@@ -261,6 +308,7 @@ class HermitianSpectrum:
                          deflate=deflate, reorth=reorth)
         obj = cls(h.nodes, h.weights, h.matvec, h.N, probe_sizes=h.probe_sizes)
         obj._tridiags = h.tridiags                       # certificates, zoom
+        obj._b_stops = h.b_stops
         obj._slq_scale = h.scale
         obj._n_atoms = h.n_atoms
         obj._fp = h.fingerprint
@@ -432,12 +480,33 @@ class HermitianSpectrum:
                 atom_hi += float(self.N) * float(a_w) * ahi
         if scale == 0.0:
             return (atom_lo, atom_hi)
+        kc = getattr(self, "_krylov_cert", None)
+        if kc is not None and self.N is not None:
+            n_dim = int(self.N)
+            kk_c = max(1, min(int(kc.krylov_dim), n_dim))
+            dt_c = self.dtype if self.dtype is not None else np.dtype(float)
+            eps_c = float(np.finfo(np.result_type(dt_c, np.float32)).eps)
+            tau_res = 4.0 * (kk_c + 2) * math.sqrt(n_dim) * eps_c
+            tau_orth = 4.0 * (kk_c + 2) * eps_c * math.sqrt(kk_c + 1)
+            mass_ok = bool(self.weights.size > 0 and abs(float(np.sum(self.weights)) - 1.0) <= 1e-9)
+            k_cap = min(int(k_req or 48), n_dim)
+            any_early = any(len(al) < k_cap for al, _ in self._tridiags)
+            bhatia_refuted = bool(any_early and getattr(self, "_exact_moments", None) is not None
+                                  and kc.hidden_spike_alert)
+            if (not mass_ok) or kc.residual_bound > tau_res or kc.orthogonality_loss > tau_orth or bhatia_refuted:
+                raise PrecisionLoss("Lanczos recurrence failed Krylov certification; refusing uncertified trace bracket")
+        b_stops = getattr(self, "_b_stops", None)
         brackets = []
-        for al, be in self._tridiags:
-            bd = bool(k_req is not None and len(al) < k_req)
-            sc = max(float(np.max(np.abs(al))), float(np.max(be)) if len(be) else 0.0)
-            brackets.append(_bracket(al, be, fam, support, broke_down=bd,
-                                     b_stop=(_BREAKDOWN * sc if bd else 0.0)))
+        for idx_p, (al, be) in enumerate(self._tridiags):
+            if b_stops is not None and idx_p < len(b_stops):
+                bd_m, bs_m = b_stops[idx_p]
+                bd = bool(bd_m or (k_req is not None and len(al) < min(int(k_req), int(self.N or k_req))))
+                b_val = float(bs_m) if bd else 0.0
+            else:
+                bd = bool(k_req is not None and len(al) < k_req)
+                sc = max(float(np.max(np.abs(al))), float(np.max(be)) if len(be) else 0.0)
+                b_val = _BREAKDOWN * sc if bd else 0.0
+            brackets.append(_bracket(al, be, fam, support, broke_down=bd, b_stop=b_val))
         los, his = zip(*brackets)
         return (float(self.N) * scale * float(np.mean(los)) + atom_lo,
                 float(self.N) * scale * float(np.mean(his)) + atom_hi)
@@ -778,10 +847,10 @@ def grad_trace(matvec: Operator, dmatvecs: Any,
             ests[:, j] = (_cdots(U, dm(Z)).real if probes > 1 and _supports_block_xp(dm, N, xp, ref)
                           else [_rvdot(U[:, r], dm(Z[:, r])) for r in range(probes)])
         elif probes > 1 and _supports_block(dm, N):
-            ests[:, j] = np.einsum('np,np->p', U, np.asarray(dm(Z)))
+            ests[:, j] = np.real(np.einsum('np,np->p', U.conj(), np.asarray(dm(Z))))
         else:
             for r in range(probes):
-                ests[r, j] = float(U[:, r] @ np.asarray(dm(Z[:, r])))
+                ests[r, j] = float(np.real(np.vdot(U[:, r], np.asarray(dm(Z[:, r])))))
     g = ests.mean(axis=0)
     if with_err:
         se = ests.std(axis=0, ddof=1) / np.sqrt(probes)

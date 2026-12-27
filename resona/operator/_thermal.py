@@ -6,7 +6,7 @@ Quantum typicality: ONE random vector evolved in imaginary time,
 ~ 1/√(D_eff) (D_eff = the thermal participation dimension) — no
 diagonalization, no density matrix, no sign problem.  Three functions:
 
-    state(Hmv, beta, N)          →  (ψ_β normalized, weight ‖e^{−βH/2}r‖²)
+    state(Hmv, beta, N)          →  (ψ_β normalized, weight N·‖e^{−βH/2}r‖²)
     expect(Hmv, Omv, beta, N)    →  ⟨O⟩_β  (probe-averaged, with stderr)
     correlator(Hmv, Omv, beta, ts, N) → C(t) = ⟨O(t) O⟩_β  (complex array)
 
@@ -36,10 +36,10 @@ __all__ = ["state", "expect"]
 
 def state(Hmv: Callable, beta: float, N: int, seed: int = 0,
           k: int = 64) -> tuple[np.ndarray, float]:
-    """|ψ_β⟩ = e^{−βH/2}|r⟩ (normalized) and its weight ‖e^{−βH/2}r‖².
+    """|ψ_β⟩ = e^{−βH/2}|r⟩ (normalized) and its partition-function weight N·‖e^{−βH/2}r‖².
 
-    The weight is the probe's share of the partition function:
-    Z ≈ N · E_r[weight]."""
+    The weight is an unbiased single-probe estimator of the partition function:
+    Z ≈ E_r[weight]."""
     return _thermal_state(Hmv, beta, N, seed=seed, k=k)
 
 
@@ -50,16 +50,19 @@ def expect(Hmv: Callable, Omv: Callable, beta: float, N: int, probes: int = 8,
     Returns (value, stderr) — the (value, error) pair, like `trace(with_err=True)`."""
     if probes < 1:
         raise InvalidArgument("probes must be >= 1")
-    vals, wts = [], []
+    vals, log_wts = [], []
     for p in range(probes):
-        psi, w = state(Hmv, beta, N, seed=seed + p, k=k)
+        psi, lw = _thermal_state(Hmv, beta, N, seed=seed + p, k=k, return_log_weight=True)
         vals.append(float(np.real(np.vdot(psi, Omv(psi)))))
-        wts.append(w)
-    vals, wts = np.array(vals), np.array(wts)
+        log_wts.append(lw)
+    vals = np.array(vals, dtype=float)
+    log_wts = np.array(log_wts, dtype=float)
+    lw_max = float(np.max(log_wts))
+    wts = np.exp(log_wts - lw_max)
     mean = float(np.sum(vals * wts) / np.sum(wts))
     if probes < 2:
         return mean, float("nan")
-    dev = (vals - mean) * wts / wts.mean()
+    dev = (vals - mean) * (wts / wts.mean())
     return mean, float(np.std(dev, ddof=1) / np.sqrt(probes))
 
 

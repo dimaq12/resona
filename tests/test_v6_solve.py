@@ -167,6 +167,10 @@ def test_clarke_saddle_dc_structure_refutes_and_certifies_the_minimum():
     t = dr_inclusion(lower, upper)
     assert not t["stationary"] and t["rate"] == pytest.approx(-1.0)
     assert abs(t["witness"] @ u2) == pytest.approx(1.0)
+    # asymmetric kink (0 ∈ ∂̲f + ∂̄f but −∂̄f ⊄ ∂̲f): steepest descent is uniquely −u2, never +u2
+    asym = dr_inclusion(("zono", 0.5 * u2, u1[:, None]), ("zono", np.zeros(50), 0.5 * u2[:, None]))
+    assert not asym["stationary"] and asym["rate"] == pytest.approx(-1.0)
+    assert float(asym["witness"] @ u2) == pytest.approx(-1.0)
     res = solve.nonsmooth_ravine(f, np.zeros(50), memory_rank=10, verify_quasidiff=True)
     assert res.f == pytest.approx(-0.5, abs=1e-8)
     assert res.quasidiff["cert_level"] == "dc" and not res.quasidiff["refuted"]

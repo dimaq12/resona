@@ -64,6 +64,7 @@ from __future__ import annotations
 
 from .._core.errors import OperatorAccessError, ShapeError
 
+import math
 import warnings
 
 import numpy as np
@@ -135,31 +136,39 @@ def log_potential(A, z, N: int | None = None, rmatvec=None, k: int = 64,
     support of the Brown measure.  Raise `probes`/`k`/`eta` there; the exact
     path is the per-z dense ground truth.
     """
-    zs = np.atleast_1d(np.asarray(z, complex))
-    scalar = np.ndim(z) == 0
-    eta2 = float(eta) ** 2
+    z_arr = np.asarray(z, complex)
+    scalar = z_arr.ndim == 0
+    orig_shape = z_arr.shape
+    zs = z_arr.ravel()
+    eta_abs = abs(float(eta))
 
     if exact:
         if callable(A):
             raise OperatorAccessError("log_potential(exact=True) needs a dense array A")
         M = np.asarray(A, complex)
         n = M.shape[0]
-        if eta2 == 0.0:                          # S(z) = (1/N) log|det(M − z)|, O(N²) per z
+        if eta_abs == 0.0:                       # S(z) = (1/N) log|det(M − z)|, O(N²) per z
             out = _hessenberg_logabsdet(M, zs) / n
-            return float(out[0]) if scalar else out
+            return float(out[0]) if scalar else out.reshape(orig_shape)
         I = np.eye(n)
         out = np.empty(len(zs))
         # batched LAPACK: chunks of shifted copies (≤ ~256 MB per chunk)
         batch = max(1, min(len(zs), (1 << 28) // max(1, 16 * n * n)))
         for s0 in range(0, len(zs), batch):
             zb = zs[s0:s0 + batch]
-            sig = np.linalg.svd(M[None] - zb[:, None, None] * I[None],
-                                compute_uv=False)
-            out[s0:s0 + batch] = np.mean(0.5 * np.log(sig ** 2 + eta2), axis=1)
-        return float(out[0]) if scalar else out
+            B_blk = M[None] - zb[:, None, None] * I[None]
+            bmax = float(np.max(np.abs(B_blk))) if B_blk.size else 0.0
+            if bmax > 0.0 and (bmax < 1e-100 or bmax > 1e100):
+                sc = math.ldexp(1.0, math.frexp(bmax)[1])
+                sig = np.linalg.svd(B_blk / sc, compute_uv=False) * sc
+            else:
+                sig = np.linalg.svd(B_blk, compute_uv=False)
+            out[s0:s0 + batch] = np.mean(np.log(np.hypot(sig, eta_abs)), axis=1)
+        return float(out[0]) if scalar else out.reshape(orig_shape)
 
     from .._core._lanczos import _slq_harvest, _slq_trace
     matvec, rmv, n = _coerce(A, N, rmatvec, assume_self_adjoint)
+    eta2 = eta_abs ** 2
     f = np.log if eta2 == 0.0 else (lambda x: np.log(x + eta2))
     out = np.empty(len(zs))
     for i, zz in enumerate(zs):
@@ -167,7 +176,7 @@ def log_potential(A, z, N: int | None = None, rmatvec=None, k: int = 64,
         s = _slq_harvest(AHA, 2 * n, k=k, probes=probes, seed=seed)
         trlog = _slq_trace(s.nodes, s.weights, s.N, f)   # Tr log = 4 Σ_i log σ_i (η=0)
         out[i] = trlog / (4.0 * n)
-    return float(out[0]) if scalar else out
+    return float(out[0]) if scalar else out.reshape(orig_shape)
 
 
 
@@ -180,14 +189,27 @@ def _hessenberg_logabsdet(M, zs, chunk: int = 4096):
     and vectorise over all z: O(N²) per point instead of an O(N³) SVD.
     """
     from .._core._krylov import hessenberg
-    from .._core._backend import _ACCEL
-    H = hessenberg(np.asarray(M, complex))
-    n = H.shape[0]
+    from .._core import _backend
+    M_arr = np.asarray(M, complex)
     zs = np.asarray(zs, complex).ravel()
+    n = M_arr.shape[0]
+    s_mz = max(
+        float(np.max(np.abs(M_arr))) if M_arr.size else 0.0,
+        float(np.max(np.abs(zs))) if zs.size else 0.0,
+    )
+    if s_mz > 0.0 and (s_mz < 1e-100 or s_mz > 1e100):
+        sc = math.ldexp(1.0, math.frexp(s_mz)[1])
+        M_arr = M_arr / sc
+        zs = zs / sc
+        log_shift = n * math.log(sc)
+    else:
+        log_shift = 0.0
+    H = hessenberg(M_arr)
     out = np.empty(len(zs))
-    if _ACCEL is not None:                       # C99: same pivoting, one z at a time without the GIL
-        _ACCEL.hessenberg_logabsdet(np.ascontiguousarray(H), np.ascontiguousarray(zs), out)
-        return out
+    accel = _backend._ACCEL
+    if accel is not None:                        # C99: same pivoting, one z at a time without the GIL
+        accel.hessenberg_logabsdet(np.ascontiguousarray(H), np.ascontiguousarray(zs), out)
+        return out + log_shift if log_shift != 0.0 else out
     for s0 in range(0, len(zs), chunk):
         z = zs[s0:s0 + chunk][:, None]
         r = np.broadcast_to(H[0], (len(z), n)).copy(); r[:, 0] -= z[:, 0]
@@ -203,7 +225,7 @@ def _hessenberg_logabsdet(M, zs, chunk: int = 4096):
             r = oth - f[:, None] * piv
         acc += np.log(np.abs(r[:, n - 1]))
         out[s0:s0 + len(z)] = acc
-    return out
+    return out + log_shift if log_shift != 0.0 else out
 
 def _grid(grid):
     """Normalize the `grid` argument → (X, Y, Z, hx, hy) on a regular mesh.

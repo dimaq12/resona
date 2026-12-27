@@ -75,60 +75,106 @@ def polynomial_roots_exact(coeffs, target_digits=15, cluster_tol="auto") -> Root
     res = certify_polynomial(exact, factors, int(target_digits), cluster_tol)
 
     from fractions import Fraction as _Fr
-    from .._core.errors import PrecisionLoss
+    from ._records import _ExactComplex, _complex_accept_radius_f64, _isqrt_ceil_frac
+
+    def _safe_float(x):
+        try:
+            return float(x)
+        except OverflowError:
+            return -math.inf if x < 0 else math.inf
 
     def f_down(x):
-        v = float(x)
-        return float(np.nextafter(v, -np.inf)) if v > x else v
+        v = _safe_float(x)
+        if not math.isfinite(v):
+            return v
+        return float(np.nextafter(v, -np.inf)) if _Fr(v) > x else v
 
     def f_up(x):
-        v = float(x)
-        return float(np.nextafter(v, np.inf)) if v < x else v
+        v = _safe_float(x)
+        if not math.isfinite(v):
+            return v
+        return float(np.nextafter(v, np.inf)) if _Fr(v) < x else v
 
+    f64_separable = True
     reals, cplx = [], []
     for kind, val, m, iv in res["roots"]:
         if kind == "real":
             ex_val = _Fr(val)
             ex_iv = (_Fr(iv[0]), _Fr(iv[1]))
-            reals.append((ex_val, float(ex_val), m, (f_down(iv[0]), f_up(iv[1])), ex_iv))
+            fv = _safe_float(ex_val)
+            flo, fhi = f_down(ex_iv[0]), f_up(ex_iv[1])
+            if not (math.isfinite(fv) and math.isfinite(flo) and math.isfinite(fhi)):
+                f64_separable = False
+            reals.append((ex_val, fv, m, (flo, fhi), ex_iv, ex_iv))
         else:
             c, r2n = iv
-            cen = complex(float(c[0]), float(c[1]))
-            off = math.hypot(float(abs(_Fr(cen.real) - c[0])), float(abs(_Fr(cen.imag) - c[1])))
-            rad = math.sqrt(float(r2n)) * (1 + 4 * _EPS) + off
-            rad = float(np.nextafter(rad, np.inf))
             ex_c = (_Fr(c[0]), _Fr(c[1]))
-            cplx.append((ex_c, cen, m, (cen, rad), (ex_c, _Fr(r2n))))
+            ex_r2n = _Fr(r2n)
+            ex_root = _ExactComplex(ex_c[0], ex_c[1])
+            ex_rad_up = _isqrt_ceil_frac(ex_r2n)
+            fx, fy = _safe_float(ex_c[0]), _safe_float(ex_c[1])
+            cen = complex(fx, fy)
+            if not (math.isfinite(fx) and math.isfinite(fy)):
+                f64_separable = False
+                rad = math.inf
+            else:
+                off2 = (_Fr(fx) - ex_c[0]) ** 2 + (_Fr(fy) - ex_c[1]) ** 2
+                rad = f_up(_isqrt_ceil_frac(off2) + ex_rad_up)
+                if not math.isfinite(rad):
+                    f64_separable = False
+            cplx.append((ex_root, cen, m, (cen, rad), (ex_c, ex_r2n), (ex_root, ex_rad_up)))
     # Sort strictly by exact rational coordinates, never by rounded float64
     reals.sort(key=lambda t: t[0])
-    cplx.sort(key=lambda t: (t[0][0], t[0][1]))
+    cplx.sort(key=lambda t: (t[0].real, t[0].imag))
 
-    f64_separable = True
-    for i in range(len(reals) - 1):
-        # Even with 1-ULP certification margin, adjacent float64 intervals must not overlap
-        if np.nextafter(reals[i][3][1], np.inf) >= np.nextafter(reals[i + 1][3][0], -np.inf) or reals[i][1] >= reals[i + 1][1]:
-            f64_separable = False
-            break
-    if f64_separable and cplx:
-        discs = [(t[3][0], t[3][1]) for t in cplx] + [(complex(t[1], 0.0), 0.5 * (t[3][1] - t[3][0])) for t in reals]
-        for i in range(len(discs)):
-            for j in range(i + 1, len(discs)):
-                ci, ri = discs[i]
-                cj, rj = discs[j]
-                if abs(ci - cj) <= np.nextafter(ri, np.inf) + np.nextafter(rj, np.inf) + np.spacing(max(abs(ci), abs(cj), 1e-300)):
-                    f64_separable = False
-                    break
-            if not f64_separable:
+    real_pads = []
+    if f64_separable:
+        for t in reals:
+            lo_pad_f = float(np.nextafter(t[3][0], -np.inf))
+            hi_pad_f = float(np.nextafter(t[3][1], np.inf))
+            if not (math.isfinite(lo_pad_f) and math.isfinite(hi_pad_f)):
+                f64_separable = False
                 break
+            real_pads.append((_Fr(lo_pad_f), _Fr(hi_pad_f)))
+    if f64_separable:
+        for i in range(len(reals) - 1):
+            # Even with 1-ULP certification margin, adjacent float64 intervals must not overlap
+            if real_pads[i][1] >= real_pads[i + 1][0] or reals[i][1] >= reals[i + 1][1]:
+                f64_separable = False
+                break
+    if f64_separable and cplx:
+        c_accept = []
+        for t in cplx:
+            cen, rad = t[3]
+            r_acc = _complex_accept_radius_f64(cen, rad)
+            if not math.isfinite(r_acc):
+                f64_separable = False
+                break
+            c_accept.append((_Fr(cen.real), _Fr(cen.imag), _Fr(r_acc), cen))
+        if f64_separable:
+            # Pairwise disjointness among complex acceptance discs using the EXACT same radius as certifies()
+            for i in range(len(c_accept)):
+                cix, ciy, Ri, ceni = c_accept[i]
+                for j in range(i + 1, len(c_accept)):
+                    cjx, cjy, Rj, cenj = c_accept[j]
+                    if ceni == cenj or (cix - cjx) ** 2 + (ciy - cjy) ** 2 <= (Ri + Rj) ** 2:
+                        f64_separable = False
+                        break
+                if not f64_separable:
+                    break
+                # Also disjoint from every padded real acceptance segment [lo_pad, hi_pad] x {0}
+                for lo_j, hi_j in real_pads:
+                    dx = (lo_j - cix) if cix < lo_j else ((cix - hi_j) if cix > hi_j else _Fr(0))
+                    if dx * dx + ciy * ciy <= Ri * Ri:
+                        f64_separable = False
+                        break
+                if not f64_separable:
+                    break
 
     allr = reals + cplx
     if not f64_separable:
-        if cplx:
-            raise PrecisionLoss(
-                "polynomial_roots_exact: distinct complex roots lie closer than IEEE 754 float64 resolution"
-            )
-        roots = np.array([t[0] for t in reals], dtype=object)
-        iso_ivs = [t[4] for t in reals]
+        roots = np.array([t[0] for t in allr], dtype=object)
+        iso_ivs = [t[5] for t in allr]
     else:
         if cplx:
             roots = np.array([complex(t[1]) for t in allr], dtype=complex)
@@ -258,12 +304,16 @@ def nonsmooth_ravine(func, x0, *, memory_rank=32, alpha=2.0, step_rule="ralgb5",
             f_prev, x_prev = run["f_best"], x
             w = qd["witness"]
             t = qd.pop("_step", None) or math.sqrt(_EPS) * max(float(np.linalg.norm(x)), run["h_scale"])
+            x_esc, f_esc = x, math.inf
             # no decrease at this step: the scale of the descent region is smaller; walk down first
             for _ in range(64):
                 if not budget.calls_left():
                     break
-                f1 = _call(func, x + t * w, d)[0]
+                x_try = x + t * w
+                f1 = _call(func, x_try, d)[0]
                 budget.calls += 1
+                if f1 < f_esc:
+                    x_esc, f_esc = x_try, f1
                 if f1 < f_prev or t < 1e-300 * max(float(np.linalg.norm(x)), 1e-300):
                     break
                 t *= 2.0 ** -16
@@ -271,20 +321,34 @@ def nonsmooth_ravine(func, x0, *, memory_rank=32, alpha=2.0, step_rule="ralgb5",
             for _ in range(200):
                 if not budget.calls_left():
                     break
-                f2 = _call(func, x + 2.0 * t * w, d)[0]
+                x_try = x + 2.0 * t * w
+                f2 = _call(func, x_try, d)[0]
                 budget.calls += 1
                 if ft is not None and not f2 < ft:
                     break
                 if ft is None and not f2 < f_prev:
                     break
                 t, ft = 2.0 * t, f2
-            # first step shorter than the escape and not a dyadic fraction of it, so the
-            # r-algorithm cannot step straight back onto the refuted point
-            run = run_ravine(func, x + t * w, h0=t * _GOLDEN, **kw)
-            stalled = stalled or run["stalled"]
-            if f_prev < run["f_best"]:
-                run["x_best"], run["f_best"] = x_prev, f_prev
-            qd = check(run["x_best"])
+                if f2 < f_esc:
+                    x_esc, f_esc = x_try, f2
+            if budget.iters_left() and budget.calls_left():
+                # first step shorter than the escape and not a dyadic fraction of it, so the
+                # r-algorithm cannot step straight back onto the refuted point
+                run = run_ravine(func, x + t * w, h0=t * _GOLDEN, **kw)
+                stalled = stalled or run["stalled"]
+                if f_esc < run["f_best"]:
+                    run["x_best"], run["f_best"] = x_esc, f_esc
+                if f_prev < run["f_best"]:
+                    run["x_best"], run["f_best"] = x_prev, f_prev
+                if budget.calls_left():
+                    qd = check(run["x_best"])
+                else:
+                    run["stop_reason"] = "max_calls"
+                    qd = dict(refuted=False, witness=None, cert_level="refute_only", rate=0.0)
+            else:
+                if f_esc < run["f_best"]:
+                    run["x_best"], run["f_best"] = x_esc, f_esc
+                run["stop_reason"] = "max_calls" if not budget.calls_left() else "max_iter"
     if qd is not None:
         qd.pop("_step", None)
     reason = run["stop_reason"]

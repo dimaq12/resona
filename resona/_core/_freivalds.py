@@ -43,6 +43,7 @@ class FreivaldsCertificate:
     ratios: dict = field(default_factory=dict)
     k: int = FREIVALDS_K
     seed: int = FREIVALDS_SEED
+    scope: str = "polar_factorization_identity_psd_and_partial_isometry"
 
     def __bool__(self):
         return bool(self.accept)
@@ -77,10 +78,6 @@ class FreivaldsCertificate:
     def roundoff_accounted(self) -> bool:
         return True
 
-    @property
-    def scope(self) -> str:
-        return "polar_factorization_identity_psd_and_partial_isometry"
-
 
 def unit_roundoff(*arrays) -> float:
     """Unit roundoff u = eps/2 of the working precision of ``arrays``.
@@ -98,7 +95,11 @@ def unit_roundoff(*arrays) -> float:
 def _ratio(res, tau):
     if not (math.isfinite(res) and math.isfinite(tau)) or res < 0.0 or tau < 0.0:
         return math.inf
-    return res / max(tau, 1e-300)
+    if res == 0.0:
+        return 0.0
+    if tau == 0.0:
+        return math.inf
+    return res / tau
 
 
 def freivalds_identity(lhs: Callable, rhs: Callable, dim: int, *, inner: int,
@@ -163,18 +164,31 @@ def _batch_ratio(L_mat: np.ndarray, R_mat: np.ndarray, B_mat: np.ndarray, inner:
     if not (np.all(np.isfinite(L_mat)) and np.all(np.isfinite(R_mat)) and np.all(np.isfinite(B_mat))):
         return math.inf
     diff = L_mat - R_mat
+    c_tau = slack * 4.0 * (inner + 2) * u
+    if not (math.isfinite(c_tau) and c_tau > 0.0):
+        return math.inf
+    if not np.any(diff):
+        return 0.0
     with np.errstate(over="ignore", under="ignore"):
         res_v = np.linalg.norm(diff, axis=0)
         bnd_v = np.linalg.norm(B_mat, axis=0)
+    if np.all((bnd_v >= 1e-120) & (bnd_v <= 1e140) & (res_v <= 1e140)):
+        return float(np.max(res_v / bnd_v)) / c_tau
     worst = 0.0
-    c_tau = slack * 4.0 * (inner + 2) * u
     for j in range(L_mat.shape[1]):
         rj = float(res_v[j])
         bj = float(bnd_v[j])
-        if not (math.isfinite(rj) and math.isfinite(bj)) or rj > 1e140 or bj > 1e140 or (0.0 < bj < 1e-140):
+        if not (math.isfinite(rj) and math.isfinite(bj)) or rj > 1e140 or bj > 1e140 or rj < 1e-140 or bj < 1e-140:
             rj = _safe_host_norm(diff[:, j])
             bj = _safe_host_norm(B_mat[:, j])
-        ratio = _ratio(rj, c_tau * bj)
+        if not (math.isfinite(rj) and math.isfinite(bj)) or rj < 0.0 or bj < 0.0:
+            return math.inf
+        if rj == 0.0:
+            ratio = 0.0
+        elif bj == 0.0:
+            return math.inf
+        else:
+            ratio = (rj / bj) / c_tau
         if not math.isfinite(ratio):
             return math.inf
         if ratio > worst:
@@ -182,11 +196,13 @@ def _batch_ratio(L_mat: np.ndarray, R_mat: np.ndarray, B_mat: np.ndarray, inner:
     return worst
 
 
-def _witness_checks(x_apply, x_bound, m, inner, Q, V, s, u, *, k, seed, slack, s_bound=None, w_factor=None):
+def _witness_checks(x_apply, x_bound, m, inner, Q, V, s, u, *, k, seed, slack, s_bound=None, w_factor=None,
+                    w_bound=None):
     """Fail-closed BLAS-3 batched Freivalds + witness checks on the full ambient domain C^n:
     1. ``psd``: s is real, finite, and min(s) >= -4(m + 2) u max|s|
-    2. ``orthogonality``: Vᴴ V = I_r AND polar factor partial-isometry Qᴴ X = V diag(w · s) Vᴴ
-       with contraction guard ‖Q y‖₂ ≤ (1 + τ)‖y‖₂
+    2. ``orthogonality``: Vᴴ V = I_r, Qᴴ X = V diag(w² · s) Vᴴ, full-domain partial-isometry
+       (Q Qᴴ Q = Q for unweighted polar, or Qᴴ Q = V diag(w²) Vᴴ for canonical/weighted polar),
+       and contraction guard ‖Q y‖₂ ≤ max(1, max|w|)‖y‖₂ + τ
     3. ``identity``: X y = Q V diag(s) Vᴴ y across all y ∈ R^n (catches incomplete subspace V).
     """
     s_raw = np.asarray(s)
@@ -209,13 +225,17 @@ def _witness_checks(x_apply, x_bound, m, inner, Q, V, s, u, *, k, seed, slack, s
     aQ, aV, a_s = np.abs(Q), np.abs(V), np.abs(s)
     b_s = a_s if s_bound is None else np.asarray(s_bound, dtype=float)
     w_iso = np.ones_like(s) if w_factor is None else np.asarray(w_factor, dtype=float)
-    if not (np.all(np.isfinite(b_s)) and np.all(np.isfinite(w_iso))):
+    wb_iso = np.abs(w_iso) if w_bound is None else np.asarray(w_bound, dtype=float)
+    if not (np.all(np.isfinite(b_s)) and np.all(np.isfinite(w_iso)) and np.all(np.isfinite(wb_iso))):
         inf_r = {"psd": math.inf, "orthogonality": math.inf, "identity": math.inf}
         return FreivaldsCertificate(accept=False, ratios=inf_r, k=kk, seed=int(seed))
     aw_iso = np.abs(w_iso)
     scale = float(a_s.max()) if s.size else 0.0
     neg = float(max(0.0, -float(s.min()))) if s.size else 0.0
-    psd = _ratio(neg, slack * 4.0 * (m + 2) * u * max(scale, 1e-300)) if neg > 0 else 0.0
+    if neg > 0.0:
+        psd = math.inf if scale == 0.0 else (neg / scale) / (slack * 4.0 * (m + 2) * u)
+    else:
+        psd = 0.0
 
     QH, VH, aQH, aVH = Q.conj().T, V.conj().T, aQ.T, aV.T
 
@@ -227,8 +247,8 @@ def _witness_checks(x_apply, x_bound, m, inner, Q, V, s, u, *, k, seed, slack, s
     else:
         orth_v = 0.0
 
-    # 2. Shared full-space probe block Y in R^(n x k): evaluates X Y and V^H Y ONCE for both
-    #    full-space identity (X Y = Q V (s * V^H Y)) and polar isometry (Q^H X Y = V (w*s * V^H Y))
+    # 2. Shared full-space probe block Y in R^(n x k): evaluates X Y, Q Y, and V^H Y ONCE for
+    #    full-space identity, polar isometry, and full-domain partial-isometry / weighted Gram check
     if n > 0:
         Y = rng.standard_normal((n, kk))
         aY = np.abs(Y)
@@ -239,34 +259,77 @@ def _witness_checks(x_apply, x_bound, m, inner, Q, V, s, u, *, k, seed, slack, s
             aVHY = aVH @ aY
             RHS_id = Q @ (V @ (s[:, None] * VHY))
             aRHS_id = aQ @ (aV @ (b_s[:, None] * aVHY))
+            ident = _batch_ratio(XY, RHS_id, aXY + aRHS_id, inner + n + r_dim, slack, u)
+            del RHS_id, aRHS_id
             RHS_iso = V @ ((w_iso * w_iso * s)[:, None] * VHY)
             aRHS_iso = aV @ ((aw_iso * np.maximum(a_s, 2.0 * b_s - a_s))[:, None] * aVHY)
+            orth_q = _batch_ratio(QH @ XY, RHS_iso, aQH @ aXY + aRHS_iso, inner + m + r_dim, slack, u)
+            del RHS_iso, aRHS_iso
         else:
-            RHS_id = np.zeros((m, kk), dtype=XY.dtype)
-            aRHS_id = np.zeros((m, kk), dtype=float)
-            RHS_iso = np.zeros((n, kk), dtype=XY.dtype)
-            aRHS_iso = np.zeros((n, kk), dtype=float)
-        ident = _batch_ratio(XY, RHS_id, aXY + aRHS_id, inner + n + r_dim, slack, u)
-        orth_q = _batch_ratio(QH @ XY, RHS_iso, aQH @ aXY + aRHS_iso, inner + m + r_dim, slack, u)
+            VHY = None
+            aVHY = None
+            z_id = np.zeros((m, kk), dtype=XY.dtype)
+            ident = _batch_ratio(XY, z_id, aXY, inner + n, slack, u)
+            del z_id
+            z_iso = np.zeros((n, kk), dtype=XY.dtype)
+            orth_q = _batch_ratio(QH @ XY, z_iso, aQH @ aXY, inner + m, slack, u)
+            del z_iso
+        del XY, aXY
 
-        # Contraction guard ||Q Y||_2 <= max(1, max|w_iso|) ||Y||_2 + tau (one BLAS-3 Q @ Y[:, :8])
-        Yq = Y[:, :min(kk, 8)]
-        QYq = Q @ Yq
-        if not np.all(np.isfinite(QYq)):
-            norm_q_excess = math.inf
+        # Full-domain factor isometry check on k_pi <= 8 columns of Y (catches defects inside ker(X),
+        # e.g. Q = diag(1, 0.5), with 0 extra peak heap since XY / RHS_id are already freed):
+        k_pi = min(kk, 8)
+        Yp = Y[:, :k_pi]
+        aYp = aY[:, :k_pi]
+        QYp = Q @ Yp
+        aQYp = aQ @ aYp
+        QHQYp = QH @ QYp
+        aQHQYp = aQH @ aQYp
+        if w_factor is None:
+            orth_pi = _batch_ratio(Q @ QHQYp, QYp, aQ @ aQHQYp + aQYp, m + n, slack, u)
         else:
-            aQYq = aQ @ np.abs(Yq)
-            w_cap = max(1.0, float(aw_iso.max()) if aw_iso.size else 1.0)
+            if r_dim > 0:
+                VHYp = VHY[:, :k_pi]
+                aVHYp = aVHY[:, :k_pi]
+                RHS_w = V @ ((w_iso * w_iso)[:, None] * VHYp)
+                w2_bnd = np.maximum(aw_iso * aw_iso, 2.0 * aw_iso * wb_iso - aw_iso * aw_iso)
+                aRHS_w = aV @ (w2_bnd[:, None] * aVHYp)
+            else:
+                RHS_w = np.zeros((n, k_pi), dtype=QHQYp.dtype)
+                aRHS_w = np.zeros((n, k_pi), dtype=float)
+            orth_pi = _batch_ratio(QHQYp, RHS_w, aQHQYp + aRHS_w, inner + m + r_dim, slack, u)
+
+        # Contraction guard ||Q Yp||_2 <= max(1, max|w_iso|) ||Yp||_2 + tau
+        if not np.all(np.isfinite(QYp)):
+            norm_q_excess = math.inf
+        elif not np.any(QYp):
             norm_q_excess = 0.0
-            for j in range(Yq.shape[1]):
-                nqy = _safe_host_norm(QYq[:, j])
-                nyp = _safe_host_norm(Yq[:, j])
-                exc = max(0.0, nqy - w_cap * nyp)
-                if exc > 0.0:
-                    tau_n = slack * 4.0 * (max(m, n) + 2) * u * max(w_cap * nyp, _safe_host_norm(aQYq[:, j]))
-                    norm_q_excess = max(norm_q_excess, _ratio(exc, tau_n))
-        orth = max(orth_v, orth_q, norm_q_excess) if all(
-            math.isfinite(v) for v in (orth_v, orth_q, norm_q_excess)
+        else:
+            w_cap = max(1.0, float(aw_iso.max()) if aw_iso.size else 1.0)
+            with np.errstate(over="ignore", under="ignore"):
+                nqy_v = np.linalg.norm(QYp, axis=0)
+                nyp_v = np.linalg.norm(Yp, axis=0)
+            if np.all((nyp_v >= 1e-120) & (nyp_v <= 1e140) & (nqy_v <= 1e140)):
+                if np.all(nqy_v <= w_cap * nyp_v):
+                    norm_q_excess = 0.0
+                else:
+                    norm_q_excess = 0.0
+                    for j in range(k_pi):
+                        exc = max(0.0, float(nqy_v[j]) - w_cap * float(nyp_v[j]))
+                        if exc > 0.0:
+                            tau_n = slack * 4.0 * (max(m, n) + 2) * u * max(w_cap * float(nyp_v[j]), _safe_host_norm(aQYp[:, j]))
+                            norm_q_excess = max(norm_q_excess, _ratio(exc, tau_n))
+            else:
+                norm_q_excess = 0.0
+                for j in range(k_pi):
+                    nqy = _safe_host_norm(QYp[:, j])
+                    nyp = _safe_host_norm(Yp[:, j])
+                    exc = max(0.0, nqy - w_cap * nyp)
+                    if exc > 0.0:
+                        tau_n = slack * 4.0 * (max(m, n) + 2) * u * max(w_cap * nyp, _safe_host_norm(aQYp[:, j]))
+                        norm_q_excess = max(norm_q_excess, _ratio(exc, tau_n))
+        orth = max(orth_v, orth_q, orth_pi, norm_q_excess) if all(
+            math.isfinite(v) for v in (orth_v, orth_q, orth_pi, norm_q_excess)
         ) else math.inf
     else:
         ident = 0.0

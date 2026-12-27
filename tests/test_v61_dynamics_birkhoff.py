@@ -108,16 +108,18 @@ def _recheck(r, x, rtol=1e-8):
     drift = float(np.max(np.abs(a - b)[live] / r.scale[live]))
     ok = abs(drift - r.drift_rel) <= 1e-12 * max(drift, 1e-300)
     re = r.rtol_effective
-    if r.drift_rel <= re:
+    if r.period is not None and r.n_times >= 2 * r.period:
+        want = {"periodic"}
+    elif r.drift_rel <= re:
         want = {"periodic", "quasi_periodic"}
     elif r.drift_rel >= math.sqrt(re):
         want = {"chaotic"}
     else:
         want = {"undetermined"}
-    if re >= 1e-3 and re > rtol:
+    if re >= 1e-3 and re > rtol and r.period is None:
         want = want | {"undetermined"}
     ok &= r.orbit_class in want
-    ok &= (r.period is not None) == (r.orbit_class == "periodic") or r.orbit_class != "periodic"
+    ok &= (r.period is not None) == (r.orbit_class in ("periodic", "constant"))
     return ok
 
 

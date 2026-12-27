@@ -158,6 +158,12 @@ def test_polar_batched_equals_per_slice():
         for j in range(3):
             one = algebra.polar(Xb[i, j], denoise="optshrink")
             assert np.allclose(r.factor[i, j], one.factor, atol=1e-12) and r.rank[i, j] == one.rank
+    # Randomized solver must also keep slice rank/factor independent of a zero neighbour (A01).
+    X_rk1 = np.diag([100.0, 1.0, 1.0, 1.0, 1.0])
+    one_rand = algebra.polar(X_rk1, denoise="optshrink", solver="randomized", rank=1)
+    bat_rand = algebra.polar(np.stack([X_rk1, np.zeros_like(X_rk1)]), denoise="optshrink", solver="randomized", rank=1)
+    assert int(bat_rand.rank[0]) == int(one_rand.rank) == 1 and int(bat_rand.rank[1]) == 0
+    assert np.allclose(bat_rand.factor[0], one_rand.factor, rtol=1e-6, atol=1e-6)
 
 
 def test_polar_float32_certificate_uses_the_working_precision():

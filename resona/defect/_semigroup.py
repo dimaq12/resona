@@ -46,17 +46,24 @@ def _accepts_two_args(f) -> bool:
     return True
 
 
-def _propagate(step, u0, t, n, n0):
-    """S(t/n)^n u0 and the largest ‖U_k‖/‖u0‖ (inf on a non-finite state)."""
+def _propagate(step, u0, t, n, n0, capture=()):
+    """S(t/n)^n u0 and the largest ‖U_k‖/‖u0‖ (inf on a non-finite state),
+    plus optional intermediate states at step indices in ``capture``."""
     dt = t / n
     u = u0
     gmax = 1.0
-    for _ in range(n):
+    snaps = {} if capture else None
+    cap_set = set(capture) if capture else None
+    for k in range(1, n + 1):
         u = step(u, dt)
         nu = _norm(u)
         if not math.isfinite(nu):
-            return u, math.inf
+            return (u, math.inf, ()) if capture else (u, math.inf)
         gmax = max(gmax, nu / n0)
+        if cap_set is not None and k in cap_set:
+            snaps[k] = u
+    if capture:
+        return u, gmax, tuple(snaps[k] for k in capture if k in snaps)
     return u, gmax
 
 
@@ -229,7 +236,11 @@ def semigroup_certificate(step, u0, t, n_steps, *, nominal_order=1, rtol=None, s
     with np.errstate(over="ignore", invalid="ignore"):        # a blow-up is a verdict, not a warning
         U1, g1 = _propagate(step, u0, t, n, n0)
         U2, g2 = _propagate(step, u0, t, 2 * n, n0)
-        U4, g4 = _propagate(step, u0, t, 4 * n, n0)
+        if generator is not None:
+            U4, g4, mid_snaps = _propagate(step, u0, t, 4 * n, n0, capture=(n, 2 * n))
+        else:
+            U4, g4 = _propagate(step, u0, t, 4 * n, n0)
+            mid_snaps = ()
         growth = max(g1, g2, g4)
         if math.isfinite(growth):
             d1, d2 = float(_norm(U1 - U2)), float(_norm(U2 - U4))
@@ -252,10 +263,27 @@ def semigroup_certificate(step, u0, t, n_steps, *, nominal_order=1, rtol=None, s
 
     cons, cons0, cons_ok, E_gen = None, None, None, 0.0
     if generator is not None:
-        states = (u0, U4) if math.isfinite(growth) else (u0,)
+        end_states = (u0, U4) if math.isfinite(growth) else (u0,)
+        h_c = t / (4 * n)
+        up_c = (4 * n).bit_length() - 1
         with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
-            cons, cons0, cons_ok, gen = _consistency(step, generator, states, t / (4 * n),
-                                                      (4 * n).bit_length() - 1)
+            cons, cons0, cons_ok, gen = _consistency(step, generator, end_states, h_c, up_c)
+            if cons_ok and mid_snaps:
+                eta_a, eta_b = 0.25 * h_c, 0.125 * h_c
+                for u_m in mid_snaps:
+                    Lu_m = generator(u_m)
+                    nu_m, nL_m = float(_norm(u_m)), float(_norm(Lu_m))
+                    a_a = float(_norm((step(u_m, eta_a) - u_m) / eta_a - Lu_m))
+                    a_b = float(_norm((step(u_m, eta_b) - u_m) / eta_b - Lu_m))
+                    lvl_b = _ROUNDOFF * _EPS * (nu_m / eta_b + nL_m)
+                    # Fast 2-point interior screen: consistent order p >= 1 shrinks by <= 0.5 per halving;
+                    # any stagnation/discrepancy triggers the full Neville extrapolation ladder on u_m.
+                    if not (math.isfinite(a_a + a_b) and (a_b <= lvl_b or a_b <= 0.65 * a_a)):
+                        _, _, ok_m, gen_m = _consistency(step, generator, (u_m,), h_c, up_c)
+                        cons_ok = cons_ok and ok_m
+                        gen = max(gen, gen_m)
+                        if not cons_ok:
+                            break
         # a step converging to e^{t L_step} misses e^{tL} u0 by about
         # ∫ e^{(t-s) L_step} (L_step − L) e^{sL} u0 ds, estimated by |t|·gen·growth
         E_gen = abs(t) * gen * max(1.0, float(growth)) if cons_ok else math.inf

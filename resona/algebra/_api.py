@@ -78,7 +78,9 @@ def _merge_certificates(certs, k=FREIVALDS_K, seed=FREIVALDS_SEED):
     for c in certs:
         for key, v in c.ratios.items():
             ratios[key] = max(ratios.get(key, 0.0), float(v))
-    return FreivaldsCertificate(accept=all(c.accept for c in certs), ratios=ratios, k=int(k), seed=int(seed))
+    scope = certs[0].scope if certs else "polar_factorization_identity_psd_and_partial_isometry"
+    return FreivaldsCertificate(accept=all(c.accept for c in certs), ratios=ratios, k=int(k), seed=int(seed),
+                                scope=scope)
 
 
 # ───────────────────────────────────────────────────────────────── polar
@@ -142,12 +144,15 @@ def _certify_polar(X, factor, V, s, weights=None, *, k=FREIVALDS_K, seed=FREIVAL
             aVH = aV.T
             m, n, r = X.shape[0], V.shape[0], V.shape[1]
             s_eff = np.abs(np.asarray(s).real.astype(float))
+            w_bnd = aw.astype(np.float64)
             if weight_condition is not None:
-                s_eff = s_eff * (1.0 + np.asarray(weight_condition, dtype=np.float64))
+                wc = np.asarray(weight_condition, dtype=np.float64)
+                s_eff = s_eff * (1.0 + wc)
+                w_bnd = w_bnd * (1.0 + wc)
             return _witness_checks(lambda y: X @ (V @ (wx[:, None] * (VH @ y))) if y.ndim == 2 else X @ (V @ (wx * (VH @ y))),
                                    lambda ay: aX @ (aV @ (aw[:, None] * (aVH @ ay))) if ay.ndim == 2 else aX @ (aV @ (aw * (aVH @ ay))),
                                    m, m + 2 * n + r, factor, V, s, unit_roundoff(X, factor, V),
-                                   k=k, seed=seed, slack=1.0, s_bound=s_eff, w_factor=wx)
+                                   k=k, seed=seed, slack=1.0, s_bound=s_eff, w_factor=wx, w_bound=w_bnd)
     return freivalds(X, factor, V, s, k=k, seed=seed)
 
 
@@ -235,33 +240,65 @@ def _sketch(X, ell, q, seed, eps):
 
 
 def _polar_randomized(Xb, rank, q, eps):
-    """Randomized OptShrink polar of each batch member (common sketch width)."""
+    """Randomized OptShrink polar of each batch member (per-slice effective rank, padded cleanly)."""
     B, m, n = Xb.shape
     d = min(m, n)
     mod = _ns(Xb)
+    rdt = _real_dt(Xb)
+    dt = _dtype_of(Xb)
+    is_cplx = _iscomplex(Xb)
     fro2 = [float(_host64(mod.sum(mod.abs(Xb[b]) ** 2))) for b in range(B)]
     ell = min(d, rank + 10) if rank is not None else min(d, 32)
     while True:
         sk = [_sketch(Xb[b], ell, q, FREIVALDS_SEED + b, eps) for b in range(B)]
         noise = [_noise_from_sketch(_host64(s[2]), fro2[b], m, n) for b, s in enumerate(sk)]
-        width = min(s[2].shape[0] for s in sk)
         if rank is not None:
-            r = min(d, rank, width)
+            r = min(d, rank)
             break
-        kmax = max(k for _, k in noise)
-        if kmax + 5 <= width or ell >= d:
-            r = min(d, kmax + 5, width)
+        # A slice with s[2].shape[0] < ell is already numerically exhausted (rank <= width_b);
+        # never let a zero/low-rank slice clamp active neighbours to width 0.
+        all_ready = ell >= d or all(
+            (noise[b][1] + 5 <= sk[b][2].shape[0]) or (sk[b][2].shape[0] < ell)
+            for b in range(B)
+        )
+        if all_ready:
+            kmax = max(k for _, k in noise)
+            max_avail = max(s[2].shape[0] for s in sk)
+            r = min(d, kmax + 5, max(max_avail, 1)) if max_avail > 0 else 0
             break
         ell = min(d, 2 * ell)
     out = []
     for b, (Q, Ub, sig, Vh) in enumerate(sk):
         sigma, _ = noise[b]
-        sh = _host64(sig)[:r]
-        if sigma > 0:
-            w = shrink_weights(sh, (m, n), method="gavish_donoho", noise_sigma=sigma)
+        rb = min(r, int(sig.shape[0]))
+        sh = _host64(sig)[:rb]
+        if sigma > 0 and rb > 0:
+            wb = shrink_weights(sh, (m, n), method="gavish_donoho", noise_sigma=sigma)
+        elif rb > 0:
+            wb = (sh > 32.0 * eps * sh[0]).astype(float)
         else:
-            w = (sh > 32.0 * eps * (sh[0] if sh.size else 0.0)).astype(float)
-        out.append((Q @ Ub[:, :r], sig[:r], Vh[:r], w, Q @ (_mH(Q) @ Xb[b])))
+            wb = np.zeros(0, dtype=float)
+        U_sl = Q @ Ub[:, :rb]
+        sig_sl = sig[:rb]
+        Vh_sl = Vh[:rb]
+        if rb < r:
+            pad_k = r - rb
+            z_u = _put(np.zeros((m, pad_k)), Xb)
+            U_sl = _cat1([U_sl, _astype(z_u, dt, copy=False)])
+            z_s = _astype(_put(np.zeros(pad_k, dtype=rdt), sig), rdt, copy=False)
+            sig_sl = (mod.concatenate if _xp(sig) is None else getattr(mod, "cat", None) or mod.concat)([sig_sl, z_s], 0)
+            wb = np.concatenate([wb, np.zeros(pad_k, dtype=float)])
+            V_cur = _mH(Vh_sl)
+            rng_pad = np.random.default_rng(FREIVALDS_SEED + 10007 + b)
+            while V_cur.shape[1] < r:
+                need = r - V_cur.shape[1]
+                yr = rng_pad.standard_normal((n, need))
+                if is_cplx:
+                    yr = yr + 1j * rng_pad.standard_normal((n, need))
+                y_dev = _astype(_put(yr, Xb), dt, copy=False) if _xp(Xb) is not None else yr.astype(Xb.dtype)
+                V_cur = _orthonormal_columns(y_dev, eps, Q0=V_cur)
+            Vh_sl = _mH(V_cur[:, :r])
+        out.append((U_sl, sig_sl, Vh_sl, wb, Q @ (_mH(Q) @ Xb[b])))
     return out
 
 
@@ -371,44 +408,85 @@ def polar(X, *, denoise=False, solver="auto", rank=None, power_iterations=1, rto
     mod = _ns(X)
     stack0 = lambda xs: mod.stack(xs, 0)
 
+    # Pre-scale slices whose max-abs sits outside [1e-100, 1e100] by an exact power of 2
+    # so SVD / Gram / MP bulk energy never underflows or overflows (zero allocation on host).
+    if _xp(Xb) is None and Xb.size > 0:
+        is_c_xb = np.iscomplexobj(Xb)
+        amax_list = []
+        need_scale = False
+        for b in range(Bn):
+            sl_r = Xb[b].real
+            mr = max(abs(float(sl_r.min())), abs(float(sl_r.max())))
+            if is_c_xb:
+                sl_i = Xb[b].imag
+                mi = max(abs(float(sl_i.min())), abs(float(sl_i.max())))
+                a_b = math.hypot(mr, mi)
+            else:
+                a_b = mr
+            amax_list.append(a_b)
+            if a_b > 0.0 and (a_b < 1e-100 or a_b > 1e100):
+                need_scale = True
+        amax_h = np.asarray(amax_list, dtype=np.float64) if need_scale else None
+    else:
+        amax_h = _host64(
+            mod.abs(Xb).reshape((Bn, -1)).amax(-1)
+            if (hasattr(Xb, "amax") and _xp(Xb) is not None)
+            else mod.abs(Xb).reshape((Bn, -1)).max(axis=-1)
+        )
+        need_scale = bool(np.any((amax_h > 0.0) & ((amax_h < 1e-100) | (amax_h > 1e100))))
+    if need_scale:
+        sc_h = np.array([
+            math.ldexp(1.0, math.frexp(float(a))[1]) if (a > 0.0 and (a < 1e-100 or a > 1e100)) else 1.0
+            for a in amax_h
+        ], dtype=np.float64)
+        sc_dev = _put(sc_h.astype(rdt), Xb)
+        Xb_w = Xb / sc_dev[:, None, None]
+    else:
+        sc_h = None
+        sc_dev = None
+        Xb_w = Xb
+
     if alg == "svd":
-        U_, sig, Vh = _svd(Xb)
+        U_, sig, Vh = _svd(Xb_w)
         sh = _host64(sig)
         if est == "none":
-            good = (sh[:, 0] > 0) & (sh[:, -1] ** 2 >= sh[:, 0] ** 2 * eps ** 0.5)
             keep = (sh > rtol_eff * sh[:, :1]) & (sh > 0)
-            W = np.where(good[:, None], 1.0, keep.astype(np.float64))
+            W = keep.astype(np.float64)
         elif est == "gavish_donoho":
             W = _gd_weights(sh, max(m, n), d, rtol_eff).astype(rdt).astype(np.float64)
         else:                                                   # optshrink
             W = np.stack([shrink_weights(sh[b], (m, n), method="optshrink") for b in range(Bn)])
         if est in ("none", "gavish_donoho"):
-            factor = _polar_v5(X, denoise=(est == "gavish_donoho"), rtol=rtol_eff).reshape((Bn, m, n))
+            X_in = Xb_w.reshape(shape) if need_scale else X
+            factor = _polar_v5(X_in, denoise=(est == "gavish_donoho"), rtol=rtol_eff).reshape((Bn, m, n))
         else:
             wd = _astype(_put(W.astype(rdt), sig), _dtype_of(U_), copy=False)
             factor = (U_ * wd[:, None, :]) @ Vh
         bases = [Xb[b] for b in range(Bn)]
     elif alg == "randomized":
-        parts = _polar_randomized(Xb, rank, power_iterations, eps)
+        parts = _polar_randomized(Xb_w, rank, power_iterations, eps)
         U_, sig, Vh = stack0([p[0] for p in parts]), stack0([p[1] for p in parts]), stack0([p[2] for p in parts])
         W = np.stack([p[3] for p in parts]).astype(np.float64)
         wd = _astype(_put(W.astype(rdt), sig), _dtype_of(U_), copy=False)
         factor = (U_ * wd[:, None, :]) @ Vh
-        bases = [p[4] for p in parts]
+        bases = [p[4] * float(sc_h[b]) if need_scale else p[4] for b, p in enumerate(parts)]
     else:                                                       # polynomial
-        parts = _polar_polynomial(Xb, eps)
+        parts = _polar_polynomial(Xb_w, eps)
         sig, Vh = stack0([p[0] for p in parts]), stack0([p[1] for p in parts])
         W = np.stack([p[2] for p in parts])
         factor = stack0([p[4] for p in parts])
-        bases = [p[3] for p in parts]
+        bases = [Xb[b] for b in range(Bn)]
 
+    sh_unscaled = _host64(sig) * sc_h[:, None] if need_scale else _host64(sig)
+    if need_scale:
+        sig = sig * sc_dev[:, None]
     V = _mH(Vh)
     keepmask = W > 0
-    s_host = np.where(keepmask, _host64(sig), 0.0)
+    s_host = np.where(keepmask, sh_unscaled, 0.0)
     s = _put(s_host.astype(rdt), sig)
     sd = _astype(s, _dtype_of(V), copy=False)
     P = (V * sd[:, None, :]) @ _mH(V)
-    kappa = _gd_weight_condition(_host64(sig), m, n) if est == "gavish_donoho" else None
+    kappa = _gd_weight_condition(_host64(sig) / sc_h[:, None] if need_scale else _host64(sig), m, n) if est == "gavish_donoho" else None
     certificate = _merge_certificates([_certify_polar(bases[b], factor[b], V[b], s[b], W[b],
                                                       weight_condition=None if kappa is None else kappa[b])
                                        for b in range(Bn)])
@@ -485,7 +563,15 @@ def _certify_joint_diag(H, U, d, off_claimed, tol, *, k=FREIVALDS_K, seed=FREIVA
     rng = np.random.default_rng(seed)
     aU = np.abs(U)
     UH = U.conj().T
-    scale = max(float(np.max(np.abs(d))) if d.size else 0.0, float(np.max(np.abs(H))), 1e-300)
+    raw_scale = max(float(np.max(np.abs(d))) if d.size else 0.0, float(np.max(np.abs(H))) if H.size else 0.0)
+    if raw_scale > 0.0 and (raw_scale < 1e-100 or raw_scale > 1e100):
+        sc2 = math.ldexp(1.0, math.frexp(raw_scale)[1])
+        H = H / sc2
+        d = d / sc2
+        off_claimed = float(off_claimed) / sc2
+        scale = raw_scale / sc2
+    else:
+        scale = max(raw_scale, 1e-300)
     eps = float(np.finfo(np.result_type(U.real.dtype, np.float32)).eps)
     u = unit_roundoff(U)
     orth = freivalds_identity(lambda r: UH @ (U @ r), lambda r: r, n, inner=n,
@@ -509,7 +595,8 @@ def _certify_joint_diag(H, U, d, off_claimed, tol, *, k=FREIVALDS_K, seed=FREIVA
     hi = off_claimed ** 2 * (1.0 + 6.0 * math.sqrt(2.0 / k)) + (4.0 * (n + 2) * u * scale) ** 2 * n * Mn
     ratios = {"orthogonality": orth, "stationarity": stat, "residual": mean / max(hi, 1e-300)}
     return FreivaldsCertificate(accept=all(v <= 1.0 for v in ratios.values()), ratios=ratios,
-                                k=int(k), seed=int(seed))
+                                k=int(k), seed=int(seed),
+                                scope="joint_diagonalization_orthogonality_and_stationarity")
 
 
 def _require_entries(x, name):
@@ -553,20 +640,40 @@ def joint_diag(ops, *, unitary=False, tol=1e-9, max_iter=100):
     shape = tuple(getattr(ops, "shape", ()))
     if len(shape) > 3:                       # batched stacks (..., K, n, n): one run per stack
         return _joint_diag_batched(ops, shape, unitary, tol, max_iter)
+    # Pre-scale extreme-magnitude operator stacks (outside [1e-100, 1e100]) by an exact power of 2
+    # so Jacobi sweeps and off_F never underflow/overflow; leave normal-scale stacks untouched.
+    s_max = 0.0
+    try:
+        items_check = ops if isinstance(ops, (list, tuple)) else (ops,)
+        for item in items_check:
+            arr_h = np.asarray(_host(item))
+            if arr_h.size and np.issubdtype(arr_h.dtype, np.number) and np.all(np.isfinite(arr_h)):
+                s_max = max(s_max, float(np.max(np.abs(arr_h))))
+    except Exception:
+        s_max = 0.0
+    need_jd_scale = s_max > 0.0 and (s_max < 1e-100 or s_max > 1e100)
+    if need_jd_scale:
+        jd_scale = math.ldexp(1.0, math.frexp(s_max)[1])
+        ops_work = [M / jd_scale for M in ops] if isinstance(ops, (list, tuple)) else (ops / jd_scale)
+    else:
+        jd_scale = 1.0
+        ops_work = ops
     trace = {}
-    U, D = _joint_diag_run(ops, unitary, tol, max_iter, trace=trace)
-    Hh = _hermitian_parts(ops, unitary)
-    Dh, Uh = np.asarray(_host(D)), np.asarray(_host(U))
+    U, D_work = _joint_diag_run(ops_work, unitary, tol, max_iter, trace=trace)
+    D = D_work * jd_scale if need_jd_scale else D_work
+    Hh = _hermitian_parts(ops_work, unitary)
+    Dh, Uh = np.asarray(_host(D_work)), np.asarray(_host(U))
     d = np.concatenate([Dh.real, Dh.imag], 0) if unitary else Dh.real
     M = Uh.conj().T[None] @ Hh @ Uh[None]
     idx = np.arange(M.shape[-1])
     M[:, idx, idx] -= d
-    off_F = float(np.sqrt(np.sum(np.abs(M) ** 2)))
+    off_F_work = float(np.sqrt(np.sum(np.abs(M) ** 2)))
+    off_F = off_F_work * jd_scale if need_jd_scale else off_F_work
     stop = trace.get("stop", "max_iter")
     converged = stop in ("tol", "stagnation", "trivial")
     alarm = _shiryaev_roberts(trace.get("moved", []), floor=float(tol))
     stalled = bool(alarm is not None and stop != "tol")
-    cert = _certify_joint_diag(Hh, Uh, d, off_F, tol)
+    cert = _certify_joint_diag(Hh, Uh, d, off_F_work, tol)
     return JointDiagResult(U, D, off_F=off_F, converged=bool(converged), stalled=stalled, certificate=cert)
 
 
@@ -652,6 +759,20 @@ def _fro(x, mod):
     return mod.sqrt(mod.sum(mod.sum(mod.abs(x) ** 2, -1), -1))
 
 
+def _max_abs_mat(x, mod):
+    flat = mod.abs(x).reshape(x.shape[:-2] + (-1,))
+    return flat.amax(-1) if hasattr(flat, "amax") and _xp(x) is not None else flat.max(axis=-1)
+
+
+def _safe_fro(x, mod):
+    sx = _max_abs_mat(x, mod)
+    sxh = _host64(sx)
+    if np.all((1e-100 <= sxh) & (sxh <= 1e100)):
+        return _fro(x, mod)
+    sx_safe = mod.where(sx > 0, sx, mod.ones_like(sx))
+    return sx * _fro(x / sx_safe[..., None, None], mod)
+
+
 def procrustes(A, B, *, scaling=False):
     """Orthogonal Procrustes problem: R = argmin ‖A R − B‖_F over orthogonal
     (unitary for complex data) R.
@@ -673,14 +794,34 @@ def procrustes(A, B, *, scaling=False):
     mod = _ns(A)
     if _iscomplex(A) or _iscomplex(B):
         A, B = A + 0j, B + 0j
-    U, sig, Vh = _svd(_mH(A) @ B)
-    R = U @ Vh
-    if scaling:
-        nA = _fro(A, mod) ** 2
-        c = mod.sum(sig, -1) / mod.where(nA > 0, nA, mod.ones_like(nA))
+    sa = _max_abs_mat(A, mod)
+    sb = _max_abs_mat(B, mod)
+    sah, sbh = _host64(sa), _host64(sb)
+    if np.all((1e-50 <= sah) & (sah <= 1e50) & (1e-50 <= sbh) & (sbh <= 1e50)):
+        U, sig, Vh = _svd(_mH(A) @ B)
+        R = U @ Vh
+        if scaling:
+            nA = _fro(A, mod) ** 2
+            c = mod.sum(sig, -1) / mod.where(nA > 0, nA, mod.ones_like(nA))
+        else:
+            c = mod.ones_like(sig[..., 0])
+        resid = _fro(c[..., None, None] * (A @ R) - B, mod)
     else:
-        c = mod.ones_like(sig[..., 0])
-    resid = _fro(c[..., None, None] * (A @ R) - B, mod)
+        sa_safe = mod.where(sa > 0, sa, mod.ones_like(sa))
+        sb_safe = mod.where(sb > 0, sb, mod.ones_like(sb))
+        An = A / sa_safe[..., None, None]
+        Bn = B / sb_safe[..., None, None]
+        U, sig_n, Vh = _svd(_mH(An) @ Bn)
+        R = U @ Vh
+        if scaling:
+            nAn2 = mod.sum(mod.sum(mod.abs(An) ** 2, -1), -1)
+            c_n = mod.sum(sig_n, -1) / mod.where(nAn2 > 0, nAn2, mod.ones_like(nAn2))
+            c_eff = mod.where(sa > 0, c_n, mod.zeros_like(c_n))
+            c = mod.where(sa > 0, (c_n * sb) / sa_safe, mod.zeros_like(c_n))
+            resid = sb * _fro(c_eff[..., None, None] * (An @ R) - Bn, mod)
+        else:
+            c = mod.ones_like(sig_n[..., 0])
+            resid = _safe_fro((A @ R) - B, mod)
     if A.ndim == 2:
         return ProcrustesResult(rotation=R, scale=float(_host(c)), residual=float(_host(resid)))
     return ProcrustesResult(rotation=R, scale=c, residual=resid)
@@ -856,9 +997,21 @@ def streaming_svd(stream, rank, *, oversample=10):
         core[:p, :p] = np.diag(s)
         core[:p, p:] = L
         core[p:, p:] = K
-        Uc, sc, _ = np.linalg.svd(core, full_matrices=False)
+        cmax = float(np.max(np.abs(core))) if core.size else 0.0
+        if cmax > 0.0 and (cmax < 1e-100 or cmax > 1e100):
+            csc = math.ldexp(1.0, math.frexp(cmax)[1])
+            Uc, sc_n, _ = np.linalg.svd(core / csc, full_matrices=False)
+            sc = sc_n * csc
+        else:
+            Uc, sc, _ = np.linalg.svd(core, full_matrices=False)
         keep = min(ell, len(sc), m)
-        bound += float(np.sqrt(np.sum(sc[keep:] ** 2)))
+        disc = sc[keep:]
+        if disc.size:
+            dmax = float(np.max(np.abs(disc)))
+            if dmax > 0.0:
+                bound += float(np.sqrt(np.sum(disc ** 2))) if (1e-100 <= dmax <= 1e100) else (
+                    dmax * float(np.sqrt(np.sum((disc / dmax) ** 2)))
+                )
         U = np.concatenate([U, Qr], 1) @ Uc[:, :keep]
         s = sc[:keep]
         if U.shape[1] > 1:                       # rounding drift of long streams: re-orthonormalise
@@ -869,7 +1022,15 @@ def streaming_svd(stream, rank, *, oversample=10):
     if m is None:
         raise ShapeError("streaming_svd needs at least one block")
     r = min(rank, len(s))
-    tail = float(np.sqrt(np.sum(s[r:] ** 2)))
+    rem = s[r:]
+    if rem.size:
+        rmax = float(np.max(np.abs(rem)))
+        tail = 0.0 if rmax == 0.0 else (
+            float(np.sqrt(np.sum(rem ** 2))) if (1e-100 <= rmax <= 1e100)
+            else rmax * float(np.sqrt(np.sum((rem / rmax) ** 2)))
+        )
+    else:
+        tail = 0.0
     basis_out = U[:, :r].copy()
     sv_out = s[:r].copy()
     if ref_dev is not None:

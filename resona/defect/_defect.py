@@ -101,16 +101,25 @@ def _adjoint(A, N, rmatvec, seed=0):
         except Exception:
             continue
         return cand
+    from .._core._backend import _safe_host_norm
     Au, Av = _host(A(u)), _host(A(v))
     uh, vh = _host(u), _host(v)
-    lhs = np.vdot(np.asarray(Au).ravel(), np.asarray(vh).ravel())
-    rhs = np.vdot(np.asarray(uh).ravel(), np.asarray(Av).ravel())
+    nu, nv = _safe_host_norm(uh), _safe_host_norm(vh)
+    nAu, nAv = _safe_host_norm(Au), _safe_host_norm(Av)
+    scale_a = max(nAu, nAv)
+    if scale_a > 0.0 and (scale_a < 1e-100 or scale_a > 1e100):
+        sc_a = float(2.0 ** np.frexp(scale_a)[1])
+        lhs = np.vdot(np.asarray(Au).ravel() / sc_a, np.asarray(vh).ravel())
+        rhs = np.vdot(np.asarray(uh).ravel(), np.asarray(Av).ravel() / sc_a)
+        bound_scale = (nAu / sc_a) * nv + nu * (nAv / sc_a)
+    else:
+        lhs = np.vdot(np.asarray(Au).ravel(), np.asarray(vh).ravel())
+        rhs = np.vdot(np.asarray(uh).ravel(), np.asarray(Av).ravel())
+        bound_scale = nAu * nv + nu * nAv
     dt = np.result_type(np.asarray(Au).dtype, np.asarray(Av).dtype)
     eps = float(np.finfo(dt).eps) if np.issubdtype(dt, np.inexact) else float(np.finfo(float).eps)
     tol = max(1e-9, 100.0 * eps)
-    nu, nv = float(np.linalg.norm(uh)), float(np.linalg.norm(vh))
-    bound = tol * (float(np.linalg.norm(Au)) * nv + nu * float(np.linalg.norm(Av)))
-    if abs(lhs - rhs) > bound:
+    if abs(lhs - rhs) > tol * bound_scale:
         raise DomainError("non-Hermitian matvec requires rmatvec=A*·x")
     return A
 
@@ -158,16 +167,29 @@ def _rect_sigma_min(A, z, n, m, rmatvec, k, seed):
         return out
 
     first, second, d = (B, BH, n) if m > n else (BH, B, m)
+    rng = np.random.default_rng(seed)
+    v0 = rng.standard_normal(2 * d)
+    y_probe = first(v0[:d] + 1j * v0[d:])
+    s0 = float(np.max(np.abs(y_probe))) if y_probe.size else 0.0
+    if s0 == 0.0 and float(np.max(np.abs(v0))) > 0.0:
+        return 0.0
+    if s0 > 0.0 and (s0 < 1e-100 or s0 > 1e100):
+        import math
+        sc = math.ldexp(1.0, math.frexp(s0)[1])
+        inv_sc = 1.0 / sc
+    else:
+        sc = 1.0
+        inv_sc = 1.0
 
     def op(x):
         if x.ndim == 2:
             return np.column_stack([op(c) for c in x.T])
-        y = second(first(x[:d] + 1j * x[d:]))
-        return np.concatenate([y.real, y.imag])
+        y1 = first(x[:d] + 1j * x[d:]) * inv_sc
+        y2 = second(y1) * inv_sc
+        return np.concatenate([y2.real, y2.imag])
 
-    v0 = np.random.default_rng(seed).standard_normal(2 * d)
     lam, _ = _eigsh_random_start(op, 2 * d, "SA", v0, tol=1e-12, ncv=min(max(k, 36), 2 * d), maxiter=60)
-    return float(np.sqrt(max(float(lam[0]), 0.0)))
+    return sc * float(np.sqrt(max(float(lam[0]), 0.0)))
 
 
 def sigma_min(A, z, N: int | None = None, rmatvec: Callable | None = None,
@@ -187,7 +209,7 @@ def sigma_min(A, z, N: int | None = None, rmatvec: Callable | None = None,
     by thick-restart Lanczos (`k` = basis size per restart) to tol 1e-12; a
     RuntimeWarning is raised if it stops short.
     """
-    from .._core._backend import _asarray, _astype, _eye, _put, _probe_operator, _svdvals
+    from .._core._backend import _asarray, _astype, _eye, _host, _put, _probe_operator, _svdvals
     if not callable(A):
         M = _astype(_asarray(A), _cdt(A))                    # a device matrix: SVD on its device
         if len(M.shape) != 2:
@@ -197,6 +219,12 @@ def sigma_min(A, z, N: int | None = None, rmatvec: Callable | None = None,
             M = M - z * _eye(n, M)
         else:                                               # rectangular: A − z·I_{m×n}
             M = M - z * _put_rect_eye(m, n, M)
+        mh = np.asarray(_host(M))
+        mmax = float(np.max(np.abs(mh))) if mh.size else 0.0
+        if mmax > 0.0 and (mmax < 1e-100 or mmax > 1e100):
+            import math
+            sc = math.ldexp(1.0, math.frexp(mmax)[1])
+            return sc * float(_svdvals(M / sc)[-1])
         return float(_svdvals(M)[-1])
     if N is None:
         raise OperatorAccessError("sigma_min(matvec, ...) needs N")
@@ -205,20 +233,42 @@ def sigma_min(A, z, N: int | None = None, rmatvec: Callable | None = None,
         raise InvalidArgument(f"N must be a positive integer; got {N}")
     if int(k) <= 0:
         raise InvalidArgument(f"k (Lanczos basis size) must be positive; got {k}")
-    from .._core._backend import _realified_AHA
+    from .._core._backend import _complexified, _realified_AHA
     from .._core._krylov import _eigsh_random_start
     m_out = _output_dim(A, N)
     if m_out is not None and m_out != N:
         return _rect_sigma_min(A, z, N, m_out, rmatvec, int(k), seed)
     rmatvec = _adjoint(A, N, rmatvec, seed)
-    AHA = _realified_AHA(A, rmatvec, N, z)          # one complex A and one A* call per step (C-linear)
     rng = np.random.default_rng(seed)
     _, xp, ref = _probe_operator(A, N)                   # device operator → real device start
     v0 = rng.standard_normal(2 * N)
+    zc = complex(z)
+    if xp is None:
+        w_p = v0[:N] + 1j * v0[N:]
+        bw_p = np.asarray(A(w_p), dtype=complex) - zc * w_p
+        s0 = float(np.max(np.abs(bw_p))) if bw_p.size else 0.0
+    else:
+        v0_dev = _put(v0, xp.mod.real(ref))
+        mv_dev = _complexified(A, xp)
+        w_p = v0_dev[:N] + 1j * v0_dev[N:]
+        bw_p = np.asarray(_host(mv_dev(w_p) - zc * w_p))
+        s0 = float(np.max(np.abs(bw_p))) if bw_p.size else 0.0
+    if s0 == 0.0 and float(np.max(np.abs(v0))) > 0.0:
+        return 0.0
+    if s0 > 0.0 and (s0 < 1e-100 or s0 > 1e100):
+        import math
+        sc = math.ldexp(1.0, math.frexp(s0)[1])
+        inv_sc = 1.0 / sc
+        B_op = lambda w: (A(w) - zc * w) * inv_sc
+        BH_op = lambda u: (rmatvec(u) - zc.conjugate() * u) * inv_sc
+        AHA = _realified_AHA(B_op, BH_op, N, 0.0)
+    else:
+        sc = 1.0
+        AHA = _realified_AHA(A, rmatvec, N, z)          # one complex A and one A* call per step (C-linear)
     # v0 is a fresh Gaussian draw: no multiplicity completion is needed for the value
     lam, vec = _eigsh_random_start(AHA, 2 * N, "SA", v0 if xp is None else _put(v0, xp.mod.real(ref)),
                                    tol=1e-12, ncv=min(max(int(k), 36), 2 * N), maxiter=60)   # warns if not converged
-    return float(np.sqrt(max(float(lam[0]), 0.0)))
+    return sc * float(np.sqrt(max(float(lam[0]), 0.0)))
 
 
 def normality(A, N: int | None = None, rmatvec: Callable | None = None,

@@ -204,13 +204,17 @@ def design(W, target_shift, reg: float = 0.0, rcond: float | None = None) -> np.
     rank-deficient / under-determined W); reg>0 is bounded and ROBUST, recovering a
     SMOOTHED solution — the trade-off a regularized full-response inverse makes.
     """
-    if not reg >= 0.0:
+    if not (np.isfinite(reg) and reg >= 0.0):
         raise InvalidArgument(f"reg (Tikhonov weight) must be non-negative; got {reg}")
     W = np.asarray(W, float); y = np.asarray(target_shift, float)
     if reg <= 0:
         return np.linalg.lstsq(W, y, rcond=rcond)[0]
     U, s, Vt = np.linalg.svd(W, full_matrices=False)
-    return Vt.T @ ((s / (s ** 2 + reg * s[0] ** 2)) * (U.T @ y))
+    if s.size == 0 or s[0] == 0.0:
+        return np.zeros(W.shape[1], dtype=float)
+    s0 = float(s[0])
+    sn = s / s0
+    return Vt.T @ (((sn / (sn ** 2 + reg)) / s0) * (U.T @ y))
 
 
 def track(A0, perturbations: Sequence, path, steps: int = 1,
@@ -251,15 +255,23 @@ def track(A0, perturbations: Sequence, path, steps: int = 1,
     Bs = list(perturbations)
 
     if modes == "all":
-        A0 = np.asarray(A0, float)
-        if not np.allclose(A0, A0.T, atol=1e-10):
-            raise DomainError("track's verified domain is SYMMETRIC linear families "
-                             "(eigh-based continuation); A0 is not symmetric — for "
-                             "non-Hermitian spectra see resona.cloud")
         if any(callable(B) for B in Bs):
             raise OperatorAccessError("track needs explicit matrices for the linear family "
                              "A(k) = A0 + Σ k_j B_j (callables hide the domain)")
-        Bstack = np.stack([np.asarray(B, float) for B in Bs])
+        A0_raw = np.asarray(A0)
+        Bs_raw = [np.asarray(B) for B in Bs]
+        is_cplx = np.iscomplexobj(A0_raw) or any(np.iscomplexobj(B) for B in Bs_raw)
+        dt = np.complex128 if is_cplx else np.float64
+        A0 = A0_raw.astype(dt, copy=False)
+        if not np.allclose(A0, A0.conj().T, atol=1e-10):
+            raise DomainError("track's verified domain is HERMITIAN linear families "
+                             "(eigh-based continuation); A0 is not Hermitian — for "
+                             "non-Hermitian spectra see resona.cloud")
+        for j, B in enumerate(Bs_raw):
+            if not np.allclose(B, B.conj().T, atol=1e-10):
+                raise DomainError(f"track's verified domain is HERMITIAN linear families; "
+                                  f"perturbation {j} is not Hermitian")
+        Bstack = np.stack([B.astype(dt, copy=False) for B in Bs_raw])
         build = lambda k: A0 + np.tensordot(k, Bstack, axes=1)
         lam, V = np.linalg.eigh(build(path[0]))
         lams = [lam.copy()]
@@ -269,30 +281,48 @@ def track(A0, perturbations: Sequence, path, steps: int = 1,
                 b = path[seg - 1] + (path[seg] - path[seg - 1]) * (s + 1) / steps
                 _, Vm = np.linalg.eigh(build(0.5 * (a + b)))
                 perm = _match(V, Vm)
-                Wm = np.einsum('ni,mni->im', Vm[:, perm], Bstack @ Vm[:, perm])
+                Vsel = Vm[:, perm]
+                Wm = np.einsum('ni,mni->im', Vsel.conj(), Bstack @ Vsel).real
                 lam = lam + Wm @ (b - a)
-                V = Vm[:, perm]
+                V = Vsel
             lams.append(lam.copy())
+        if len(path) > 1:
+            _, Vend = np.linalg.eigh(build(path[-1]))
+            V = Vend[:, _match(V, Vend)]
         return np.array(lams), V
 
     # ── MATRIX-FREE selected-block path ──────────────────────────────────────
     import warnings
     from .._core._krylov import eigsh
-    from .._core._backend import _xp
-    m = abs(int(modes)); which = "SA" if modes > 0 else "LA"
+    from .._core._backend import _xp, _rvdot
+    m = abs(int(modes)); top_modes = int(modes) < 0
+    which = "LA" if top_modes else "SA"
     sparse_in = hasattr(A0, 'tocsr') and hasattr(A0, 'toarray')
     N = A0.shape[0]
     Mp = path.shape[1]
     kg = m + 1 if guard else m
     kg = min(kg, N)                                  # cannot ask for more modes than N
+    host_cplx = (not sparse_in and _xp(A0) is None
+                 and (np.iscomplexobj(A0) or any(not callable(B) and np.iscomplexobj(B) for B in Bs)))
+    host_dt = np.complex128 if host_cplx else np.float64
+    dense_host = not sparse_in and _xp(A0) is None and not any(callable(B) for B in Bs)
+    A0_host = np.asarray(A0, host_dt) if dense_host else None
+    Bs_host = [np.asarray(B, host_dt) for B in Bs] if dense_host else None
 
     def build(k):
         if sparse_in:
             return (A0 + sum(float(k[j]) * Bs[j] for j in range(Mp))).tocsc()
         if _xp(A0) is not None:                      # device family: assembled on the device
             return A0 + sum(float(k[j]) * Bs[j] for j in range(Mp))
-        return np.asarray(A0, float) + sum(float(k[j]) * np.asarray(Bs[j], float)
-                                           for j in range(Mp))
+        if dense_host:
+            if Mp == 1:
+                return A0_host + float(k[0]) * Bs_host[0]
+            out = A0_host.copy()
+            for j in range(Mp):
+                out += float(k[j]) * Bs_host[j]
+            return out
+        return np.asarray(A0, host_dt) + sum(float(k[j]) * np.asarray(Bs[j], host_dt)
+                                             for j in range(Mp))
 
     # eigsh start vector: deterministic first call (ARPACK's default v0 is
     # random → run-to-run drift), then the previous block (warm start)
@@ -300,10 +330,12 @@ def track(A0, perturbations: Sequence, path, steps: int = 1,
 
     def block(k):
         """The kg extreme eigenpairs of build(k): eigsh on the large-N path,
-        dense eigh when kg >= N (eigsh requires k < N) — same selected block."""
+        dense eigh when kg >= N (or small dense host N <= 64) — same selected block."""
         mat = build(k)
-        if kg >= N:                                  # eigsh needs k<N → dense fallback
-            dense = mat.toarray() if hasattr(mat, 'toarray') else np.asarray(mat, float)
+        if kg >= N or (dense_host and N <= 64):      # eigsh needs k<N; small dense host eigh is exact & 12x faster
+            dense = mat.toarray() if hasattr(mat, 'toarray') else np.asarray(mat)
+            if not np.issubdtype(dense.dtype, np.inexact):
+                dense = dense.astype(float)
             w, Vf = np.linalg.eigh(dense)
             sel = np.arange(kg) if which == "SA" else np.arange(N - kg, N)
             return w[sel], Vf[:, sel]
@@ -312,30 +344,39 @@ def track(A0, perturbations: Sequence, path, steps: int = 1,
     def Bmv(j, v):
         B = Bs[j]; return B(v) if callable(B) else (B @ v)
 
-    vals0, V0 = block(path[0])
-    o = np.argsort(vals0); vals0, V0 = vals0[o], V0[:, o]
-    V = V0[:, :m]; lam = vals0[:m].copy(); lams = [lam.copy()]
+    def _select_sorted(vals, vecs):
+        o = np.argsort(vals)
+        vals, vecs = vals[o], vecs[:, o]
+        if top_modes:
+            gap = (vals[-m] - vals[-m - 1]) if len(vals) > m else None
+            return vals[-m:], vecs[:, -m:], gap, (vals[-1] - vals[0] if len(vals) else 0.0)
+        gap = (vals[m] - vals[m - 1]) if len(vals) > m else None
+        return vals[:m], vecs[:, :m], gap, (vals[-1] - vals[0] if len(vals) else 0.0)
+
+    vals0, V0, _, _ = _select_sorted(*block(path[0]))
+    V = V0; lam = vals0.copy(); lams = [lam.copy()]
     warned = False
     for seg in range(1, len(path)):
         for s in range(steps):
             a = path[seg - 1] + (path[seg] - path[seg - 1]) * s / steps
             b = path[seg - 1] + (path[seg] - path[seg - 1]) * (s + 1) / steps
-            vm, Vm = block(0.5 * (a + b))
-            o = np.argsort(vm); vm, Vm = vm[o], Vm[:, o]
-            if guard and not warned and m < len(vm) and (vm[m] - vm[m - 1]) < 1e-3 * max(vm[-1] - vm[0], 1e-30):
+            _, Vm, gap, span = _select_sorted(*block(0.5 * (a + b)))
+            if guard and not warned and gap is not None and gap < 1e-3 * max(span, 1e-30):
                 warnings.warn(f"track(modes={modes}): a mode is leaving the selected "
                               "block (boundary gap closing) — selected-block tracking "
                               "may lose accuracy; raise |modes| or use modes='all'.")
                 warned = True
-            Vm = Vm[:, :m]
             perm = _match(V, Vm)
             Vsel = Vm[:, perm]
-            Wm = np.array([[float(Vsel[:, i] @ Bmv(j, Vsel[:, i])) for j in range(Mp)]
+            Wm = np.array([[_rvdot(Vsel[:, i], Bmv(j, Vsel[:, i])) for j in range(Mp)]
                            for i in range(m)])
             lam = lam + Wm @ (b - a)
             V = Vsel
             hint[0] = V.sum(axis=1)
         lams.append(lam.copy())
+    if len(path) > 1:
+        _, Vend, _, _ = _select_sorted(*block(path[-1]))
+        V = Vend[:, _match(V, Vend)]
     return np.array(lams), V
 
 
@@ -349,26 +390,30 @@ def _selected_W(A0, perturbations: Sequence, k, modes) -> np.ndarray:
     matrix-free, O(N·k) ≪ O(N³)).  Returns W = (m, M).
     """
     from .._core._krylov import eigsh
-    from .._core._backend import _xp
+    from .._core._backend import _xp, _rvdot
     Bs = list(perturbations)
     M = len(k)
     if modes == "all":
-        A0d = np.asarray(A0, float)
-        Bstack = np.stack([np.asarray(B, float) for B in Bs])
+        A0_raw = np.asarray(A0)
+        Bs_raw = [np.asarray(B) for B in Bs]
+        dt = np.complex128 if (np.iscomplexobj(A0_raw) or any(np.iscomplexobj(B) for B in Bs_raw)) else np.float64
+        A0d = A0_raw.astype(dt, copy=False)
+        Bstack = np.stack([B.astype(dt, copy=False) for B in Bs_raw])
         _, V = np.linalg.eigh(A0d + np.tensordot(k, Bstack, axes=1))
-        return np.einsum('ni,mni->im', V, Bstack @ V)
+        return np.einsum('ni,mni->im', V.conj(), Bstack @ V).real
     m = abs(int(modes)); which = "SA" if modes > 0 else "LA"
     if hasattr(A0, 'tocsr') and hasattr(A0, 'toarray'):
         A = (A0 + sum(float(k[j]) * Bs[j] for j in range(M))).tocsc()
     elif _xp(A0) is not None:                        # device family: assembled on the device
         A = A0 + sum(float(k[j]) * Bs[j] for j in range(M))
     else:
-        A = np.asarray(A0, float) + sum(float(k[j]) * np.asarray(Bs[j], float)
-                                        for j in range(M))
+        dt = np.complex128 if (np.iscomplexobj(A0) or any(not callable(B) and np.iscomplexobj(B) for B in Bs)) else np.float64
+        A = np.asarray(A0, dt) + sum(float(k[j]) * np.asarray(Bs[j], dt)
+                                     for j in range(M))
     _, V = eigsh(lambda x: A @ x, A.shape[0], k=m, which=which)
     def Bmv(j, v):
         B = Bs[j]; return B(v) if callable(B) else (B @ v)
-    return np.array([[float(V[:, i] @ Bmv(j, V[:, i])) for j in range(M)]
+    return np.array([[_rvdot(V[:, i], Bmv(j, V[:, i])) for j in range(M)]
                      for i in range(m)])
 
 

@@ -46,7 +46,7 @@ def _finite_tridiags(tridiags):
     return tridiags
 
 
-def _lanczos_block(matvec, V0, k, basis=False, reorth=True):
+def _lanczos_block(matvec, V0, k, basis=False, reorth=True, *, return_residual: bool = False):
     """`probes` independent Lanczos recurrences advanced together — one BLOCK
     matvec per step (BLAS-3) instead of `probes` single matvecs.  Identical math
     per probe (same probe vectors, full reorthogonalization); returns the list
@@ -55,40 +55,80 @@ def _lanczos_block(matvec, V0, k, basis=False, reorth=True):
     ``reorth=False``: the bare three-term recurrence — no basis is stored."""
     xp = _xp(V0)
     if xp is not None:                  # device block → device recurrence
-        return _lanczos_block_xp(matvec, V0, k, xp, reorth)
+        return _lanczos_block_xp(matvec, V0, k, xp, reorth, return_residual=return_residual)
     N, p = V0.shape
     cplx = np.iscomplexobj(V0)                                   # complex HERMITIAN: same recurrence,
-    Q = V0 / np.linalg.norm(V0, axis=0)                          # conjugated inner products, real (α, β)
-    if reorth:
-        V = np.zeros((p, k, N), Q.dtype); V[:, 0, :] = Q.T       # (p, k, N): each probe's
     al = np.zeros((p, k)); be = np.zeros((p, max(k - 1, 1)))     # basis rows CONTIGUOUS
-    Qprev = np.zeros((N, p), Q.dtype); b = np.zeros(p)
     m = np.full(p, k); active = np.ones(p, bool)
     smax = np.zeros(p)                                           # per-probe operator scale
-    for j in range(k):
-        W = matvec(Q) - b * Qprev
-        a_j = np.einsum('np,np->p', Q.conj(), W).real if cplx else np.einsum('np,np->p', Q, W)
-        al[:, j] = np.where(active, a_j, al[:, j])
-        W = W - a_j * Q
-        for i in range(p if reorth else 0):                      # full reorth against
-            Vi = V[i, :j + 1]                                    # each probe's OWN basis:
-            W[:, i] -= Vi.T @ ((Vi.conj() if cplx else Vi) @ W[:, i])   # Σ_r q_r q_r^* w
-        if j < k - 1:
-            nb = np.linalg.norm(W, axis=0)
-            smax = np.maximum(smax, np.abs(a_j) + nb)
-            tiny = _breakdown(nb, smax)
-            newly_done = active & tiny
-            m[newly_done] = j + 1
-            active = active & ~newly_done
-            be[:, j] = np.where(active, nb, 0.0)
-            Qn = W / np.where(tiny, 1.0, nb)
-            Qn[:, ~active] = 0.0
-            Qprev, Q = Q, Qn
-            b = be[:, j]
-            if reorth:
-                V[:, j + 1, :] = Q.T
+    bd_out = np.zeros(p, bool)
+    bs_out = np.zeros(p, float)
+    with np.errstate(over="ignore"):
+        n0 = np.linalg.norm(V0, axis=0)
+        if np.all((n0 > 1e-145) & (n0 < 1e145)):
+            Q = V0 / n0                                          # conjugated inner products, real (α, β)
+        else:
+            Q = np.empty((N, p), complex if cplx else float)
+            for i in range(p):
+                Q[:, i], _ = _unit_and_norm(V0[:, i])
+        if reorth:
+            V = np.zeros((p, k, N), Q.dtype); V[:, 0, :] = Q.T   # (p, k, N): each probe's
+        Qprev = np.zeros((N, p), Q.dtype); b = np.zeros(p)
+        for j in range(k):
+            W = matvec(Q) - b * Qprev
+            a_j = np.einsum('np,np->p', Q.conj(), W).real if cplx else np.einsum('np,np->p', Q, W)
+            al[:, j] = np.where(active, a_j, al[:, j])
+            W = W - a_j * Q
+            for i in range(p if reorth else 0):                  # full reorth against
+                Vi = V[i, :j + 1]                                # each probe's OWN basis:
+                W[:, i] -= Vi.T @ ((Vi.conj() if cplx else Vi) @ W[:, i])   # Σ_r q_r q_r^* w
+            if j < k - 1:
+                nb = np.linalg.norm(W, axis=0)
+                if np.all((~active) | ((nb > 1e-145) & (nb < 1e145))):
+                    smax = np.maximum(smax, np.abs(a_j) + nb)
+                    tiny = _breakdown(nb, smax)
+                    newly_done = active & tiny
+                    if return_residual and np.any(newly_done):
+                        bd_out[newly_done] = True
+                        bs_out[newly_done] = nb[newly_done]
+                    m[newly_done] = j + 1
+                    active = active & ~newly_done
+                    be[:, j] = np.where(active, nb, 0.0)
+                    Qn = W / np.where(tiny | (~active), 1.0, nb)
+                    Qn[:, ~active] = 0.0
+                else:
+                    Qn = np.zeros_like(W)
+                    nb = np.zeros(p, float)
+                    for i in range(p):
+                        if active[i]:
+                            Qn[:, i], nb[i] = _unit_and_norm(W[:, i])
+                    smax = np.maximum(smax, np.abs(a_j) + nb)
+                    tiny = _breakdown(nb, smax)
+                    newly_done = active & tiny
+                    if return_residual and np.any(newly_done):
+                        bd_out[newly_done] = True
+                        bs_out[newly_done] = nb[newly_done]
+                    m[newly_done] = j + 1
+                    active = active & ~newly_done
+                    be[:, j] = np.where(active, nb, 0.0)
+                    Qn[:, ~active] = 0.0
+                Qprev, Q = Q, Qn
+                b = be[:, j]
+                if reorth:
+                    V[:, j + 1, :] = Q.T
+            elif return_residual and np.any(active):
+                for i in range(p):
+                    if active[i]:
+                        nb_i = _safe_host_norm(W[:, i])
+                        smax_i = max(smax[i], abs(a_j[i]) + nb_i)
+                        bs_out[i] = nb_i
+                        if _breakdown(nb_i, smax_i):
+                            bd_out[i] = True
     if basis:
         return [(al[i, :m[i]], be[i, :m[i] - 1], V[i, :m[i]].T) for i in range(p)]
+    if return_residual:
+        return ([(al[i, :m[i]], be[i, :m[i] - 1]) for i in range(p)],
+                [(bool(bd_out[i]), float(bs_out[i])) for i in range(p)])
     return [(al[i, :m[i]], be[i, :m[i] - 1]) for i in range(p)]
 
 
@@ -140,44 +180,50 @@ def _lanczos_core(matvec, q, k, cplx, *, return_residual: bool = False):
     V[:, 0] = q
     qprev = np.zeros(N, complex if cplx else float); b = 0.0; m = k; smax = 0.0
     broke_down = False
-    for j in range(k):
-        if cplx:
-            w = np.asarray(matvec(q), complex) - b * qprev
-            al[j] = float(np.real(np.vdot(q, w)))
-        else:
-            w = matvec(q) - b * qprev
-            al[j] = float(q @ w)
-        w = w - al[j] * q
-        w -= V[:, :j + 1] @ ((V[:, :j + 1].conj().T if cplx else V[:, :j + 1].T) @ w)
-        with np.errstate(over="ignore"):
+    with np.errstate(over="ignore"):
+        for j in range(k):
+            if cplx:
+                w = np.asarray(matvec(q), complex) - b * qprev
+                al[j] = float(np.real(np.vdot(q, w)))
+            else:
+                w = matvec(q) - b * qprev
+                al[j] = float(q @ w)
+            w = w - al[j] * q
+            w -= V[:, :j + 1] @ ((V[:, :j + 1].conj().T if cplx else V[:, :j + 1].T) @ w)
             b = float(np.linalg.norm(w))
-        if not (1e-145 < b < 1e145):
-            b = _safe_host_norm(w)
-        smax = max(smax, abs(al[j]) + b)
-        if _breakdown(b, smax):
-            broke_down = True
-            m = j + 1
-            break
-        if j < k - 1:
-            be[j] = b
-            q_next = (w / b) if (1e-145 < b < 1e145) else _unit_and_norm(w)[0]
-            qprev, q = q, q_next
-            V[:, j + 1] = q
+            if not (1e-145 < b < 1e145):
+                b = _safe_host_norm(w)
+            smax = max(smax, abs(al[j]) + b)
+            if _breakdown(b, smax):
+                broke_down = True
+                m = j + 1
+                break
+            if j < k - 1:
+                be[j] = b
+                q_next = (w / b) if (1e-145 < b < 1e145) else _unit_and_norm(w)[0]
+                qprev, q = q, q_next
+                V[:, j + 1] = q
     if return_residual:
         return al[:m], be[:m - 1], V[:, :m], broke_down, b
     return al[:m], be[:m - 1], V[:, :m]
 
 
-def _lanczos(matvec, v0, k):
+def _lanczos(matvec, v0, k, *, return_residual: bool = False):
     """k-step Lanczos with full reorthogonalization. Returns (alpha, beta)."""
     xp = _xp(v0)
     if xp is not None:                  # device vector → device recurrence
-        return _lanczos_xp(matvec, v0, k, xp)
-    al, be, _ = _lanczos_core(matvec, v0 / np.linalg.norm(v0), k, False)
+        return _lanczos_xp(matvec, v0, k, xp, return_residual=return_residual)
+    with np.errstate(over="ignore"):
+        nv = float(np.linalg.norm(v0))
+    q = (v0 / nv) if (1e-145 < nv < 1e145) else _unit_and_norm(v0)[0]
+    if return_residual:
+        al, be, _, bd, bs = _lanczos_core(matvec, q, k, False, return_residual=True)
+        return al, be, bd, bs
+    al, be, _ = _lanczos_core(matvec, q, k, False)
     return al, be
 
 
-def _lanczos_herm(matvec, v0, k):
+def _lanczos_herm(matvec, v0, k, *, return_residual: bool = False):
     """k-step Lanczos for a complex HERMITIAN operator, full reorthogonalization.
 
     The recurrence runs in complex arithmetic, but Hermiticity makes the Jacobi
@@ -186,9 +232,15 @@ def _lanczos_herm(matvec, v0, k):
     """
     xp = _xp(v0)
     if xp is not None:                  # device vector → device recurrence
-        return _lanczos_xp(matvec, xp.as_complex(v0), k, xp)
-    q = np.asarray(v0, complex)
-    al, be, _ = _lanczos_core(matvec, q / np.linalg.norm(q), k, True)
+        return _lanczos_xp(matvec, xp.as_complex(v0), k, xp, return_residual=return_residual)
+    q0 = np.asarray(v0, complex)
+    with np.errstate(over="ignore"):
+        nv = float(np.linalg.norm(q0))
+    q = (q0 / nv) if (1e-145 < nv < 1e145) else _unit_and_norm(q0)[0]
+    if return_residual:
+        al, be, _, bd, bs = _lanczos_core(matvec, q, k, True, return_residual=True)
+        return al, be, bd, bs
+    al, be, _ = _lanczos_core(matvec, q, k, True)
     return al, be
 
 
@@ -370,7 +422,7 @@ def _lanczos_xp(matvec, v0, k, xp, *, return_residual: bool = False):
     return alpha, beta
 
 
-def _lanczos_block_xp(matvec, V0, k, xp, reorth=True):
+def _lanczos_block_xp(matvec, V0, k, xp, reorth=True, *, return_residual: bool = False):
     """`_lanczos_block` with the block on V0's device: one block matvec per
     step, per-probe reorthogonalization on-device; only the per-step (p,)
     coefficient rows sync to the host.  Same math per probe.  Our own blocks
@@ -386,6 +438,8 @@ def _lanczos_block_xp(matvec, V0, k, xp, reorth=True):
     Qprev = xp.zeros((N, p), like=V0); b = np.zeros(p)
     m = np.full(p, k); active = np.ones(p, bool)
     smax = np.zeros(p)                           # per-probe operator scale (host, from the synced rows)
+    bd_out = np.zeros(p, bool)
+    bs_out = np.zeros(p, float)
     for j in range(k):
         Qprev *= xp.asarray(b, like=V0)          # dead after this step: scaled in place
         W = matvec(Q) - Qprev
@@ -407,6 +461,9 @@ def _lanczos_block_xp(matvec, V0, k, xp, reorth=True):
             smax = np.maximum(smax, np.abs(a_j) + nb)
             tiny = _breakdown(nb, smax)
             newly_done = active & tiny
+            if return_residual and np.any(newly_done):
+                bd_out[newly_done] = True
+                bs_out[newly_done] = nb[newly_done]
             m[newly_done] = j + 1
             active = active & ~newly_done
             be[:, j] = np.where(active, nb, 0.0)
@@ -417,10 +474,19 @@ def _lanczos_block_xp(matvec, V0, k, xp, reorth=True):
             b = be[:, j]
             if reorth:
                 Vd[:, j + 1, :] = Q.T
+        elif return_residual and np.any(active):
+            nb = xp.colnorms(W)
+            smax = np.maximum(smax, np.abs(a_j) + nb)
+            tiny = _breakdown(nb, smax)
+            bs_out[active] = nb[active]
+            bd_out[active & tiny] = True
+    if return_residual:
+        return ([(al[i, :m[i]], be[i, :m[i] - 1]) for i in range(p)],
+                [(bool(bd_out[i]), float(bs_out[i])) for i in range(p)])
     return [(al[i, :m[i]], be[i, :m[i] - 1]) for i in range(p)]
 
 
-def _harvest_xp(matvec, N, k, probes, rng, is_c, xp, ref, proj=None):
+def _harvest_xp(matvec, N, k, probes, rng, is_c, xp, ref, proj=None, *, return_residual: bool = False):
     """`of`'s harvest on ref's device: the SAME numpy probe draws as the cpu
     path, moved across once; the block matvec is used when the device matvec
     maps (N, m) blocks (verified on-device).  `proj` (deflation) projects the
@@ -432,7 +498,12 @@ def _harvest_xp(matvec, N, k, probes, rng, is_c, xp, ref, proj=None):
         Z = rng.standard_normal((probes, N))     # rows = the sequential draws
     proj = proj or (lambda X: X)
     if probes > 1 and _supports_block_xp(matvec, N, xp, ref):
-        return _lanczos_block_xp(matvec, proj(xp.asarray(Z.T, like=ref)), k, xp)
+        return _lanczos_block_xp(matvec, proj(xp.asarray(Z.T, like=ref)), k, xp,
+                                 return_residual=return_residual)
+    if return_residual:
+        runs = [_lanczos_xp(matvec, proj(xp.asarray(Z[i], like=ref)), k, xp, return_residual=True)
+                for i in range(probes)]
+        return [(r[0], r[1]) for r in runs], [(bool(r[2]), float(r[3])) for r in runs]
     return [_lanczos_xp(matvec, proj(xp.asarray(Z[i], like=ref)), k, xp)
             for i in range(probes)]
 
@@ -444,13 +515,14 @@ def _harvest_xp(matvec, N, k, probes, rng, is_c, xp, ref, proj=None):
 _WORKSPACE = 1 << 30
 
 
-def _harvest_chunked(mv, N, k, probes, chunk, rng, is_c, xp, ref, proj, reorth):
+def _harvest_chunked(mv, N, k, probes, chunk, rng, is_c, xp, ref, proj, reorth, *, return_residual: bool = False):
     """`of`'s harvest in probe chunks of `chunk`, every chunk through the block
     recurrence (a column loop when `mv` is not block-capable).  The draws are
     the ones the unchunked harvest makes, in the same order."""
     block = (_supports_block(mv, N) if xp is None else _supports_block_xp(mv, N, xp, ref))
     mvb = mv if block else (lambda X: _colstack([mv(X[:, i]) for i in range(X.shape[1])]))
     out = []
+    b_stops = []
     for s0 in range(0, probes, chunk):
         b = min(chunk, probes - s0)
         draw = ((lambda: (rng.standard_normal(N) + 1j * rng.standard_normal(N)) / np.sqrt(2))
@@ -458,7 +530,15 @@ def _harvest_chunked(mv, N, k, probes, chunk, rng, is_c, xp, ref, proj, reorth):
         V0 = _zeros((N, b), complex if is_c else _dtype_of(ref) if xp is not None else float, ref)
         for i in range(b):                       # one probe at a time: the host holds one N-vector
             V0[:, i] = draw() if xp is None else xp.asarray(draw(), like=V0)
-        out += _lanczos_block(mvb, V0 if proj is None else proj(V0), k, reorth=reorth)
+        if return_residual:
+            tri_c, bs_c = _lanczos_block(mvb, V0 if proj is None else proj(V0), k, reorth=reorth,
+                                         return_residual=True)
+            out += tri_c
+            b_stops += bs_c
+        else:
+            out += _lanczos_block(mvb, V0 if proj is None else proj(V0), k, reorth=reorth)
+    if return_residual:
+        return out, b_stops
     return out
 
 
@@ -603,6 +683,29 @@ def _rule_eval_real(al, be, func):
     return float(np.sum(w0 * fth)), float(np.sum(w0 * np.abs(fth)))
 
 
+# Exact Cody-Waite high/low split of ln(2): _LN2_HI has 16 zero trailing significand bits
+# so (2 * e2) * _LN2_HI is exact to 0 ULP for all float64 exponents |e2| <= 2048.
+from decimal import Decimal as _Decimal, localcontext as _localcontext
+_LN2_HI = float.fromhex("0x1.62e42fefa0000p-1")
+with _localcontext() as _ctx:
+    _ctx.prec = 64
+    _LN2_LO = float(_Decimal(2).ln() - _Decimal.from_float(_LN2_HI))
+
+
+def _exp_with_norm_sq(nodes, nv: float):
+    """Evaluate nv**2 * exp(nodes) without intermediate underflow/overflow of exp(nodes) or nv**2."""
+    nodes = np.asarray(nodes, dtype=float)
+    if nv == 0.0:
+        return np.zeros_like(nodes)
+    mant, e2 = math.frexp(nv)
+    k2 = 2.0 * float(e2)
+    # Cancel large negative/positive nodes against k2 * _LN2_HI first (0-ULP product),
+    # then add the small remainder 2*ln(mant) + k2 * _LN2_LO.
+    arg = (nodes + k2 * _LN2_HI) + (2.0 * math.log(mant) + k2 * _LN2_LO)
+    with np.errstate(over="ignore", under="ignore"):
+        return np.exp(arg)
+
+
 def _radau_value(al, be, f, end):
     """Gauss–Radau with the node pinned at `end`, built from the STORED
     recurrence: T_{k-1} extended by one row via β_{k-1} (Golub–Meurant) —
@@ -612,8 +715,8 @@ def _radau_value(al, be, f, end):
         return float(np.asarray(f(np.array([end], dtype=float)))[0])
     d = al[0] - end
     for j in range(1, kk - 1):
-        d = (al[j] - end) - be[j - 1] ** 2 / d
-    al_ext = np.append(al[:kk - 1], end + be[kk - 2] ** 2 / d)
+        d = (al[j] - end) - be[j - 1] * (be[j - 1] / d)
+    al_ext = np.append(al[:kk - 1], end + be[kk - 2] * (be[kk - 2] / d))
     th, S = _eigh_tridiag(al_ext, be[:kk - 1])
     w0 = S[0, :] ** 2
     ws = float(np.sum(w0))
@@ -629,17 +732,21 @@ def _radau_eval_real(al, be, func, end):
         return v, abs(v)
     d = al[0] - end
     for j in range(1, kk - 1):
-        d = (al[j] - end) - be[j - 1] ** 2 / d
-    al_ext = np.append(al[:kk - 1], end + be[kk - 2] ** 2 / d)
+        d = (al[j] - end) - be[j - 1] * (be[j - 1] / d)
+    al_ext = np.append(al[:kk - 1], end + be[kk - 2] * (be[kk - 2] / d))
     return _rule_eval_real(al_ext, be[:kk - 1], func)
 
 
-def _bracket(al, be, fam, support, *, broke_down: bool = False, b_stop: float = 0.0):
-    """Certified [lo, hi] for ∫f dμ of ONE unit-mass tridiagonal measure.
+def _bracket(al, be, fam, support, *, broke_down: bool = False, b_stop: float = 0.0,
+             matvec_err: float = 0.0, nv_scale: Optional[float] = None):
+    """Certified [lo, hi] for ∫f dμ of ONE unit-mass tridiagonal measure
+    (or scaled directly by ``nv_scale**2`` inside log-space when ``fam == 'exp'``
+    and ``nv_scale`` is supplied).
 
-    Accounts for Lanczos projection residual and tridiagonal eigensolver backward
-    error ||ΔA||_2 <= δ via Lowner operator monotonicity (for inv, log, sqrt) and
-    Duhamel's operator-norm bound (for exp), plus outward quadrature sum rounding.
+    Accounts for Lanczos projection residual, operator evaluation roundoff
+    ``matvec_err``, and tridiagonal eigensolver backward error ||ΔA||_2 <= δ via
+    Lowner operator monotonicity (for inv, log, sqrt) and Duhamel's operator-norm
+    bound (for exp), plus outward quadrature sum rounding.
     Works for any m >= 1 (early invariant-subspace breakdown uses exact Gauss on
     the shifted projections) and refuses with PrecisionLoss when support lies within
     floating-point rounding uncertainty of a singularity.
@@ -659,7 +766,9 @@ def _bracket(al, be, fam, support, *, broke_down: bool = False, b_stop: float = 
     th_lo, th_hi = float(th[0]), float(th[-1])
     tnorm = max(abs(th_lo), abs(th_hi), float(np.max(np.abs(al))), 1e-300)
     eps = float(np.finfo(float).eps)
-    delta = (float(b_stop) if broke_down else 0.0) + (4.0 * m + 16.0) * eps * tnorm
+    delta = ((float(b_stop) if broke_down else 0.0)
+             + (4.0 * m + 16.0) * eps * tnorm
+             + math.sqrt(m) * float(matvec_err))
     pad_scale = (4.0 * m + 16.0) * eps
 
     def _wsum(nodes):
@@ -704,6 +813,23 @@ def _bracket(al, be, fam, support, *, broke_down: bool = False, b_stop: float = 
         raise DomainError(f"support endpoint b={b} must satisfy b >= lambda_max "
                           f"(observed Ritz max {th_hi:.6g})")
     b_pin = max(b + 2.25 * delta, (th_hi + delta) + 16.0 * eps * max(1.0, abs(th_hi)) + 4.0 * eps * tnorm)
+    if nv_scale is not None:
+        nv_f = float(nv_scale)
+        log_nv2 = 2.0 * math.log(nv_f)
+        if b_pin + log_nv2 > 709.78:
+            raise PrecisionLoss(f"nv^2 * exp({b_pin:.3g}) overflows float64 in certified bracket")
+        eval_exp = lambda x: _exp_with_norm_sq(x, nv_f)
+        duh = float(delta * eval_exp(np.array([b_pin]))[0])
+        fth = eval_exp(th)
+        lo_v = float(np.sum(w0 * fth))
+        lo_a = float(np.sum(w0 * np.abs(fth)))
+        hi_v, hi_a = ((lo_v, lo_a) if broke_down else _radau_eval_real(al, be, eval_exp, b_pin))
+        pad_exp = pad_scale + 4.0 * eps * (abs(log_nv2) + 1.0)
+        lo = max(0.0, lo_v - duh - pad_exp * max(abs(lo_v), lo_a))
+        hi = hi_v + duh + pad_exp * max(abs(hi_v), hi_a)
+        if not (math.isfinite(lo) and math.isfinite(hi)) or hi == 0.0:
+            raise PrecisionLoss("nv^2 * exp(A) bracket cannot be represented in finite non-zero float64")
+        return (min(lo, hi), max(lo, hi))
     if b_pin > 709.0:
         raise PrecisionLoss(f"exp({b_pin:.3g}) overflows float64 in certified bracket")
     duh = delta * math.exp(b_pin)
@@ -754,30 +880,93 @@ def _lanczos_at(matvec, v, k, *, return_residual: bool = False):
 
 
 def _gauss_from_moments(moments):
-    """Golub–Welsch: raw moments m_1..m_2n (m_0=1) → the n-point Gauss
-    quadrature (nodes, weights) reproducing them exactly.
+    """Golub–Welsch / Mysovskikh: raw moments m_1..m_2n (m_0=1) → the r-point
+    Gauss quadrature (nodes, weights) reproducing them (1 <= r <= n).
 
-    Hankel Cholesky → three-term recurrence (α, β) → Jacobi eigh.  If the
-    Hankel matrix is not numerically PD (noisy moments), the point count is
-    reduced until it is — the resolution the data supports.
+    Builds the Jacobi multiplication operator J_r = L_r^{-1} H_r^{(1)} L_r^{-T}
+    from the Cholesky factor L_r of the strictly positive-definite r×r Hankel
+    matrix H_r (m_0..m_{2r-2}) and shifted r×r Hankel matrix H_r^{(1)}
+    (m_1..m_{2r-1}), while requiring the (r+1)×(r+1) Hankel extension (when m_{2r}
+    is present) to be positive semidefinite.  Handles both exact finite-support
+    measures of r <= n atoms (where H_{r+1} has rank r, zero Schur complement)
+    and noisy SLQ moments (reducing r until H_r is PD and H_{r+1} is PSD).
     """
-    m = [1.0] + [float(x) for x in moments]
-    n = len(moments) // 2
-    while n >= 1:
-        H = np.array([[m[i + j] for j in range(n + 1)] for i in range(n + 1)])
+    m_arr = np.asarray(moments, dtype=float).ravel()
+    if not np.all(np.isfinite(m_arr)):
+        raise NonFiniteInput("moments must be finite")
+    L_len = int(m_arr.size)
+    if L_len == 0:
+        return np.zeros(1, dtype=float), np.ones(1, dtype=float)
+    if L_len == 1:
+        return np.array([float(m_arr[0])], dtype=float), np.ones(1, dtype=float)
+    m = np.empty(L_len + 1, dtype=float)
+    m[0] = 1.0
+    m[1:] = m_arr
+    m1, m2 = float(m[1]), float(m[2])
+    scale = max(abs(m1), math.sqrt(abs(m2)))
+    if m2 < -1e-12 * max(1.0, m1 * m1):
+        raise DomainError("moments do not determine a positive measure")
+    if scale == 0.0:
+        if np.any(m[2::2] < -1e-14) or np.any(np.abs(m[1:]) > 1e-14):
+            raise DomainError("moments do not determine a positive measure")
+        return np.zeros(1, dtype=float), np.ones(1, dtype=float)
+    ms = m if scale == 1.0 else (m / (scale ** np.arange(L_len + 1, dtype=float)))
+    n_max = L_len // 2
+    if 2 * n_max < len(ms) and n_max >= 1:
+        # Fast Chebyshev-Cholesky tridiagonal path (uses C99 golub_welsch when H_{n+1} is strictly PD)
+        idx1 = np.arange(n_max + 1)
+        H_ext = ms[idx1[:, None] + idx1[None, :]]
         try:
-            R = np.linalg.cholesky(H).T
+            L_ext = np.linalg.cholesky(H_ext)
+            d_ext = np.diag(L_ext)
+            diag_ext = np.diag(H_ext)
+            dmax_ext = max(float(np.max(np.abs(diag_ext))), 1.0)
+            if np.all(d_ext * d_ext > 1e-11 * np.maximum(1.0, np.maximum(diag_ext, dmax_ext))):
+                sub = np.diag(L_ext, -1) / d_ext[:-1]
+                al = sub.copy()
+                if n_max > 1:
+                    al[1:] -= sub[:-1]
+                be = d_ext[1:-1] / d_ext[:-2] if n_max > 1 else np.zeros(0, dtype=float)
+                th, w = _gauss_rules([(al, be)])[0]
+                return th * scale, w
         except np.linalg.LinAlgError:
-            n -= 1
+            pass
+    idx_full = np.arange(n_max)
+    grid = idx_full[:, None] + idx_full[None, :]
+    H_full = ms[grid]
+    H1_full = ms[grid + 1]
+    r = n_max
+    while r >= 1:
+        H_r = H_full[:r, :r]
+        diag_r = np.diag(H_r)
+        diag_max = max(float(np.max(np.abs(diag_r))), 1.0)
+        L_r = None
+        try:
+            Lc = np.linalg.cholesky(H_r)
+            d_lc = np.diag(Lc)
+            if np.all(d_lc * d_lc > 1e-12 * np.maximum(1.0, np.maximum(diag_r, diag_max))):
+                L_r = Lc
+        except np.linalg.LinAlgError:
+            L_r = None
+        if L_r is None:
+            r -= 1
             continue
-        alpha = np.empty(n); beta = np.empty(max(n - 1, 0))
-        for k in range(n):
-            alpha[k] = (R[k, k + 1] / R[k, k]
-                        - (R[k - 1, k] / R[k - 1, k - 1] if k > 0 else 0.0))
-        for k in range(1, n):
-            beta[k - 1] = R[k, k] / R[k - 1, k - 1]
-        theta, S = _eigh_tridiag(alpha, beta)
-        return theta, S[0, :] ** 2
+        if 2 * r < len(ms):
+            v = np.linalg.solve(L_r, ms[r:2 * r])
+            vv = float(v @ v)
+            schur = float(ms[2 * r]) - vv
+            if schur < -1e-10 * max(1.0, abs(float(ms[2 * r])), vv):
+                r -= 1
+                continue
+        Y = np.linalg.solve(L_r, H1_full[:r, :r])
+        J = np.linalg.solve(L_r, Y.T).T
+        J = 0.5 * (J + J.T)
+        theta, S = np.linalg.eigh(J)
+        w = S[0, :] ** 2
+        ws = float(np.sum(w))
+        if ws > 0.0:
+            w = w / ws
+        return theta * scale, w
     raise DomainError("moments do not determine a positive measure")
 
 
@@ -968,15 +1157,84 @@ def _apply_block(matvec, f, V, k, hermitian, *, exp_scale=None):
 
 
 
-def _thermal_state(Hmv, beta, N, seed=0, k=64):
+def _thermal_state(Hmv, beta, N, seed=0, k=64, *, return_log_weight: bool = False):
     """|ψ_β⟩ = e^{−βH/2}|r⟩ (normalized) and its weight N·‖e^{−βH/2}r‖² — the
-    typical thermal state shared by the static (operator) and dynamic reads."""
+    typical thermal state shared by the static (operator) and dynamic reads.
+    Evaluates the Boltzmann action in shifted energy coordinates so that arbitrary
+    spectral offsets (e.g. H + 800 I) never underflow or overflow |ψ_β⟩."""
+    if k < 1:
+        raise InvalidArgument("k must be >= 1")
+    if hasattr(Hmv, "shape"):
+        Hmv, _ = _as_operator(Hmv, N)
     rng = np.random.default_rng(seed)
     r = rng.standard_normal(N) / np.sqrt(N)
-    psi = apply(Hmv, lambda lam: np.exp(-0.5 * beta * lam), r, k=k)
-    w = float(np.real(np.vdot(psi, psi)))
-    w = max(w, np.finfo(float).tiny)                        # floor: large β underflow
-    return psi / np.sqrt(w), w * N
+    is_c, xp, ref = _probe_operator(Hmv, N)
+    if xp is not None:
+        rd = xp.asarray(r, like=ref)
+        if is_c:
+            rd = xp.as_complex(rd)
+        nv = float(xp.norm(rd))
+        q = rd / nv
+        Vd = xp.zeros((k, N), like=rd)
+        Vd[0, :] = q
+        qprev = xp.zeros((N,), like=rd)
+        al = np.zeros(k); be = np.zeros(k)
+        b = 0.0; m = k; smax = 0.0
+        for j in range(k):
+            w_step = Hmv(q) - b * qprev
+            a = xp.rdot(q, w_step); al[j] = a
+            w_step = w_step - a * q
+            Vj = Vd[:j + 1, :]
+            w_step = w_step - Vj.T @ (xp.conj(Vj) @ w_step)
+            if j < k - 1:
+                b = xp.norm(w_step)
+                smax = max(smax, abs(a) + b)
+                if _breakdown(b, smax):
+                    m = j + 1; break
+                be[j] = b; qprev, q = q, w_step / b; Vd[j + 1, :] = q
+        _check_finite(al[:m], be[:m - 1])
+        theta, S = _eigh_tridiag(al[:m], be[:m - 1])
+        s0 = S[0, :]
+        log_amp = -0.5 * float(beta) * theta
+        mask = (s0 * s0) > 0.0
+        log_max = float(np.max(log_amp[mask])) if np.any(mask) else float(np.max(log_amp))
+        amp = np.exp(log_amp - log_max)
+        y_sh = S @ (amp * s0)
+        psi_sh = Vd[:m, :].T @ xp.asarray(y_sh, like=rd)
+        nsq = float(xp.norm(psi_sh)) ** 2
+        if nsq <= 0.0:
+            nsq = float(np.sum((amp * s0) ** 2))
+        psi_norm = psi_sh / math.sqrt(nsq)
+    else:
+        q0, nv = _unit_and_norm(r)
+        if is_c:
+            al, be, V = _lanczos_core(Hmv, np.asarray(q0, complex), k, True)
+        else:
+            al, be, V = _lanczos_core(Hmv, np.asarray(q0, float), k, False)
+        _check_finite(al, be)
+        m = len(al)
+        theta, S = _eigh_tridiag(al, be[:m - 1])
+        s0 = S[0, :]
+        log_amp = -0.5 * float(beta) * theta
+        mask = (s0 * s0) > 0.0
+        log_max = float(np.max(log_amp[mask])) if np.any(mask) else float(np.max(log_amp))
+        amp = np.exp(log_amp - log_max)
+        y_sh = S @ (amp * s0)
+        psi_sh = V @ y_sh
+        nsq = float(np.real(np.vdot(psi_sh, psi_sh)))
+        if nsq <= 0.0:
+            nsq = max(float(np.sum((amp * s0) ** 2)), np.finfo(float).tiny)
+        psi_norm = psi_sh / math.sqrt(nsq)
+    log_w = math.log(float(N)) + 2.0 * math.log(nv) + 2.0 * log_max + math.log(nsq)
+    if return_log_weight:
+        return psi_norm, log_w
+    if log_w < -745.0:
+        w_out = 0.0
+    elif log_w > 709.78:
+        w_out = float("inf")
+    else:
+        w_out = math.exp(log_w)
+    return psi_norm, w_out
 
 
 class _Harvest(NamedTuple):
@@ -990,6 +1248,7 @@ class _Harvest(NamedTuple):
     scale: float             # complement mass under deflation
     n_atoms: int             # exact deflated atoms at the tail
     fingerprint: Any         # operator fingerprint (mutation guard)
+    b_stops: Any = None      # per-probe (broke_down, b_stop) when certifiable
 
 
 def _slq_harvest(matvec, N=None, k=48, probes=8, seed=0, engine="lanczos", deflate=0, reorth=True):
@@ -1021,12 +1280,13 @@ def _slq_harvest(matvec, N=None, k=48, probes=8, seed=0, engine="lanczos", defla
             atoms_sorted = np.sort(np.asarray(lam, dtype=float))
             tridiags = [(np.array([float(a)]), np.zeros(0)) for a in atoms_sorted]
             return _Harvest(atoms_sorted, np.full(N, 1.0 / N), matvec, N, [0] * probes,
-                            tridiags, 0.0, N, fprint)
+                            tridiags, 0.0, N, fprint, [(True, 0.0)] * N)
         WH = W.T if xp is None else xp.conj(W).T
         proj = lambda X: X - W @ (WH @ X)
         mv = lambda X: proj(matvec(proj(X)))
         atoms, scale = lam, (N - r_act) / N
     certifiable = True
+    b_stops = None
     if engine == "kpm":
         if is_c:
             raise DomainError("engine='kpm': real symmetric operators only")
@@ -1037,21 +1297,28 @@ def _slq_harvest(matvec, N=None, k=48, probes=8, seed=0, engine="lanczos", defla
     elif engine != "lanczos":              # SMOOTHED measure — no theorems
         raise InvalidArgument(f"unknown engine {engine!r}: 'lanczos' or 'kpm'")
     elif not reorth or chunk < probes:
-        tridiags = _harvest_chunked(mv, N, k, probes, chunk, rng, is_c, xp, ref, proj, reorth)
+        if reorth:
+            tridiags, b_stops = _harvest_chunked(mv, N, k, probes, chunk, rng, is_c, xp, ref, proj,
+                                                 reorth, return_residual=True)
+        else:
+            tridiags = _harvest_chunked(mv, N, k, probes, chunk, rng, is_c, xp, ref, proj, reorth)
         certifiable = reorth
     elif xp is not None:
         # device operator (torch/cupy/array-API): same draws, on-device;
         # the harvested (α, β) live on the host → certificates work
-        tridiags = _harvest_xp(mv, N, k, probes, rng, is_c, xp, ref, proj=proj)
+        tridiags, b_stops = _harvest_xp(mv, N, k, probes, rng, is_c, xp, ref, proj=proj,
+                                        return_residual=True)
     elif is_c:
         # complex HERMITIAN operator: complex Gaussian probes, complex
         # Lanczos — the tridiagonal (and the whole read side) stays real
         V0 = np.stack([(rng.standard_normal(N) + 1j * rng.standard_normal(N)) / np.sqrt(2)
                        for _ in range(probes)], axis=1)          # same draws as the per-probe loop
         if probes > 1 and N >= 120 and _supports_block(mv, N):
-            tridiags = _lanczos_block(mv, V0, k)
+            tridiags, b_stops = _lanczos_block(mv, V0, k, return_residual=True)
         else:
-            tridiags = [_lanczos_herm(mv, V0[:, i], k) for i in range(probes)]
+            runs = [_lanczos_herm(mv, V0[:, i], k, return_residual=True) for i in range(probes)]
+            tridiags = [(r[0], r[1]) for r in runs]
+            b_stops = [(bool(r[2]), float(r[3])) for r in runs]
     # block pays once the matvec is not trivially small: re-measured in 4.0
     # (dense A, best of 7) — 1.4–2.9× faster than the per-probe loop over
     # N = 120…1000 (p = 8…32), 3–8× at N = 2000; below ~100 it is a wash
@@ -1059,11 +1326,13 @@ def _slq_harvest(matvec, N=None, k=48, probes=8, seed=0, engine="lanczos", defla
         V0 = rng.standard_normal((probes, N)).T          # same draws as the loop
         if proj is not None:
             V0 = proj(V0)                  # probes live in the complement
-        tridiags = _lanczos_block(mv, V0, k)
+        tridiags, b_stops = _lanczos_block(mv, V0, k, return_residual=True)
     else:
         draws = (rng.standard_normal(N) for _ in range(probes))
-        tridiags = [_lanczos(mv, proj(v) if proj is not None else v, k)
-                    for v in draws]
+        runs = [_lanczos(mv, proj(v) if proj is not None else v, k, return_residual=True)
+                for v in draws]
+        tridiags = [(r[0], r[1]) for r in runs]
+        b_stops = [(bool(r[2]), float(r[3])) for r in runs]
     _finite_tridiags(tridiags)
     nodes, weights = [], []
     for theta, w0 in _gauss_rules(tridiags):
@@ -1087,7 +1356,8 @@ def _slq_harvest(matvec, N=None, k=48, probes=8, seed=0, engine="lanczos", defla
         nodes.append(np.sort(atoms))
         weights.append(np.full(len(atoms), 1.0 / N))     # exact top-K atoms
     return _Harvest(np.concatenate(nodes), np.concatenate(weights), matvec, N, sizes,
-                    tridiags if certifiable else None, scale, 0 if atoms is None else len(atoms), fprint)
+                    tridiags if certifiable else None, scale, 0 if atoms is None else len(atoms),
+                    fprint, b_stops if certifiable else None)
 
 
 def _slq_trace(nodes, weights, N, f):

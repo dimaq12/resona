@@ -7,7 +7,7 @@ A quasidifferentiable f has directional derivatives
 and x is inf-stationary iff −∂̄f(x) ⊆ ∂̲f(x).  This is strictly stronger than
 0 ∈ ∂_Clarke f(x): at the saddle of |x₁| − |x₂| the Clarke subdifferential
 contains 0 while the inclusion fails, and the vertex u* of −∂̄f farthest from
-∂̲f gives the steepest-descent direction d* = −(u* − v*)/‖u* − v*‖ with rate
+∂̲f gives the steepest-descent direction d* = (u* − v*)/‖u* − v*‖ with rate
 f'(x; d*) = −dist(u*, ∂̲f).
 
 Both sets are polytopes here: zonotopes c + G[−1, 1]^p (the exact DC class
@@ -144,6 +144,23 @@ def _scale(*sets):
     return s
 
 
+def _qd_directional_deriv(lower, upper, d):
+    """Exact quasidifferential directional derivative max_{v in lower}<v, d> + min_{w in upper}<w, d>."""
+    if lower[0] == "zono":
+        _, cl, Gl = lower
+        sup_l = float(cl @ d) + (float(np.sum(np.abs(Gl.T @ d))) if Gl.shape[1] else 0.0)
+    else:
+        Pl = lower[1]
+        sup_l = float(np.max(Pl.T @ d)) if Pl.shape[1] else 0.0
+    if upper[0] == "zono":
+        _, cu, Gu = upper
+        inf_u = float(cu @ d) - (float(np.sum(np.abs(Gu.T @ d))) if Gu.shape[1] else 0.0)
+    else:
+        Pu = upper[1]
+        inf_u = float(np.min(Pu.T @ d)) if Pu.shape[1] else 0.0
+    return sup_l + inf_u
+
+
 def dr_inclusion(lower, upper, rtol=1e-9, seed=0):
     """Exact test −∂̄f ⊆ ∂̲f.  ``lower`` / ``upper``: ('zono', c, G) or ('hull', P).
 
@@ -162,10 +179,19 @@ def dr_inclusion(lower, upper, rtol=1e-9, seed=0):
     tol = rtol * max(_scale(lower, upper), 1e-300)
     stationary = worst <= tol
     witness = None
+    rate = -worst
     if not stationary:
         u, v = best
-        witness = -(u - v) / np.linalg.norm(u - v)
-    return dict(stationary=bool(stationary), rate=-worst, witness=witness, complete=complete)
+        diff = u - v
+        nd = float(np.linalg.norm(diff))
+        witness = diff / nd
+        dqd = _qd_directional_deriv(lower, upper, witness)
+        dqd_neg = _qd_directional_deriv(lower, upper, -witness)
+        if dqd_neg < dqd:
+            witness = -witness
+            dqd = dqd_neg
+        rate = float(min(dqd, -worst)) if abs(dqd + worst) <= 1e-7 * max(worst, 1.0) else float(dqd)
+    return dict(stationary=bool(stationary), rate=rate, witness=witness, complete=complete)
 
 
 def refute_by_quotients_ladder(fun, x, f0, g, t, kink_tol, n_dirs=32, seed=0, ratio=2.0 ** -16, rungs=64):

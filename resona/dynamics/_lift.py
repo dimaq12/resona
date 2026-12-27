@@ -23,7 +23,7 @@ from typing import Callable, Sequence, Union
 
 import numpy as np
 
-from .._core.errors import ShapeError
+from .._core.errors import InvalidArgument, ShapeError
 
 __all__ = ["carleman_scalar", "conserved_charge", "carleman_gf", "koopman", "shadow_rom"]
 _OLD_ALL = ["cauchy", "r_transform", "s_transform", "r_inverse", "s_inverse", "free_convolution",
@@ -85,23 +85,94 @@ def conserved_charge(H: np.ndarray, basis: Sequence[np.ndarray],
     Note: needs the user-supplied basis and forms the commutators —
     O(|basis|·dim²) memory/time; resolve symmetry sectors for spectral use.
     """
-    H = np.asarray(H)
-    B = [np.asarray(O) for O in basis]
-    C = np.stack([(H @ O - O @ H).ravel() for O in B])      # rows = [H, O_a]
-    M = np.stack([O.ravel() for O in B])
-    G = (C.conj() @ C.T)                                    # Tr([H,O_a]†[H,O_b])
-    S = (M.conj() @ M.T)                                    # Tr(O_a†O_b)
-    G = (G + G.conj().T) / 2; S = (S + S.conj().T) / 2
-    L = np.linalg.cholesky(S + 1e-12 * np.eye(len(B)))   # G u = μ S u  →  L⁻¹ G L⁻ᴴ y = μ y
-    Li = np.linalg.inv(L)
-    mu, Y = np.linalg.eigh(Li @ G @ Li.conj().T)
-    U = Li.conj().T @ Y
-    comm_norms = np.sqrt(np.clip(mu.real, 0.0, None))       # ‖[H,Q]‖/‖Q‖ per optimal Q
-    charges = []
-    for j in range(len(B)):
-        Q = sum(U[a, j] * B[a] for a in range(len(B)))
-        n = np.linalg.norm(Q)
-        charges.append(Q / n if n > 0 else Q)
+    H = H.toarray() if hasattr(H, "toarray") else np.asarray(H)
+    if H.ndim != 2 or H.shape[0] != H.shape[1]:
+        raise ShapeError(f"conserved_charge expects a square 2-D Hamiltonian H; got shape {H.shape}")
+    if isinstance(tol, bool) or not isinstance(tol, (int, float, np.integer, np.floating)) or np.isnan(tol) or tol < 0.0:
+        raise InvalidArgument(f"tol must be a non-negative real number; got {tol!r}")
+    tol_f = float(tol)
+    B_raw = [O.toarray() if hasattr(O, "toarray") else np.asarray(O) for O in basis]
+    if not B_raw:
+        return [], np.zeros(0, dtype=float)
+    dt = np.result_type(H.dtype, *(O.dtype for O in B_raw), np.float64)
+    H = H.astype(dt, copy=False)
+    unit_ops = []
+    for O in B_raw:
+        if O.shape != H.shape:
+            raise ShapeError(f"basis operator shape {O.shape} does not match H shape {H.shape}")
+        omax = float(np.max(np.abs(O))) if O.size else 0.0
+        if omax == 0.0:
+            continue
+        On = O.astype(dt, copy=False) / omax if (omax < 1e-100 or omax > 1e100) else O.astype(dt, copy=False)
+        nrm = float(np.linalg.norm(On))
+        if nrm > 0.0:
+            unit_ops.append(On / nrm)
+    if not unit_ops:
+        return [], np.zeros(0, dtype=float)
+    hmax = float(np.max(np.abs(H))) if H.size else 0.0
+    if hmax > 0.0 and (hmax < 1e-100 or hmax > 1e100):
+        Hn = H / hmax
+        h_scale = hmax
+    else:
+        Hn = H
+        h_scale = 1.0
+    M = np.stack([Uo.ravel() for Uo in unit_ops])
+    eps = float(np.finfo(float).eps)
+    S = M.conj() @ M.T
+    S = 0.5 * (S + S.conj().T)
+    s2, Us = np.linalg.eigh(S)
+    s2_max = max(float(s2[-1]), 0.0)
+    if s2_max <= 0.0:
+        return [], np.zeros(0, dtype=float)
+    cut_s2 = (64.0 * eps * max(M.shape)) ** 2 * s2_max
+    keep_s = s2 > cut_s2
+    if not np.any(keep_s):
+        return [], np.zeros(0, dtype=float)
+    if float(s2[keep_s][0]) >= 1e-6 * s2_max:
+        # Fast O(k^3) Gram orthonormalisation without (k, N^2) SVD workspace allocation
+        W_orth = Us[:, keep_s] / np.sqrt(s2[keep_s])[None, :]
+        C_raw = np.stack([(Hn @ Uo - Uo @ Hn).ravel() for Uo in unit_ops])
+        del unit_ops
+        G_raw = C_raw.conj() @ C_raw.T
+        G = W_orth.conj().T @ G_raw @ W_orth
+        G = 0.5 * (G + G.conj().T)
+        _, Y = np.linalg.eigh(G)
+        Coeff = W_orth @ Y
+        Q_flat = Coeff.T @ M
+        C_flat = Coeff.T @ C_raw
+        del C_raw
+        candidates = []
+        for j in range(Coeff.shape[1]):
+            nq = float(np.linalg.norm(Q_flat[j]))
+            if nq <= 0.0:
+                continue
+            Q = (Q_flat[j] / nq).reshape(H.shape)
+            comm_q = h_scale * (float(np.linalg.norm(C_flat[j])) / nq)
+            candidates.append((comm_q, Q))
+    else:
+        del unit_ops
+        _, s_m, Vh = np.linalg.svd(M, full_matrices=False)
+        keep_m = s_m > 64.0 * eps * max(M.shape) * s_m[0]
+        Q_vecs = Vh[keep_m]
+        if Q_vecs.shape[0] == 0:
+            return [], np.zeros(0, dtype=float)
+        C = np.stack([(Hn @ Q_vecs[a].reshape(H.shape) - Q_vecs[a].reshape(H.shape) @ Hn).ravel()
+                      for a in range(Q_vecs.shape[0])])
+        G = C.conj() @ C.T
+        G = 0.5 * (G + G.conj().T)
+        _, Y = np.linalg.eigh(G)
+        candidates = []
+        for j in range(Q_vecs.shape[0]):
+            Q = (Y[:, j] @ Q_vecs).reshape(H.shape)
+            nq = float(np.linalg.norm(Q))
+            if nq <= 0.0:
+                continue
+            Q = Q / nq
+            comm_q = h_scale * float(np.linalg.norm(Hn @ Q - Q @ Hn))
+            candidates.append((comm_q, Q))
+    candidates.sort(key=lambda pair: pair[0])
+    charges = [pair[1] for pair in candidates]
+    comm_norms = np.array([pair[0] for pair in candidates], dtype=float)
     return charges, comm_norms
 
 

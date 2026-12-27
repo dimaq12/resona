@@ -53,8 +53,9 @@ def koopman(snapshots, *, dt=1.0, affine=True, denoise=False, rank=None, rtol=1e
 def track_branches(A0, perturbations, path, *args, hermitian=True, **kwargs):
     """Follow eigen-branches of A(λ) = A0 + Σ λ_j B_j along ``path``.
 
-    ``hermitian=True``: eigenvalue continuation with eigenvector matching
-    (arguments of the Hermitian tracker: ``steps``, ``modes``, ``guard``).
+    ``hermitian=True``: real symmetric or complex Hermitian eigenvalue
+    continuation with eigenvector matching (arguments of the Hermitian tracker:
+    ``steps``, ``modes``, ``guard``).
     ``hermitian=False``: biorthogonal tracking of selected non-Hermitian
     ``modes`` (``matrix_free``, ``sigma``, ``return_rigidity``)."""
     if hermitian is True:

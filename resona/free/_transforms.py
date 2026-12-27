@@ -19,7 +19,7 @@ library's spectral reads land on dynamics data.
 """
 from __future__ import annotations
 
-from .._core.errors import DomainError
+from .._core.errors import DomainError, NonFiniteInput
 
 from typing import Callable, Sequence, Union
 
@@ -99,32 +99,151 @@ def r_transform(s: Spectrum, w: ArrayLike, tol: float = 1e-7) -> Union[float, np
 
 
 def s_transform(s: Spectrum, w: ArrayLike, tol: float = 1e-7) -> Union[float, np.ndarray]:
-    """S-transform (positive spectrum). S_{A⊠B}=S_A·S_B. scalar or array w>0.
+    """S-transform (non-negative spectrum with positive mean). S_{A⊠B}=S_A·S_B. scalar or array w>0.
 
-    Vectorized bisection on the monotone ψ (55 halvings → machine-tight for
-    float64).  The bracket (lo, hi) hugs the pole at z = 1/λmax RELATIVELY
-    (lo = inv·1e-12, hi = inv·(1−1e-12)) so it never inverts even when λmax is
-    huge (inv ≈ 1e-13); the old absolute `inv − 1e-12` flipped lo>hi once
-    1/λmax ≤ 1e-12 and returned a silent 2×-wrong answer.  After bisection the
-    residual |ψ(z*) − w| is checked against `tol·max(1,|w|)`; an unreachable
-    target raises ValueError instead of returning a wrong value."""
-    nodes, wt = _nw(s); wt = wt / wt.sum(); inv = 1.0 / float(nodes.max())
-    wq = np.atleast_1d(np.asarray(w, float))
-    psi = lambda z: (wt[None, :] * nodes[None, :] * z[:, None]
-                     / (1 - nodes[None, :] * z[:, None])).sum(1)
-    lo = np.full(len(wq), inv * 1e-12)
-    hi = np.full(len(wq), inv * (1 - 1e-12))
-    assert np.all(hi > lo), "s_transform: degenerate bracket (λmax ≤ 0?)"
-    for _ in range(55):                                     # ψ: 0→∞ on (0, 1/λmax)
-        mid = 0.5 * (lo + hi)
-        low = psi(mid) < wq
-        lo = np.where(low, mid, lo)
-        hi = np.where(low, hi, mid)
-    mid = 0.5 * (lo + hi)
-    if np.any(np.abs(psi(mid) - wq) > tol * np.maximum(1.0, np.abs(wq))):
+    Normalises λ̃_i = λ_i / λ_max ∈ [0, 1] and substitutes z̃ = w η / (1 + w η)
+    (η > 0), turning ψ(z) = w into the pole-free, subtraction-free monotone
+    equation
+
+        F(η) = Σ_i wt_i · (λ̃_i η) / (1 + (1 − λ̃_i) w η) = 1,
+
+    whose unique root lies in the analytic bracket [1/m̃_1, 1/p_max] for ALL
+    w > 0 (down to 1e-300 and up to 1e300), giving S(w) = ((1 + w) η) /
+    (λ_max (1 + w η))."""
+    nodes, wt = _nw(s)
+    w_arr = np.asarray(w, float)
+    if not (np.all(np.isfinite(nodes)) and np.all(np.isfinite(wt)) and np.all(np.isfinite(w_arr))):
+        raise NonFiniteInput("s_transform: nodes, weights and w must be finite")
+    if nodes.size == 0 or wt.size != nodes.size or np.any(wt < 0.0):
+        raise DomainError("s_transform: spectrum must have non-negative weights of matching non-zero length")
+    wsum = float(wt.sum())
+    if not (wsum > 0.0):
+        raise DomainError("s_transform: spectrum total weight must be strictly positive")
+    pos_w = wt > 0.0
+    nodes = nodes[pos_w]
+    wt = wt[pos_w] / float(wt[pos_w].sum())
+    if float(nodes.min()) < 0.0:
+        raise DomainError("s_transform requires a non-negative spectrum (found negative atom)")
+    lam_max = float(nodes.max())
+    if not (lam_max > 0.0):
+        raise DomainError("s_transform requires a strictly positive first moment (sole atom at 0 is invalid)")
+    x = nodes / lam_max                                         # x_i in [0, 1], max(x) == 1
+    m1_x = float(np.sum(wt * x))
+    if not (m1_x > 0.0):
+        raise DomainError("s_transform requires a strictly positive first moment (m_1 > 0)")
+    wq = np.atleast_1d(w_arr).ravel()
+    if np.any(wq <= 0.0):
+        raise DomainError("s_transform: target out of achievable range (w must be > 0)")
+
+    one_minus_x = np.maximum(1.0 - x, 0.0)                      # exact 0 at top atom(s) x == 1
+    p_max = float(wt[one_minus_x == 0.0].sum())
+    wt_x = wt * x
+    if np.ndim(w) == 0:
+        w0 = float(wq[0])
+        b_1d = w0 * one_minus_x
+        lo0 = (1.0 / m1_x) * (1.0 - 1e-12)
+        hi0 = (1.0 / max(p_max, 1e-300)) * (1.0 + 1e-12)
+        f_1d = lambda e: float(np.dot(wt_x, 1.0 / (1.0 + e * b_1d))) * e
+        if f_1d(lo0) > 1.0:
+            for _ in range(64):
+                if f_1d(lo0) <= 1.0:
+                    break
+                lo0 *= 0.5
+        if f_1d(hi0) < 1.0:
+            for _ in range(64):
+                if f_1d(hi0) >= 1.0:
+                    break
+                hi0 *= 2.0
+        eta0 = min(max(1.0 / m1_x, lo0), hi0)
+        conv0 = False
+        for _ in range(16):
+            inv_d = 1.0 / (1.0 + eta0 * b_1d)
+            fv0 = float(np.dot(wt_x, inv_d)) * eta0
+            res0 = fv0 - 1.0
+            if res0 < 0.0 and eta0 > lo0:
+                lo0 = eta0
+            elif res0 > 0.0 and eta0 < hi0:
+                hi0 = eta0
+            if abs(res0) <= 1e-14:
+                conv0 = True
+                break
+            fp0 = float(np.dot(wt_x, inv_d * inv_d))
+            cand0 = (eta0 - res0 / fp0) if fp0 > 0.0 else 0.5 * (lo0 + hi0)
+            eta0 = cand0 if (lo0 < cand0 < hi0) else 0.5 * (lo0 + hi0)
+        if not conv0:
+            if f_1d(lo0) > 1.0 or f_1d(hi0) < 1.0:
+                raise DomainError("s_transform: target out of achievable range")
+            for _ in range(54):
+                mid0 = 0.5 * (lo0 + hi0)
+                if f_1d(mid0) < 1.0:
+                    lo0 = mid0
+                else:
+                    hi0 = mid0
+            eta0 = 0.5 * (lo0 + hi0)
+        if abs(f_1d(eta0) - 1.0) > tol:
+            raise DomainError("s_transform: target out of achievable range")
+        w_eta0 = w0 * eta0
+        ratio0 = ((1.0 + 1.0 / w0) / (1.0 + 1.0 / w_eta0)) if w_eta0 > 1e150 else (((1.0 + w0) * eta0) / (1.0 + w_eta0))
+        return float(ratio0 / lam_max)
+
+    bw_omx = wq[:, None] * one_minus_x[None, :]                 # (Q, M) >= 0
+
+    def F_and_Fp(eta):
+        inv_den = 1.0 / (1.0 + eta[:, None] * bw_omx)
+        f_val = (inv_den @ wt_x) * eta
+        fp_val = (inv_den * inv_den) @ wt_x
+        return f_val, fp_val
+
+    def F(eta):
+        return ((1.0 / (1.0 + eta[:, None] * bw_omx)) @ wt_x) * eta
+
+    lo = np.full(len(wq), (1.0 / m1_x) * (1.0 - 1e-12))
+    hi = np.full(len(wq), (1.0 / max(p_max, 1e-300)) * (1.0 + 1e-12))
+    if np.any(F(lo) > 1.0):
+        for _ in range(64):
+            low_mask = F(lo) > 1.0
+            if not np.any(low_mask):
+                break
+            lo = np.where(low_mask, 0.5 * lo, lo)
+    if np.any(F(hi) < 1.0):
+        for _ in range(64):
+            high_mask = F(hi) < 1.0
+            if not np.any(high_mask):
+                break
+            hi = np.where(high_mask, 2.0 * hi, hi)
+    # Safeguarded Newton-Raphson on strictly increasing, strictly concave F(eta) = 1:
+    # starting from lo (F(lo) <= 1), Newton converges monotonically in 4-6 iterations.
+    eta = np.clip(np.full(len(wq), 1.0 / m1_x), lo, hi)
+    converged_nr = False
+    for _ in range(16):
+        fv, fpv = F_and_Fp(eta)
+        res = fv - 1.0
+        lo = np.where(res < 0.0, np.maximum(lo, eta), lo)
+        hi = np.where(res > 0.0, np.minimum(hi, eta), hi)
+        if np.all(np.abs(res) <= 1e-14):
+            converged_nr = True
+            break
+        step_nr = np.where(fpv > 0.0, eta - res / np.where(fpv > 0.0, fpv, 1.0), 0.5 * (lo + hi))
+        inside = (step_nr > lo) & (step_nr < hi)
+        eta = np.where(inside, step_nr, 0.5 * (lo + hi))
+    if not converged_nr:
+        if np.any(F(lo) > 1.0) or np.any(F(hi) < 1.0):
+            raise DomainError("s_transform: target out of achievable range")
+        for _ in range(54):
+            mid = 0.5 * (lo + hi)
+            low = F(mid) < 1.0
+            lo = np.where(low, mid, lo)
+            hi = np.where(low, hi, mid)
+        eta = 0.5 * (lo + hi)
+    if np.any(np.abs(F(eta) - 1.0) > tol):
         raise DomainError("s_transform: target out of achievable range")
-    out = (1 + wq) / wq * mid
-    return float(out[0]) if np.isscalar(w) else out
+    # ((1 + w) * eta) / (1 + w * eta) evaluated without overflow when w * eta >> 1:
+    w_eta = wq * eta
+    big = w_eta > 1e150
+    ratio = np.where(big, (1.0 + 1.0 / np.where(big, wq, 1.0)) / (1.0 + 1.0 / np.where(big, w_eta, 1.0)),
+                     ((1.0 + wq) * eta) / (1.0 + w_eta))
+    out = ratio / lam_max
+    return float(out[0]) if np.ndim(w) == 0 else out.reshape(w_arr.shape)
 
 
 def r_inverse(s: Spectrum, value: ArrayLike, w_max: float = 1.0,

@@ -338,6 +338,10 @@ def run_ravine(func, x0, *, memory_rank, alpha, step_rule, stagnation_tol, max_i
     x = np.array(x0, dtype=float, copy=True)
     d = x.shape[0]
     budget = budget or _Budget(max_iter, max_calls)
+    metric = SpectralAmbientMetric(d, memory_rank, alpha)
+    if not budget.calls_left():
+        return dict(x_best=x, f_best=math.inf, stop_reason="max_calls", stalled=False,
+                    zero_at_best=False, budget=budget, h_scale=h0 or 1.0, metric=metric, rule=step_rule)
     f, g, _ = _call(func, x, d)
     budget.calls += 1
     if not math.isfinite(f) or not np.all(np.isfinite(g)):
@@ -348,7 +352,6 @@ def run_ravine(func, x0, *, memory_rank, alpha, step_rule, stagnation_tol, max_i
                  f_lower=lower_bound_of(func))
     window = max(20, 2 * int(memory_rank))
     block = 25
-    metric = SpectralAmbientMetric(d, memory_rank, alpha)
     rule = step_rule
     restart_left = step_rule == "ralgb5"
     h = h0
@@ -356,6 +359,12 @@ def run_ravine(func, x0, *, memory_rank, alpha, step_rule, stagnation_tol, max_i
         x, f, g, h, reason = _phase(func, d, x, f, g, h, metric, rule, budget, state, stagnation_tol,
                                     window, block, restart_left)
         if reason != "restart":
+            break
+        if not budget.calls_left():
+            reason = "max_calls"
+            break
+        if not budget.iters_left():
+            reason = "max_iter"
             break
         # one automatic restart of the step control: 'cos' rule from the best point so far.
         # The learned metric and the current step are kept (a fresh metric would have to
