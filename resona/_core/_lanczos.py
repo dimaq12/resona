@@ -194,17 +194,17 @@ def _lanczos_core(matvec, q, k, cplx, *, return_residual: bool = False,
                 al[j] = float(q @ w)
             w = w - al[j] * q
             if dgks:
-                s0 = float(np.vdot(w, w).real) if cplx else float(w.dot(w))
+                s0 = float(np.vdot(w, w).real) if cplx else float(w @ w)
                 nb0 = math.sqrt(s0) if 1e-290 < s0 < 1e290 else _safe_host_norm(w)
             else:
                 nb0 = 0.0
             Vj = V[:, :j + 1]
             w -= Vj @ ((Vj.conj().T if cplx else Vj.T) @ w)
-            sb = float(np.vdot(w, w).real) if cplx else float(w.dot(w))
+            sb = float(np.vdot(w, w).real) if cplx else float(w @ w)
             b = math.sqrt(sb) if 1e-290 < sb < 1e290 else _safe_host_norm(w)
             if dgks and b <= 0.5 * nb0 and b > 0.0:
                 w -= Vj @ ((Vj.conj().T if cplx else Vj.T) @ w)
-                sb = float(np.vdot(w, w).real) if cplx else float(w.dot(w))
+                sb = float(np.vdot(w, w).real) if cplx else float(w @ w)
                 b = math.sqrt(sb) if 1e-290 < sb < 1e290 else _safe_host_norm(w)
             smax = max(smax, abs(al[j]) + b)
             if _breakdown(b, smax, breakdown_tol):
