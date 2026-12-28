@@ -38,8 +38,8 @@ def test_rayleigh_polish_symmetric_dense_matrixfree_agree():
     # both must converge onto a genuine eigenvalue
     assert np.min(np.abs(evals - lam_dense)) < 1e-8
     assert np.min(np.abs(evals - lam_mf)) < 1e-7
-    # symmetric matrix-free path must reproduce its legacy default
-    assert lam_mf == rayleigh_polish(lambda x: A @ x, seed, N=40, iters=8)
+    # symmetric matrix-free path must reproduce its legacy default (within 1-2 ULPs of BLAS alignment)
+    assert lam_mf == pytest.approx(rayleigh_polish(lambda x: A @ x, seed, N=40, iters=8), rel=1e-13, abs=1e-13)
 
 
 def test_rayleigh_polish_nonsymmetric_lands_near_true_eigenvalue():
