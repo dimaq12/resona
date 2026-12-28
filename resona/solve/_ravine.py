@@ -35,22 +35,16 @@ _TINY = float(np.finfo(float).tiny)
 
 
 def _safe_norm(v) -> float:
-    if isinstance(v, np.ndarray) and v.ndim == 1 and v.dtype == np.float64:
-        s2 = float(v.dot(v))
-        if 1e-280 < s2 < 1e280:
-            return math.sqrt(s2)
+    n = float(np.linalg.norm(v))
+    if 1e-140 < n < 1e140:
+        return n
     v = np.asarray(v, dtype=float)
     if v.size == 0:
         return 0.0
-    if v.ndim == 1:
-        s2 = float(v.dot(v))
-        if 1e-280 < s2 < 1e280:
-            return math.sqrt(s2)
     m = float(np.max(np.abs(v)))
     if m == 0.0 or not math.isfinite(m):
         return m
-    u = v / m
-    return m * math.sqrt(float(u.ravel().dot(u.ravel())))
+    return m * float(np.linalg.norm(v / m))
 
 
 class SpectralAmbientMetric:
@@ -158,7 +152,8 @@ def shiryaev_roberts_alarm(F, A=1000.0, rho=0.1, floor=1e-12):
     Ft = F[-1]
     if abs(Ft) <= floor * abs(F[0]):
         return False
-    tau = max(4.0 * _EPS * max(abs(F[0]), abs(Ft)), _TINY * _EPS)
+    fscale = max(abs(F[0]), abs(Ft))
+    tau = (4.0 * _EPS * fscale + 1e-300) if fscale > 1e-250 else max(4.0 * _EPS * fscale, _TINY * _EPS)
     r = np.maximum(F - Ft, 0.0) + tau
     x = np.clip(np.diff(np.log(r)), -50.0, 50.0)
     h = int(max(3, min(10, n // 5)))
@@ -261,8 +256,7 @@ def _phase(func, d, x, f, g, h, metric, rule, budget, state, stag_tol, window, b
     ngt = _safe_norm(gt)
     if ngt == 0.0:
         return x, f, g, h, "zero_subgradient"
-    gt_u = gt / ngt
-    dx = metric.Bv(gt_u)
+    dx = (metric.Bv(gt) / ngt) if (1e-140 < ngt < 1e140) else metric.Bv(gt / ngt)
     hist = [state["f_best"]]           # f_best per iteration (stagnation window)
     blocks = [state["f_best"]]         # f_best per `block` oracle calls (SR series)
     next_block = budget.calls + block
@@ -286,10 +280,10 @@ def _phase(func, d, x, f, g, h, metric, rule, budget, state, stag_tol, window, b
                 if not math.isfinite(f1):
                     raise NonFiniteInput("nonsmooth_ravine: func returned a non-finite value")
                 record(f1, x)
-                dir_dot = float(g1.dot(dx))
+                dir_dot = float(g1 @ dx)
                 if dir_dot == 0.0 or not math.isfinite(dir_dot):
                     ng1 = _safe_norm(g1)
-                    dir_dot = float((g1 / ng1).dot(dx)) if ng1 > 0.0 else 0.0
+                    dir_dot = float((g1 / ng1) @ dx) if ng1 > 0.0 else 0.0
                 if dir_dot <= 0.0 or not budget.calls_left() or ls >= max_ls:
                     break
             if ls == 1:
@@ -306,7 +300,10 @@ def _phase(func, d, x, f, g, h, metric, rule, budget, state, stag_tol, window, b
             record(f1, x)
             gt1 = metric.BT(g1)
             ngt1_c = _safe_norm(gt1)
-            cs = float((gt1 / ngt1_c) @ gt_u) if (ngt1_c > 0.0 and ngt > 0.0) else 0.0
+            if 1e-140 < ngt < 1e140 and 1e-140 < ngt1_c < 1e140:
+                cs = float(gt1 @ gt) / max(ngt1_c * ngt, 1e-300)
+            else:
+                cs = float((gt1 / ngt1_c) @ (gt / ngt)) if (ngt1_c > 0.0 and ngt > 0.0) else 0.0
             if cs > cos_hi:
                 h *= q_up
             elif cs <= 0.0:
@@ -325,8 +322,7 @@ def _phase(func, d, x, f, g, h, metric, rule, budget, state, stag_tol, window, b
             # nonconvex f (a saddle or a maximum), not the answer
             state["zero_at_best"] = not (f > state["f_best"])
             return x, f, g, h, "zero_subgradient"
-        gt_u = gt / ngt
-        dx = metric.Bv(gt_u)
+        dx = (metric.Bv(gt) / ngt) if (1e-140 < ngt < 1e140) else metric.Bv(gt / ngt)
         # step collapsed below the resolution of x: a fixed point to working precision
         if step <= _EPS * max(_safe_norm(x), 1e-300):
             return x, f, g, h, "ftol"
