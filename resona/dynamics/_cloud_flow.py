@@ -39,7 +39,13 @@ not an error.
 """
 from __future__ import annotations
 
+import math
+from typing import Any, Optional
+
 import numpy as np
+
+from .._core._funm import _solve_sylvester_tri, _swap_schur_1x1, complex_schur_hessenberg
+from .._core.errors import InvalidArgument, NonFiniteInput, ShapeError
 
 __all__ = [
     "biorthogonal_eigs",
@@ -147,7 +153,7 @@ def biorthogonal_eigs(A0, Bs, targets, k=None, matrix_free: bool = False,
     m = len(targets)
     if k is None:
         k = np.zeros(len(Bs))
-    k = np.asarray(k, float)
+    k = np.asarray(k, complex if np.iscomplexobj(k) else float)
 
     # ARPACK shift-invert needs 1 ≤ nev ≤ N−1 (here nev ≥ 1 only if N ≥ 3); at
     # N < 3 it cannot run, so fall back to the exact dense path (no information
@@ -329,64 +335,568 @@ def phase_rigidity(A0, Bs, targets, k=None, matrix_free: bool = False,
     return info
 
 
-def exceptional_point(A0, Bs, bracket, target_pair, n_scan: int = 201,
-                      refine: bool = True, matrix_free: bool = False) -> dict:
-    """Locate an EXCEPTIONAL POINT along a ONE-parameter scan, matrix-free in
-    the read: scan k over `bracket`, track the two coalescing eigenvalues, and
-    find where the phase rigidity |u^* v| is minimal (eigenvectors coalesce).
+def _complex_schur_full(A: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Full unitary complex Schur decomposition ``A = Z @ T @ Z.conj().T`` (pure NumPy)."""
+    H = np.array(A, dtype=np.complex128, copy=True)
+    n = H.shape[0]
+    if n <= 1:
+        return H, np.eye(n, dtype=np.complex128)
+    Q = np.eye(n, dtype=np.complex128)
+    for j in range(n - 2):
+        x = H[j + 1:, j]
+        alpha = float(np.linalg.norm(x))
+        if alpha == 0.0:
+            continue
+        ph = x[0] / abs(x[0]) if x[0] != 0 else (1.0 + 0.0j)
+        v = x.copy()
+        v[0] += ph * alpha
+        nv = float(np.linalg.norm(v))
+        if nv == 0.0:
+            continue
+        v /= nv
+        H[j + 1:, j:] -= 2.0 * np.outer(v, v.conj() @ H[j + 1:, j:])
+        H[:, j + 1:] -= 2.0 * np.outer(H[:, j + 1:] @ v, v.conj())
+        Q[:, j + 1:] -= 2.0 * np.outer(Q[:, j + 1:] @ v, v.conj())
+        H[j + 2:, j] = 0.0
+    T, U_hess = complex_schur_hessenberg(H)
+    Z = Q @ U_hess
+    return T, Z
 
-    A0, Bs       : the family; the scan moves the FIRST parameter (Bs[0]).
-    bracket      : (k_lo, k_hi) scan range for k_0.
-    target_pair  : the two complex eigenvalues (at k_lo) that coalesce at the EP.
-    n_scan       : number of scan points.
-    refine       : golden-section refine the rigidity minimum.
-    matrix_free  : passed to `biorthogonal_eigs` (sparse shift-invert Arnoldi).
 
-    Returns dict:
-        k_ep      the parameter value of minimum rigidity (the EP locus)
-        rig_min   the minimum |u^* v| reached (→ 0 at a true EP)
-        gap_min   the minimum |λ_1 − λ_2| reached (→ 0 at a true EP)
-        k_scan, rig_scan, gap_scan   the full scan curves
+def _order_schur_nearest(T: np.ndarray, Z: np.ndarray, center: complex, q: int) -> None:
+    """Reorder the ``q`` Schur diagonal entries of ``T`` closest to ``center`` into ``T[:q, :q]`` in-place."""
+    n = T.shape[0]
+    diag = np.diag(T)
+    chosen = set(np.argsort(np.abs(diag - center))[:q].tolist())
+    in_cluster = [i in chosen for i in range(n)]
+    pos = 0
+    for k in range(n):
+        if in_cluster[k]:
+            for s in range(k - 1, pos - 1, -1):
+                _swap_schur_1x1(T, Z, s)
+                in_cluster[s], in_cluster[s + 1] = in_cluster[s + 1], in_cluster[s]
+            pos += 1
+
+
+def _riesz_projector_schur(A: np.ndarray, center: complex, q: int):
+    """Exact O(N^3) Riesz projector ``P = U_q @ Vh_q`` and orthonormal Schur basis ``U_q`` for ``q`` modes."""
+    T, Z = _complex_schur_full(A)
+    n = T.shape[0]
+    _order_schur_nearest(T, Z, center, q)
+    T11 = T[:q, :q].copy()
+    U_q = Z[:, :q].copy()
+    if q == n:
+        Vh_q = U_q.conj().T
+        sep = float("inf")
+    else:
+        T22 = T[q:, q:]
+        T12 = T[:q, q:]
+        d1 = np.diag(T11)
+        d2 = np.diag(T22)
+        sep = float(np.min(np.abs(d1[:, None] - d2[None, :])))
+        anorm = max(float(np.linalg.norm(A, "fro")), 1.0)
+        if sep <= 1e-13 * anorm:
+            return None
+        # T11 @ Y - Y @ T22 = T12 => P_schur = [[I_q, +Y], [0, 0]] commutes with T and satisfies P^2 = P!
+        Y = _solve_sylvester_tri(T11, T22, T12)
+        Vh_q = U_q.conj().T + Y @ Z[:, q:].conj().T
+    P = U_q @ Vh_q
+    return P, U_q, Vh_q, T11, sep
+
+
+def _schur_cluster_invariants(
+    A: np.ndarray,
+    Bs_dense: Optional[list[np.ndarray]],
+    q: int,
+    center: complex,
+):
+    """Holomorphic Riesz-Schur cluster invariants ``(lam_bar, tau_2..tau_q)`` and analytic Jacobian ``J_tau``."""
+    res = _riesz_projector_schur(A, center, q)
+    if res is None:
+        return None
+    P, U_q, Vh_q, T11, sep = res
+    lam_bar = complex(np.trace(T11) / q)
+    Iq = np.eye(q, dtype=np.complex128)
+    N_q = T11 - lam_bar * Iq
+    N_pows = [Iq]
+    for _ in range(1, q + 1):
+        N_pows.append(N_pows[-1] @ N_q)
+    tau_vec = np.array([np.trace(N_pows[m]) for m in range(2, q + 1)], dtype=np.complex128)
+
+    if Bs_dense is None:
+        return lam_bar, tau_vec, None, None, U_q, Vh_q, N_q, T11, P, sep
+
+    M = len(Bs_dense)
+    d_lambar = np.zeros(M, dtype=np.complex128)
+    J_tau = np.zeros((q - 1, M), dtype=np.complex128)
+    for j in range(M):
+        B_tilde = Vh_q @ (Bs_dense[j] @ U_q)
+        dl_j = complex(np.trace(B_tilde) / q)
+        d_lambar[j] = dl_j
+        for idx_m, m in enumerate(range(2, q + 1)):
+            tau_prev = 0.0j if m == 2 else tau_vec[idx_m - 1]
+            J_tau[idx_m, j] = m * np.trace(N_pows[m - 1] @ B_tilde) - m * tau_prev * dl_j
+
+    return lam_bar, tau_vec, d_lambar, J_tau, U_q, Vh_q, N_q, T11, P, sep
+
+
+def _tightest_q_cluster(eigs: np.ndarray, q: int) -> np.ndarray:
+    """Return the ``q`` eigenvalues in ``eigs`` with smallest cluster diameter."""
+    eigs = np.asarray(eigs, dtype=np.complex128)
+    best_cluster = eigs[:q]
+    best_diam = float("inf")
+    for i in range(len(eigs)):
+        near = eigs[np.argsort(np.abs(eigs - eigs[i]))[:q]]
+        diam = float(np.max(np.abs(near[:, None] - near[None, :])))
+        if diam < best_diam:
+            best_diam = diam
+            best_cluster = near
+    return best_cluster
+
+
+def _cluster_diameter(vals: np.ndarray) -> float:
+    vals = np.asarray(vals, dtype=np.complex128)
+    if vals.size < 2:
+        return 0.0
+    if vals.size == 2:
+        return float(np.abs(vals[0] - vals[1]))
+    return float(np.max(np.abs(vals[:, None] - vals[None, :])))
+
+
+def _classify_schur_collision(tau_vec: np.ndarray, N_q: np.ndarray, A_norm: float, q: int) -> tuple[str, bool]:
+    """Classify a converged Schur cluster into ``EP_{q}``, ``DP``, ``mixed_EP``, or ``near_EP``."""
+    scale = max(float(A_norm), 1.0)
+    coalesced = all(
+        abs(tau_vec[m - 2]) <= 1e-7 * (scale ** m)
+        for m in range(2, q + 1)
+    )
+    if not coalesced:
+        return "near_EP", False
+    sv = np.linalg.svd(N_q, compute_uv=False)
+    rank_N = int(np.sum(sv > 1e-7 * scale))
+    if rank_N == 0:
+        return "DP", True
+    if rank_N == q - 1:
+        return f"EP_{q}", True
+    return "mixed_EP", True
+
+
+def _polish_ep_schur(
+    A0_d: np.ndarray,
+    Bs_d: list[np.ndarray],
+    k_init: np.ndarray,
+    q: int,
+    center_init: complex,
+    *,
+    real_params: bool,
+    active_cols: list[int],
+    max_steps: int = 12,
+    bounds_1d: Optional[tuple[float, float]] = None,
+):
+    """Damped holomorphic Gauss-Newton / Newton solver on Riesz-Schur trace invariants ``tau_2..tau_q = 0``."""
+    n = A0_d.shape[0]
+    k_cur = np.array(k_init, dtype=np.complex128, copy=True)
+    center_cur = complex(center_init)
+
+    def _assemble_dense(kv: np.ndarray) -> np.ndarray:
+        out = A0_d.copy()
+        for j, Bj in enumerate(Bs_d):
+            if kv[j] != 0:
+                out = out + kv[j] * Bj
+        return out
+
+    def _scaled_weights(A_mat: np.ndarray) -> tuple[np.ndarray, float]:
+        anorm = max(float(np.linalg.norm(A_mat, "fro")), 1.0)
+        s_unit = max(anorm / math.sqrt(n), 1.0)
+        w = np.array([1.0 / (m * (s_unit ** m)) for m in range(2, q + 1)], dtype=float)
+        return w, anorm
+
+    A_cur = _assemble_dense(k_cur)
+    inv_cur = _schur_cluster_invariants(A_cur, Bs_d, q, center_cur)
+    if inv_cur is None:
+        return None
+
+    prev_dk: Optional[np.ndarray] = None
+    for _ in range(max_steps):
+        lam_bar, tau_vec, d_lambar, J_tau, U_q, Vh_q, N_q, T11, P, sep = inv_cur
+        w_row, anorm = _scaled_weights(A_cur)
+        r_scaled = w_row * tau_vec
+        res_norm = float(np.linalg.norm(r_scaled))
+        if res_norm <= 1e-15:
+            break
+
+        J_act = J_tau[:, active_cols]
+        if real_params:
+            Jr = np.vstack([(w_row[:, None] * J_act).real, (w_row[:, None] * J_act).imag])
+            rr = np.concatenate([r_scaled.real, r_scaled.imag])
+            U_s, sv, Vt_s = np.linalg.svd(Jr, full_matrices=False)
+            if sv.size == 0 or sv[0] <= 1e-15:
+                break
+            keep = sv > 1e-12 * sv[0]
+            dk_act = -(Vt_s[keep].T @ ((U_s[:, keep].T @ rr) / sv[keep])).astype(np.complex128)
+        else:
+            Jc = w_row[:, None] * J_act
+            U_s, sv, Vh_s = np.linalg.svd(Jc, full_matrices=False)
+            if sv.size == 0 or sv[0] <= 1e-15:
+                break
+            keep = sv > 1e-12 * sv[0]
+            dk_act = -(Vh_s[keep].conj().T @ ((U_s[:, keep].conj().T @ r_scaled) / sv[keep]))
+
+        if float(np.linalg.norm(dk_act)) <= 1e-15 * max(1.0, float(np.linalg.norm(k_cur))):
+            break
+
+        # Detect double-root geometric halving at a DP_2 (tau_2 ~ c*(k - k_dp)^2 => dk_new / dk_prev ~ 0.5)
+        alphas = [1.0, 0.5, 0.25, 0.125, 0.0625]
+        if (
+            prev_dk is not None
+            and len(active_cols) == 1
+            and abs(prev_dk[0]) > 1e-14
+            and abs(dk_act[0] / prev_dk[0] - 0.5) < 0.05
+        ):
+            alphas = [2.0] + alphas
+
+        accepted = False
+        for alpha in alphas:
+            step_vec = alpha * dk_act
+            k_trial = k_cur.copy()
+            k_trial[active_cols] += step_vec
+            if real_params:
+                k_trial = k_trial.real.astype(np.complex128)
+            if bounds_1d is not None:
+                b_lo, b_hi = bounds_1d
+                b_span = max(b_hi - b_lo, 1e-12)
+                if not (b_lo - 0.5 * b_span <= k_trial[0].real <= b_hi + 0.5 * b_span):
+                    continue
+            center_trial = lam_bar + complex(d_lambar[active_cols] @ step_vec)
+            A_trial = _assemble_dense(k_trial)
+            inv_trial = _schur_cluster_invariants(A_trial, Bs_d, q, center_trial)
+            if inv_trial is None:
+                continue
+            w_trial, _ = _scaled_weights(A_trial)
+            res_trial = float(np.linalg.norm(w_trial * inv_trial[1]))
+            if res_trial < res_norm * (1.0 - 1e-4 * min(alpha, 1.0)) or res_trial <= 1e-15:
+                prev_dk = step_vec if alpha == 1.0 else None
+                k_cur = k_trial
+                A_cur = A_trial
+                center_cur = inv_trial[0]
+                inv_cur = inv_trial
+                accepted = True
+                break
+
+        if not accepted:
+            break
+
+    lam_bar, tau_vec, d_lambar, J_tau, U_q, Vh_q, N_q, T11, P, sep = inv_cur
+    anorm = max(float(np.linalg.norm(A_cur, "fro")), 1.0)
+    collision_kind, coalesced = _classify_schur_collision(tau_vec, N_q, anorm, q)
+    schur_cond = float(np.linalg.cond(U_q))
+    tau_norm = float(np.linalg.norm(tau_vec))
+    nilpotent_norm = float(np.linalg.norm(N_q, "fro"))
+    return {
+        "k_vec": k_cur,
+        "lam_bar": lam_bar,
+        "tau_vec": tau_vec,
+        "U_q": U_q,
+        "N_q": N_q,
+        "T11": T11,
+        "P": P,
+        "schur_cond": schur_cond,
+        "tau_norm": tau_norm,
+        "nilpotent_norm": nilpotent_norm,
+        "collision_kind": collision_kind,
+        "coalesced": coalesced,
+    }
+
+
+def exceptional_point(A0, Bs, bracket=None, target_pair=None, n_scan: int = 201,
+                      refine: bool = True, matrix_free: bool = False, *,
+                      order: Optional[int] = None, k0=None, engine: str = "auto") -> Any:
+    """Locate and polish an Exceptional Point ``EP_q`` (or classify a diagonalizable ``DP``).
+
+    Supports three modes while preserving 100% backward compatibility with 1D scans:
+    1. ``engine="exact"`` (1-parameter pencil ``len(Bs) == 1``): delegates to
+       ``dynamics.exceptional_points_exact(A0, Bs[0])`` for a zero-bit-loss algebraic EP/DP atlas.
+    2. 1D scan + holomorphic Riesz-Schur ``kappa = 1`` polishing (``bracket=(k_lo, k_hi)``):
+       scans ``k_0`` across ``bracket``, tracks the coalescing eigenvalues, and under
+       ``refine=True`` polishes the collision via single-valued Riesz-Schur trace invariants
+       ``tau_m(k) = Tr(((A(k) - lam_bar I) P(k))^m) = 0`` (falling back to matrix-free golden
+       section when ``matrix_free=True`` or ``N > 256`` or at avoided crossings).
+    3. Multi-parameter ``M >= 1`` direct Riesz-Schur Newton solve (``bracket=None, k0=...``):
+       converges quadratically onto higher-order ``EP_q`` (e.g. ``order=3`` ``EP_3``) with
+       orthonormal Schur subspace condition number ``schur_cond == 1.0``.
     """
-    klo, khi = bracket
-    M = len(Bs)
+    if not isinstance(engine, str) or engine not in ("auto", "schur", "golden", "exact"):
+        raise InvalidArgument(
+            f"exceptional_point: engine must be one of 'auto', 'schur', 'golden', 'exact', got {engine!r}"
+        )
 
-    def _rig_and_gap(k0, pair):
-        # match against `pair` — the LOCALLY-continued eigenvalues, not the
-        # original target_pair (which has drifted far from the EP).
-        k = np.zeros(M)
-        k[0] = k0
-        info = biorthogonal_eigs(A0, Bs, pair, k=k, matrix_free=matrix_free)
-        return float(np.min(np.abs(info["denom"]))), \
-            float(np.abs(info["vals"][0] - info["vals"][1])), info["vals"]
+    if not isinstance(Bs, (list, tuple)) or len(Bs) == 0:
+        raise InvalidArgument("exceptional_point requires a non-empty list/tuple Bs of perturbation matrices")
+
+    if engine == "exact":
+        if len(Bs) != 1:
+            raise InvalidArgument(
+                f"exceptional_point(engine='exact') requires a 1-parameter pencil len(Bs) == 1, got {len(Bs)}"
+            )
+        from ._ep_exact import exceptional_points_exact
+        return exceptional_points_exact(A0, Bs[0])
+
+    if bracket is None and k0 is None:
+        raise InvalidArgument(
+            "exceptional_point requires bracket=(k_lo, k_hi), k0=..., or engine='exact'"
+        )
+
+    if order is not None:
+        if isinstance(order, (bool, np.bool_)) or not isinstance(order, (int, np.integer)) or int(order) < 2:
+            raise InvalidArgument(f"exceptional_point: order must be an integer >= 2, got {order!r}")
+        q = int(order)
+    elif target_pair is not None:
+        tp_init = np.atleast_1d(np.asarray(target_pair, complex))
+        if tp_init.size < 2:
+            raise InvalidArgument(
+                "exceptional_point: target_pair must contain at least 2 eigenvalues when order is None"
+            )
+        q = int(tp_init.size)
+    else:
+        q = 2
+
+    if not hasattr(A0, "shape") or len(A0.shape) != 2 or A0.shape[0] != A0.shape[1]:
+        raise ShapeError("exceptional_point: A0 must be a 2D square matrix")
+    N = int(A0.shape[0])
+    if q > N:
+        raise InvalidArgument(f"exceptional_point: cluster order q={q} exceeds matrix dimension N={N}")
+
+    M = len(Bs)
+    if engine == "schur" and matrix_free:
+        raise InvalidArgument("exceptional_point: engine='schur' requires matrix_free=False")
+
+    use_schur_dense = (engine in ("auto", "schur")) and (not matrix_free) and (N <= 256 or engine == "schur")
+
+    # ── Mode A: Direct multi-parameter Riesz-Schur Newton from k0 (no 1D bracket scan) ──
+    if bracket is None:
+        if matrix_free or engine == "golden":
+            raise InvalidArgument(
+                "exceptional_point without bracket requires dense Schur engine (matrix_free=False, engine!='golden')"
+            )
+        k0_arr = np.atleast_1d(np.asarray(k0))
+        if k0_arr.ndim != 1 or k0_arr.size != M:
+            raise ShapeError(f"exceptional_point: k0 must have shape ({M},), got {k0_arr.shape}")
+        if not np.all(np.isfinite(k0_arr)):
+            raise NonFiniteInput("exceptional_point: k0 contains non-finite values")
+
+        A0_d = A0.toarray().astype(np.complex128) if hasattr(A0, "toarray") else np.array(A0, dtype=np.complex128)
+        Bs_d = [
+            B.toarray().astype(np.complex128) if hasattr(B, "toarray") else np.array(B, dtype=np.complex128)
+            for B in Bs
+        ]
+        if not np.all(np.isfinite(A0_d)) or any(not np.all(np.isfinite(Bd)) for Bd in Bs_d):
+            raise NonFiniteInput("exceptional_point: A0 or Bs contains non-finite values")
+
+        A_init = _build(A0_d, Bs_d, k0_arr)
+        if target_pair is not None:
+            tp_arr = np.atleast_1d(np.asarray(target_pair, complex))
+            center_init = complex(np.mean(tp_arr))
+        else:
+            T0, _ = _complex_schur_full(A_init)
+            center_init = complex(np.mean(_tightest_q_cluster(np.diag(T0), q)))
+
+        if np.iscomplexobj(k0_arr):
+            real_params = False
+        else:
+            complex_family = bool(
+                np.any(A0_d.imag != 0) or any(np.any(Bd.imag != 0) for Bd in Bs_d)
+            )
+            real_params = (not complex_family) or (M >= 2 * (q - 1))
+
+        schur_out = _polish_ep_schur(
+            A0_d,
+            Bs_d,
+            k0_arr,
+            q,
+            center_init,
+            real_params=real_params,
+            active_cols=list(range(M)),
+            max_steps=12 if refine else 0,
+        )
+        if (
+            schur_out is not None
+            and not schur_out["coalesced"]
+            and refine
+            and real_params
+            and engine == "schur"
+        ):
+            # Allow complex parameter promotion when engine='schur' explicitly requested
+            alt = _polish_ep_schur(
+                A0_d,
+                Bs_d,
+                k0_arr,
+                q,
+                center_init,
+                real_params=False,
+                active_cols=list(range(M)),
+                max_steps=12,
+            )
+            if alt is not None and alt["coalesced"]:
+                schur_out = alt
+                real_params = False
+
+        if schur_out is None:
+            k_final = k0_arr.astype(float if real_params else np.complex128)
+            info_f = biorthogonal_eigs(A0_d, Bs_d, np.full(q, center_init, dtype=complex), k=k_final)
+            rig_f = float(np.min(np.abs(info_f["denom"])))
+            gap_f = _cluster_diameter(info_f["vals"])
+            k0_out = float(np.real(k_final[0])) if abs(np.imag(k_final[0])) < 1e-11 else complex(k_final[0])
+            return dict(
+                k_ep=k0_out,
+                k_vec=k_final,
+                rig_min=rig_f,
+                gap_min=gap_f,
+                k_scan=np.empty(0, dtype=float),
+                rig_scan=np.empty(0, dtype=float),
+                gap_scan=np.empty(0, dtype=float),
+                lambda_ep=complex(np.mean(info_f["vals"])),
+                order=int(q),
+                kind="near_EP",
+                collision_kind="near_EP",
+                schur_cond=float("nan"),
+                tau_norm=float("nan"),
+                nilpotent_norm=float("nan"),
+            )
+
+        k_vec_c = schur_out["k_vec"]
+        if not np.iscomplexobj(k0_arr) and float(np.max(np.abs(k_vec_c.imag))) < 1e-11:
+            k_vec_out: np.ndarray = k_vec_c.real.astype(float)
+        else:
+            k_vec_out = k_vec_c.copy()
+        k_ep_scalar: float | complex = (
+            float(np.real(k_vec_out[0]))
+            if abs(np.imag(k_vec_out[0])) < 1e-11
+            else complex(k_vec_out[0])
+        )
+        lam_ep = complex(schur_out["lam_bar"])
+        info_f = biorthogonal_eigs(A0_d, Bs_d, np.diag(schur_out["T11"]), k=k_vec_out)
+        rig_f = float(np.min(np.abs(info_f["denom"])))
+        gap_f = _cluster_diameter(info_f["vals"])
+        ckind = schur_out["collision_kind"]
+        return dict(
+            k_ep=k_ep_scalar,
+            k_vec=k_vec_out,
+            rig_min=rig_f,
+            gap_min=gap_f,
+            k_scan=np.empty(0, dtype=float),
+            rig_scan=np.empty(0, dtype=float),
+            gap_scan=np.empty(0, dtype=float),
+            lambda_ep=lam_ep,
+            order=int(q),
+            kind=ckind,
+            collision_kind=ckind,
+            schur_cond=schur_out["schur_cond"],
+            tau_norm=schur_out["tau_norm"],
+            nilpotent_norm=schur_out["nilpotent_norm"],
+        )
+
+    # ── Mode B: 1D scan across bracket=(k_lo, k_hi) + Riesz-Schur / Golden refinement ──
+    if isinstance(n_scan, (bool, np.bool_)) or not isinstance(n_scan, (int, np.integer)) or int(n_scan) < 2:
+        raise InvalidArgument(f"exceptional_point: n_scan must be an integer >= 2, got {n_scan!r}")
+    n_scan = int(n_scan)
+    klo, khi = bracket
+
+    if k0 is not None:
+        k_base = np.atleast_1d(np.asarray(k0, dtype=float)).copy()
+        if k_base.shape != (M,):
+            raise ShapeError(f"exceptional_point: k0 must have shape ({M},), got {k_base.shape}")
+    else:
+        k_base = np.zeros(M, dtype=float)
+
+    if target_pair is None:
+        if matrix_free:
+            raise InvalidArgument("exceptional_point: target_pair is required when matrix_free=True")
+        k_start_v = k_base.copy()
+        k_start_v[0] = klo
+        T_start, _ = _complex_schur_full(_build(A0, Bs, k_start_v))
+        last = _tightest_q_cluster(np.diag(T_start), q)
+    else:
+        tp_arr = np.atleast_1d(np.asarray(target_pair, complex))
+        if tp_arr.size == 1 and not matrix_free:
+            k_start_v = k_base.copy()
+            k_start_v[0] = klo
+            T_start, _ = _complex_schur_full(_build(A0, Bs, k_start_v))
+            e0 = np.diag(T_start)
+            last = e0[np.argsort(np.abs(e0 - tp_arr[0]))[:q]]
+        else:
+            last = tp_arr
+
+    def _rig_and_gap(k0_val, pair):
+        kv = k_base.copy()
+        kv[0] = k0_val
+        info = biorthogonal_eigs(A0, Bs, pair, k=kv, matrix_free=matrix_free)
+        return (
+            float(np.min(np.abs(info["denom"]))),
+            _cluster_diameter(info["vals"]),
+            info["vals"],
+        )
 
     ks = np.linspace(klo, khi, n_scan)
     rigs = np.empty(n_scan)
     gaps = np.empty(n_scan)
-    vals_scan = [None] * n_scan             # the CONTINUED pair at each scan point
-    last = np.atleast_1d(np.asarray(target_pair, complex))
-    for i, k0 in enumerate(ks):
-        k = np.zeros(M); k[0] = k0
-        info = biorthogonal_eigs(A0, Bs, last, k=k, matrix_free=matrix_free)
+    vals_scan = [None] * n_scan
+    for i, k0_val in enumerate(ks):
+        kv = k_base.copy()
+        kv[0] = k0_val
+        info = biorthogonal_eigs(A0, Bs, last, k=kv, matrix_free=matrix_free)
         rigs[i] = float(np.min(np.abs(info["denom"])))
-        gaps[i] = float(np.abs(info["vals"][0] - info["vals"][1]))
-        last = info["vals"]                 # continuation along the scan
+        gaps[i] = _cluster_diameter(info["vals"])
+        last = info["vals"]
         vals_scan[i] = last
 
-    i0 = int(np.argmin(rigs))
-    k_ep = ks[i0]
-    rig_min = rigs[i0]
-    gap_min = gaps.min()
+    # When rigidity is completely flat across the scan (e.g. diagonalizable DP crossing), seed at minimum gap
+    i0 = int(np.argmin(gaps)) if float(np.ptp(rigs)) <= 1e-10 else int(np.argmin(rigs))
+    k_ep = float(ks[i0])
+    rig_min = float(rigs[i0])
+    gap_min = float(gaps.min())
 
-    if refine and 0 < i0 < n_scan - 1:
-        # golden-section on rigidity over the neighbouring bracket, matching
-        # against the locally-continued pair at the coarse minimum (NOT the
-        # stale target_pair: that is the bug the dead `cur = last` hinted at).
+    schur_diag = None
+    polished_by_schur = False
+
+    if refine and use_schur_dense:
+        A0_d = A0.toarray().astype(np.complex128) if hasattr(A0, "toarray") else np.array(A0, dtype=np.complex128)
+        Bs_d = [
+            B.toarray().astype(np.complex128) if hasattr(B, "toarray") else np.array(B, dtype=np.complex128)
+            for B in Bs
+        ]
+        k_seed = k_base.astype(np.complex128)
+        k_seed[0] = ks[i0]
+        center_seed = complex(np.mean(vals_scan[i0]))
+        b_lo, b_hi = min(float(klo), float(khi)), max(float(klo), float(khi))
+        schur_try = _polish_ep_schur(
+            A0_d,
+            Bs_d,
+            k_seed,
+            q,
+            center_seed,
+            real_params=True,
+            active_cols=[0],
+            max_steps=12,
+            bounds_1d=(b_lo, b_hi),
+        )
+        if schur_try is not None and schur_try["coalesced"]:
+            k_cand = float(np.real(schur_try["k_vec"][0]))
+            rig_cand, gap_cand, _ = _rig_and_gap(k_cand, np.diag(schur_try["T11"]))
+            k_ep = k_cand
+            rig_min = rig_cand
+            gap_min = gap_cand
+            schur_diag = schur_try
+            polished_by_schur = True
+
+    if refine and not polished_by_schur and 0 < i0 < n_scan - 1:
+        # Golden-section on phase rigidity over neighbouring coarse bracket
         a, b = ks[i0 - 1], ks[i0 + 1]
         gr = (np.sqrt(5) - 1) / 2
         pair0 = vals_scan[i0]
-        def f(k0):
-            return _rig_and_gap(k0, pair0)[0]
+
+        def f(k0_val):
+            return _rig_and_gap(k0_val, pair0)[0]
+
         c = b - gr * (b - a)
         d = a + gr * (b - a)
         fc, fd = f(c), f(d)
@@ -401,11 +911,67 @@ def exceptional_point(A0, Bs, bracket, target_pair, n_scan: int = 201,
                 fd = f(d)
             if abs(b - a) < 1e-12:
                 break
-        k_ep = 0.5 * (a + b)
-        rig_min, gap_min, _ = _rig_and_gap(k_ep, pair0)
+        k_gs = float(0.5 * (a + b))
+        rig_gs, gap_gs, _ = _rig_and_gap(k_gs, pair0)
+        if rig_gs <= rig_min:
+            k_ep = k_gs
+            rig_min = float(rig_gs)
+            gap_min = float(gap_gs)
 
-    return dict(k_ep=float(k_ep), rig_min=float(rig_min), gap_min=float(gap_min),
-                k_scan=ks, rig_scan=rigs, gap_scan=gaps)
+    k_vec_final = k_base.copy()
+    k_vec_final[0] = float(k_ep)
+
+    if schur_diag is None and use_schur_dense:
+        A0_d = A0.toarray().astype(np.complex128) if hasattr(A0, "toarray") else np.array(A0, dtype=np.complex128)
+        Bs_d = [
+            B.toarray().astype(np.complex128) if hasattr(B, "toarray") else np.array(B, dtype=np.complex128)
+            for B in Bs
+        ]
+        A_ep_d = _build(A0_d, Bs_d, k_vec_final)
+        center_ep = complex(np.mean(vals_scan[i0]))
+        inv_ep = _schur_cluster_invariants(A_ep_d, None, q, center_ep)
+        if inv_ep is not None:
+            lam_bar, tau_vec, _, _, U_q, _, N_q, _, _, _ = inv_ep
+            anorm = max(float(np.linalg.norm(A_ep_d, "fro")), 1.0)
+            ckind, _ = _classify_schur_collision(tau_vec, N_q, anorm, q)
+            schur_diag = {
+                "lam_bar": lam_bar,
+                "schur_cond": float(np.linalg.cond(U_q)),
+                "tau_norm": float(np.linalg.norm(tau_vec)),
+                "nilpotent_norm": float(np.linalg.norm(N_q, "fro")),
+                "collision_kind": ckind,
+            }
+
+    if schur_diag is not None:
+        lam_ep_out = complex(schur_diag["lam_bar"])
+        ckind_out = schur_diag["collision_kind"]
+        s_cond = float(schur_diag["schur_cond"])
+        t_norm = float(schur_diag["tau_norm"])
+        n_norm = float(schur_diag["nilpotent_norm"])
+    else:
+        _, _, v_at_ep = _rig_and_gap(k_ep, vals_scan[i0])
+        lam_ep_out = complex(np.mean(v_at_ep))
+        ckind_out = f"EP_{q}" if (rig_min < 1e-2 and gap_min < 1e-2) else ("DP" if gap_min < 1e-7 else "near_EP")
+        s_cond = 1.0
+        t_norm = float(gap_min ** 2)
+        n_norm = float("nan")
+
+    return dict(
+        k_ep=float(k_ep),
+        k_vec=k_vec_final,
+        rig_min=float(rig_min),
+        gap_min=float(gap_min),
+        k_scan=ks,
+        rig_scan=rigs,
+        gap_scan=gaps,
+        lambda_ep=lam_ep_out,
+        order=int(q),
+        kind=ckind_out,
+        collision_kind=ckind_out,
+        schur_cond=s_cond,
+        tau_norm=t_norm,
+        nilpotent_norm=n_norm,
+    )
 
 
 # ──────────────────────────────────────────────────────────────────────────

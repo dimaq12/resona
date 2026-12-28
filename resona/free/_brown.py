@@ -62,7 +62,7 @@ primary check.
 """
 from __future__ import annotations
 
-from .._core.errors import OperatorAccessError, ShapeError
+from .._core.errors import InvalidArgument, NonFiniteInput, OperatorAccessError, ShapeError
 
 import math
 import warnings
@@ -146,24 +146,46 @@ def log_potential(A, z, N: int | None = None, rmatvec=None, k: int = 64,
         if callable(A):
             raise OperatorAccessError("log_potential(exact=True) needs a dense array A")
         M = np.asarray(A, complex)
+        if M.ndim != 2 or M.shape[0] != M.shape[1] or M.shape[0] == 0:
+            raise ShapeError(f"log_potential: expected non-empty square matrix A, got shape {M.shape}")
+        if not np.all(np.isfinite(M)):
+            raise NonFiniteInput("log_potential: matrix A must be finite")
         n = M.shape[0]
         if eta_abs == 0.0:                       # S(z) = (1/N) log|det(M − z)|, O(N²) per z
             out = _hessenberg_logabsdet(M, zs) / n
             return float(out[0]) if scalar else out.reshape(orig_shape)
         I = np.eye(n)
         out = np.empty(len(zs))
+        s_m = float(np.max(np.abs(M))) if M.size else 0.0
         # batched LAPACK: chunks of shifted copies (≤ ~256 MB per chunk)
         batch = max(1, min(len(zs), (1 << 28) // max(1, 16 * n * n)))
         for s0 in range(0, len(zs), batch):
             zb = zs[s0:s0 + batch]
-            B_blk = M[None] - zb[:, None, None] * I[None]
-            bmax = float(np.max(np.abs(B_blk))) if B_blk.size else 0.0
-            if bmax > 0.0 and (bmax < 1e-100 or bmax > 1e100):
-                sc = math.ldexp(1.0, math.frexp(bmax)[1])
-                sig = np.linalg.svd(B_blk / sc, compute_uv=False) * sc
-            else:
+            s_q = np.maximum(max(s_m, eta_abs), np.abs(zb))
+            extreme = (s_q > 0.0) & ((s_q < 1e-100) | (s_q > 1e100)) | ~np.isfinite(s_q)
+            if not np.any(extreme):
+                B_blk = M[None] - zb[:, None, None] * I[None]
                 sig = np.linalg.svd(B_blk, compute_uv=False)
-            out[s0:s0 + batch] = np.mean(np.log(np.hypot(sig, eta_abs)), axis=1)
+                out[s0:s0 + len(zb)] = np.mean(np.log(np.hypot(sig, eta_abs)), axis=1)
+            else:
+                norm_idx = np.flatnonzero(~extreme)
+                if norm_idx.size:
+                    zn = zb[norm_idx]
+                    B_blk = M[None] - zn[:, None, None] * I[None]
+                    sig = np.linalg.svd(B_blk, compute_uv=False)
+                    out[s0 + norm_idx] = np.mean(np.log(np.hypot(sig, eta_abs)), axis=1)
+                for qi in np.flatnonzero(extreme):
+                    zq = zb[qi]
+                    sq = float(s_q[qi])
+                    if not np.isfinite(sq):
+                        out[s0 + qi] = np.inf if (np.isinf(zq.real) or np.isinf(zq.imag)) and not (np.isnan(zq.real) or np.isnan(zq.imag)) else np.nan
+                        continue
+                    exp_q = min(max(math.frexp(sq)[1], -1022), 1023)
+                    Mq = (np.ldexp(M.real, -exp_q) + 1j * np.ldexp(M.imag, -exp_q))
+                    zqq = complex(math.ldexp(zq.real, -exp_q), math.ldexp(zq.imag, -exp_q))
+                    eta_q = math.ldexp(eta_abs, -exp_q)
+                    sig_q = np.linalg.svd(Mq - zqq * I, compute_uv=False)
+                    out[s0 + qi] = float(np.mean(np.log(np.hypot(sig_q, eta_q)))) + exp_q * math.log(2.0)
         return float(out[0]) if scalar else out.reshape(orig_shape)
 
     from .._core._lanczos import _slq_harvest, _slq_trace
@@ -180,58 +202,92 @@ def log_potential(A, z, N: int | None = None, rmatvec=None, k: int = 64,
 
 
 
-def _hessenberg_logabsdet(M, zs, chunk: int = 4096):
-    """log|det(M − z I)| for many z at once.
-
-    One unitary reduction H = Q^* M Q (O(N³), once) preserves every |det(M − z)|
-    exactly; on the upper-Hessenberg H − z I Gaussian elimination with partial
-    pivoting only ever compares two adjacent rows, so the N−1 steps are O(N) each
-    and vectorise over all z: O(N²) per point instead of an O(N³) SVD.
-    """
-    from .._core._krylov import hessenberg
+def _eval_hessenberg_batch(H, zs, chunk: int = 4096):
+    """Run C99 or vectorised NumPy Hessenberg log|det(H − z I)| on pre-scaled (H, zs)."""
     from .._core import _backend
-    M_arr = np.asarray(M, complex)
-    zs = np.asarray(zs, complex).ravel()
-    n = M_arr.shape[0]
-    s_mz = max(
-        float(np.max(np.abs(M_arr))) if M_arr.size else 0.0,
-        float(np.max(np.abs(zs))) if zs.size else 0.0,
-    )
-    if s_mz > 0.0 and (s_mz < 1e-100 or s_mz > 1e100):
-        sc = math.ldexp(1.0, math.frexp(s_mz)[1])
-        M_arr = M_arr / sc
-        zs = zs / sc
-        log_shift = n * math.log(sc)
-    else:
-        log_shift = 0.0
-    H = hessenberg(M_arr)
-    out = np.empty(len(zs))
+    n = H.shape[0]
+    out = np.empty(len(zs), dtype=float)
+    if len(zs) == 0:
+        return out
     accel = _backend._ACCEL
     if accel is not None:                        # C99: same pivoting, one z at a time without the GIL
         accel.hessenberg_logabsdet(np.ascontiguousarray(H), np.ascontiguousarray(zs), out)
-        return out + log_shift if log_shift != 0.0 else out
-    for s0 in range(0, len(zs), chunk):
-        z = zs[s0:s0 + chunk][:, None]
-        r = np.broadcast_to(H[0], (len(z), n)).copy(); r[:, 0] -= z[:, 0]
-        acc = np.zeros(len(z))
-        for j in range(n - 1):
-            nxt = np.broadcast_to(H[j + 1], (len(z), n)).copy(); nxt[:, j + 1] -= z[:, 0]
-            a, b = r[:, j], nxt[:, j]
-            sw = np.abs(b) > np.abs(a)
-            piv = np.where(sw[:, None], nxt, r); oth = np.where(sw[:, None], r, nxt)
-            pj = piv[:, j]
-            acc += np.log(np.abs(pj))
-            f = np.divide(oth[:, j], pj, out=np.zeros_like(pj), where=pj != 0)
-            r = oth - f[:, None] * piv
-        acc += np.log(np.abs(r[:, n - 1]))
-        out[s0:s0 + len(z)] = acc
-    return out + log_shift if log_shift != 0.0 else out
+        return out
+    with np.errstate(divide="ignore", invalid="ignore"):
+        for s0 in range(0, len(zs), chunk):
+            z = zs[s0:s0 + chunk][:, None]
+            r = np.broadcast_to(H[0], (len(z), n)).copy(); r[:, 0] -= z[:, 0]
+            acc = np.zeros(len(z))
+            for j in range(n - 1):
+                nxt = np.broadcast_to(H[j + 1], (len(z), n)).copy(); nxt[:, j + 1] -= z[:, 0]
+                a, b = r[:, j], nxt[:, j]
+                sw = np.abs(b) > np.abs(a)
+                piv = np.where(sw[:, None], nxt, r); oth = np.where(sw[:, None], r, nxt)
+                pj = piv[:, j]
+                acc += np.log(np.abs(pj))
+                f = np.divide(oth[:, j], pj, out=np.zeros_like(pj), where=pj != 0)
+                r = oth - f[:, None] * piv
+            acc += np.log(np.abs(r[:, n - 1]))
+            out[s0:s0 + len(z)] = acc
+    return out
+
+
+def _hessenberg_logabsdet(M, zs, chunk: int = 4096):
+    """log|det(M − z I)| for many z at once with per-query outlier scaling.
+
+    One unitary reduction H = Q^* M Q (O(N³), once) preserves every |det(M − z)|
+    exactly.  M is scaled only by its own norm (never by max|zs| across the whole
+    batch, so an extreme query like z = 1e200 cannot underflow H at z = 0); any
+    individual query point with |z_q| > 1e100 is scaled independently.
+    """
+    from .._core._krylov import hessenberg
+    M_arr = np.asarray(M, complex)
+    zs = np.asarray(zs, complex).ravel()
+    n = M_arr.shape[0]
+    if len(zs) == 0:
+        return np.empty(0, dtype=float)
+    s_m = float(np.max(np.abs(M_arr))) if M_arr.size else 0.0
+    if s_m > 0.0 and (s_m < 1e-100 or s_m > 1e100):
+        exp_m = min(max(math.frexp(s_m)[1], -1022), 1023)
+        M_scaled = np.ldexp(M_arr.real, -exp_m) + 1j * np.ldexp(M_arr.imag, -exp_m)
+        with np.errstate(over="ignore", under="ignore"):
+            zs_scaled = np.ldexp(zs.real, -exp_m) + 1j * np.ldexp(zs.imag, -exp_m)
+        base_shift = n * exp_m * math.log(2.0)
+    else:
+        M_scaled = M_arr
+        zs_scaled = zs
+        base_shift = 0.0
+    H = hessenberg(M_scaled)
+    abs_z = np.abs(zs_scaled)
+    extreme = (abs_z > 1e100) | ~np.isfinite(abs_z)
+    if not np.any(extreme):
+        out = _eval_hessenberg_batch(H, zs_scaled, chunk=chunk)
+        return out + base_shift if base_shift != 0.0 else out
+
+    out = np.empty(len(zs_scaled), dtype=float)
+    norm_idx = np.flatnonzero(~extreme)
+    if norm_idx.size:
+        out[norm_idx] = _eval_hessenberg_batch(H, zs_scaled[norm_idx], chunk=chunk)
+    for qi in np.flatnonzero(extreme):
+        zq = zs_scaled[qi]
+        az = float(abs_z[qi])
+        if not np.isfinite(az):
+            out[qi] = (np.inf if (np.isinf(zq.real) or np.isinf(zq.imag))
+                       and not (np.isnan(zq.real) or np.isnan(zq.imag)) else np.nan)
+            continue
+        exp_q = min(math.frexp(az)[1], 1023)
+        Hq = np.ldexp(H.real, -exp_q) + 1j * np.ldexp(H.imag, -exp_q)
+        zqq = np.array([complex(math.ldexp(zq.real, -exp_q), math.ldexp(zq.imag, -exp_q))])
+        out[qi] = float(_eval_hessenberg_batch(Hq, zqq, chunk=1)[0]) + n * exp_q * math.log(2.0)
+    return out + base_shift if base_shift != 0.0 else out
 
 def _grid(grid):
     """Normalize the `grid` argument → (X, Y, Z, hx, hy) on a regular mesh.
 
     `grid` may be (xmin, xmax, ymin, ymax, n)  — a square n×n mesh, or
             (xs, ys)                            — two 1-D coordinate arrays.
+    Both ascending and descending uniform coordinate axes are supported; cell
+    areas integrate against |hx · hy| > 0.
     """
     if len(grid) == 5:
         xmin, xmax, ymin, ymax, n = grid
@@ -241,10 +297,20 @@ def _grid(grid):
         xs, ys = np.asarray(grid[0], float), np.asarray(grid[1], float)
     else:
         raise ShapeError("grid = (xmin,xmax,ymin,ymax,n) or (xs, ys)")
+    if xs.ndim != 1 or ys.ndim != 1:
+        raise ShapeError("brown: grid coordinate arrays xs, ys must be 1-D")
     if len(xs) < 3 or len(ys) < 3:
         raise ShapeError(
             "brown: grid needs ≥3 points per axis (the 5-point Laplacian has an "
             f"empty interior otherwise); got {len(xs)}×{len(ys)}")
+    if not (np.all(np.isfinite(xs)) and np.all(np.isfinite(ys))):
+        raise NonFiniteInput("brown: grid coordinates must be finite")
+    dx, dy = np.diff(xs), np.diff(ys)
+    if not ((np.all(dx > 0) or np.all(dx < 0)) and (np.all(dy > 0) or np.all(dy < 0))):
+        raise InvalidArgument("brown: grid axes must be strictly monotonic")
+    if not (np.allclose(dx, dx[0], rtol=1e-7, atol=1e-12 * max(1.0, float(np.max(np.abs(xs)))))
+            and np.allclose(dy, dy[0], rtol=1e-7, atol=1e-12 * max(1.0, float(np.max(np.abs(ys)))))):
+        raise InvalidArgument("brown: grid axes must be uniformly spaced for 5-point Laplacian")
     X, Y = np.meshgrid(xs, ys)                   # X[i,j]=xs[j], Y[i,j]=ys[i]
     Z = X + 1j * Y
     hx = float(xs[1] - xs[0])
@@ -292,16 +358,32 @@ def brown_measure(A, N: int | None = None, grid=(-1.6, 1.6, -1.6, 1.6, 41),
                       seed=seed, eta=eta, exact=exact,
                       assume_self_adjoint=assume_self_adjoint).reshape(Z.shape)
 
+    S_lap = S
+    if not np.all(np.isfinite(S)):
+        # When eta == 0 lands directly on an exact eigenvalue at a grid node,
+        # S(z_0) = -inf is the true bare potential, while (-inf) - (-inf) in the
+        # 5-point stencil would produce NaN mass.  Evaluate the lattice-scale
+        # Green regulariser eta_sing = 0.25·min(|hx|, |hy|) only at those singular
+        # vertices (where log(0.25·h) matches the discrete fundamental solution).
+        sing = ~np.isfinite(S)
+        eta_sing = max(abs(float(eta)), 0.25 * min(abs(hx), abs(hy)))
+        S_lap = S.copy()
+        S_lap[sing] = log_potential(
+            A, flatZ[sing.ravel()], N=N, rmatvec=rmatvec, k=k, probes=probes,
+            seed=seed, eta=eta_sing, exact=exact,
+            assume_self_adjoint=assume_self_adjoint,
+        )
+
     # 5-point Laplacian  ΔS ≈ (S_xx + S_yy); interior only, edges → 0.
-    lap = np.zeros_like(S)
+    lap = np.zeros_like(S_lap)
     lap[1:-1, 1:-1] = (
-        (S[1:-1, 2:] - 2 * S[1:-1, 1:-1] + S[1:-1, :-2]) / hx ** 2 +   # ∂²/∂x²
-        (S[2:, 1:-1] - 2 * S[1:-1, 1:-1] + S[:-2, 1:-1]) / hy ** 2)    # ∂²/∂y²
+        (S_lap[1:-1, 2:] - 2 * S_lap[1:-1, 1:-1] + S_lap[1:-1, :-2]) / hx ** 2 +   # ∂²/∂x²
+        (S_lap[2:, 1:-1] - 2 * S_lap[1:-1, 1:-1] + S_lap[:-2, 1:-1]) / hy ** 2)    # ∂²/∂y²
     mu_raw = lap / (2.0 * np.pi)
     mu = np.maximum(mu_raw, 0.0)
-    # mass integrates the SIGNED density (mu_raw), not the clipped mu: clipping
-    # the SLQ-noise undershoot to 0 would inflate the reported mass.
-    mass = float(mu_raw.sum() * hx * hy)
+    # mass integrates the SIGNED density (mu_raw) against positive cell area |hx·hy|:
+    # clipping SLQ-noise undershoot to 0 would inflate the reported mass.
+    mass = float(mu_raw.sum() * abs(hx * hy))
     return {"X": X, "Y": Y, "Z": Z, "S": S, "mu": mu, "mu_raw": mu_raw,
             "mass": mass}
 
@@ -429,77 +511,360 @@ def _sv_measure_dense(Ad, z, N):
     return t, w
 
 
+def _make_m2_resolvent_dense(Xd, seed_q: int, nbins: int):
+    """Build batched M_2(C)-hermitized Cauchy evaluator (α_X, β_X) for dense Xd.
+
+    For Ω = [[i u, w], [w̄, i u]] ∈ H_+(M_2(C)), with D = w I − X and
+    R = (u² I + D^* D)^{-1}:
+        G_{X̃}(Ω) = [[-i u α, β], [β̄, -i u α]],
+        α(w, u) = τ(R) > 0,   β(w, u) = τ((w I − X) R) ∈ C.
+    Returns (eval_fn, mu_X, var_X, is_exact_fast):
+      • Normal / Hermitian / scalar Xd: diagonalised once → O(N) exact vector ops.
+      • Small non-normal Xd (N ≤ 40): exact batched N×N inverse.
+      • Larger non-normal Xd (N > 40): isometric Haar subspace block Q (Q^* Q = I_m)
+        solved via batched LAPACK LU, preserving exact scalar identity traces and
+        positivity while running in O(N² m) per point.
+    """
+    Xd = np.asarray(Xd, dtype=complex)
+    if Xd.ndim != 2 or Xd.shape[0] != Xd.shape[1] or Xd.shape[0] == 0:
+        raise ShapeError(f"brown_boxplus: expected square matrix, got shape {Xd.shape}")
+    if not np.all(np.isfinite(Xd)):
+        raise NonFiniteInput("brown_boxplus: dense operators A and B must be finite")
+    n = Xd.shape[0]
+    mu_x = complex(np.trace(Xd) / n)
+    norm2 = float(np.real(np.vdot(Xd, Xd)))
+    var_x = max(0.0, norm2 / n - abs(mu_x) ** 2)
+
+    comm = float(np.linalg.norm(Xd @ Xd.conj().T - Xd.conj().T @ Xd))
+    if norm2 == 0.0 or comm <= 1e-11 * norm2:
+        if norm2 == 0.0 or float(np.linalg.norm(Xd - Xd.conj().T)) <= 1e-12 * math.sqrt(norm2):
+            lam = np.linalg.eigvalsh(Xd).astype(complex)
+        else:
+            lam = np.linalg.eigvals(Xd)
+
+        def _ev_normal(w, u):
+            d = w[:, None] - lam[None, :]
+            inv = 1.0 / (u[:, None] ** 2 + d.real ** 2 + d.imag ** 2)
+            return inv.mean(axis=1), (d * inv).mean(axis=1)
+
+        return _ev_normal, mu_x, var_x, True
+
+    P = Xd.conj().T @ Xd
+    Xc = Xd.conj().T
+    I = np.eye(n, dtype=complex)
+
+    if n <= 40:
+        bsz = max(1, min(64, (1 << 22) // max(1, 16 * n * n)))
+
+        def _ev_small(w, u):
+            K = len(w)
+            alpha = np.empty(K, dtype=float)
+            beta = np.empty(K, dtype=complex)
+            for s0 in range(0, K, bsz):
+                wb, ub = w[s0:s0 + bsz], u[s0:s0 + bsz]
+                c0 = ub ** 2 + wb.real ** 2 + wb.imag ** 2
+                H = (c0[:, None, None] * I[None] + P[None]
+                     - wb.conj()[:, None, None] * Xd[None]
+                     - wb[:, None, None] * Xc[None])
+                R = np.linalg.inv(H)
+                trR = np.real(np.trace(R, axis1=1, axis2=2)) / n
+                trXR = np.einsum("ij,bji->b", Xd, R) / n
+                alpha[s0:s0 + bsz] = trR
+                beta[s0:s0 + bsz] = wb * trR - trXR
+            return alpha, beta
+
+        return _ev_small, mu_x, var_x, True
+
+    m = min(n, max(20, min(32, int(nbins) // 2)))
+    rq = np.random.default_rng(seed_q)
+    G = rq.standard_normal((n, m)) + 1j * rq.standard_normal((n, m))
+    Q, _ = np.linalg.qr(G)
+    Qc = Q.conj()
+    XQ_c = (Xc @ Q).conj()
+    bsz = max(1, min(64, (1 << 23) // max(1, 16 * n * n)))
+
+    def _ev_subspace(w, u):
+        K = len(w)
+        alpha = np.empty(K, dtype=float)
+        beta = np.empty(K, dtype=complex)
+        for s0 in range(0, K, bsz):
+            wb, ub = w[s0:s0 + bsz], u[s0:s0 + bsz]
+            L = len(wb)
+            c0 = ub ** 2 + wb.real ** 2 + wb.imag ** 2
+            H = (c0[:, None, None] * I[None] + P[None]
+                 - wb.conj()[:, None, None] * Xd[None]
+                 - wb[:, None, None] * Xc[None])
+            Sol = np.linalg.solve(H, np.broadcast_to(Q, (L, n, m)))
+            trR = np.real(np.einsum("im,bim->b", Qc, Sol)) / m
+            trXR = np.einsum("im,bim->b", XQ_c, Sol) / m
+            alpha[s0:s0 + bsz] = trR
+            beta[s0:s0 + bsz] = wb * trR - trXR
+        return alpha, beta
+
+    return _ev_subspace, mu_x, var_x, False
+
+
+def _make_m2_resolvent_matrixfree(matvec, rmatvec, n: int, k: int, probes: int, seed_q: int):
+    """Matrix-free M_2(C)-hermitized Cauchy evaluator via block Conjugate Gradient
+    on (u² I + (w I − X)^*(w I − X)) Y = Q with isometric probe basis Q."""
+    from .._core._backend import _supports_block
+    m = min(n, max(2, int(probes)))
+    rq = np.random.default_rng(seed_q)
+    G = rq.standard_normal((n, m)) + 1j * rq.standard_normal((n, m))
+    Q, _ = np.linalg.qr(G)
+    Qc = Q.conj()
+
+    blk_mv = _supports_block(matvec, n)
+    blk_rmv = _supports_block(rmatvec, n)
+
+    def _apply_mv(V):
+        if blk_mv:
+            return np.asarray(matvec(V), dtype=complex)
+        return np.column_stack([np.asarray(matvec(V[:, j]), dtype=complex) for j in range(V.shape[1])])
+
+    def _apply_rmv(V):
+        if blk_rmv:
+            return np.asarray(rmatvec(V), dtype=complex)
+        return np.column_stack([np.asarray(rmatvec(V[:, j]), dtype=complex) for j in range(V.shape[1])])
+
+    XQ = _apply_mv(Q)
+    XcQ = _apply_rmv(Q)
+    XcQ_c = XcQ.conj()
+    mu_x = complex(np.sum(Qc * XQ) / m)
+    var_x = max(0.0, float(np.real(np.vdot(XQ, XQ)) / m - abs(mu_x) ** 2))
+    max_cg = max(8, min(int(k), n, 48))
+
+    def _ev_mf(w, u):
+        K = len(w)
+        alpha = np.empty(K, dtype=float)
+        beta = np.empty(K, dtype=complex)
+        for idx in range(K):
+            wj = complex(w[idx])
+            uj2 = float(u[idx]) ** 2
+            Y = np.zeros((n, m), dtype=complex)
+            R = Q.copy()
+            P_dir = R.copy()
+            rs_old = np.real(np.sum(R.conj() * R, axis=0))
+            tol2 = (1e-5 ** 2) * np.maximum(rs_old, 1e-300)
+            for _ in range(max_cg):
+                if np.all(rs_old <= tol2):
+                    break
+                DP = wj * P_dir - _apply_mv(P_dir)
+                AP = uj2 * P_dir + (wj.conjugate() * DP - _apply_rmv(DP))
+                pAp = np.maximum(np.real(np.sum(P_dir.conj() * AP, axis=0)), 1e-300)
+                step = np.where(rs_old > tol2, rs_old / pAp, 0.0)
+                Y += P_dir * step[None, :]
+                R -= AP * step[None, :]
+                rs_new = np.real(np.sum(R.conj() * R, axis=0))
+                beta_cg = np.where(rs_old > tol2, rs_new / np.maximum(rs_old, 1e-300), 0.0)
+                P_dir = R + P_dir * beta_cg[None, :]
+                rs_old = rs_new
+            trR = max(float(np.real(np.sum(Qc * Y)) / m), 1e-300)
+            trXR = complex(np.sum(XcQ_c * Y) / m)
+            alpha[idx] = trR
+            beta[idx] = wj * trR - trXR
+        return alpha, beta
+
+    return _ev_mf, mu_x, var_x, False
+
+
+def _solve_m2_subordination(evA, evB, muA: complex, muB: complex, Zq, u_schedule,
+                            tol_rel: float = 1e-10, max_it: int = 80, warn_tol: float = 5e-2):
+    """Belinschi–Śniady–Speicher M_2(C)-amalgamated subordination fixed point
+    along a descending positive schedule ``u_schedule`` (continuation from ∞ → η).
+
+    In the symmetric quaternion half-plane Ω = Λ(w, η) = [[iη, w], [w̄, iη]] ∈ H_+(M_2(C)),
+    h_{X̃}(Λ(w, η)) = G_{X̃}(Λ(w, η))⁻¹ − Λ(w, η) = Λ(h_{w,X}, h_{η,X}) with
+        Δ_X = η² α_X² + |β_X|² ≤ α_X,
+        h_{w,X}(w, η) = β_X / Δ_X − w,
+        h_{η,X}(w, η) = η · (α_X / Δ_X − 1) ≥ 0,
+    and subordination equations at Λ(z, u):
+        (w_2, η_2) = (z + h_{w,A}(w_1, η_1), u + h_{η,A}(w_1, η_1)),
+        (w_1, η_1) = (z + h_{w,B}(w_2, η_2), u + h_{η,B}(w_2, η_2)).
+    """
+    Zq = np.asarray(Zq, dtype=complex)
+    K = len(Zq)
+    u0 = float(u_schedule[0])
+    w1 = Zq - muB
+    e1 = np.full(K, u0, dtype=float)
+    w2 = Zq - muA
+    e2 = np.full(K, u0, dtype=float)
+    g11_list = []
+    g12_list = []
+    last_res = 0.0
+    last_converged = True
+
+    for u_val in u_schedule:
+        u_f = float(u_val)
+        e1 = np.maximum(e1, u_f)
+        e2 = np.maximum(e2, u_f)
+        act = np.ones(K, dtype=bool)
+        prev_err = np.full(K, np.inf)
+        damp = np.ones(K, dtype=float)
+        last_converged = False
+        for _ in range(max_it):
+            idx = np.flatnonzero(act)
+            if idx.size == 0:
+                last_converged = True
+                break
+            aA, bA = evA(w1[idx], e1[idx])
+            dA = np.maximum(e1[idx] ** 2 * aA ** 2 + (bA.real ** 2 + bA.imag ** 2), 1e-300)
+            nw2 = Zq[idx] + (bA / dA - w1[idx])
+            ne2 = u_f + np.maximum(e1[idx] * (aA / dA - 1.0), 0.0)
+
+            aB, bB = evB(nw2, ne2)
+            dB = np.maximum(ne2 ** 2 * aB ** 2 + (bB.real ** 2 + bB.imag ** 2), 1e-300)
+            nw1 = Zq[idx] + (bB / dB - nw2)
+            ne1 = u_f + np.maximum(ne2 * (aB / dB - 1.0), 0.0)
+
+            err = (np.abs(nw1 - w1[idx]) + np.abs(ne1 - e1[idx])
+                   + np.abs(nw2 - w2[idx]) + np.abs(ne2 - e2[idx]))
+            scale_z = np.maximum(u_f + np.abs(Zq[idx]), 1e-300)
+            rel_err = err / scale_z
+            last_res = float(np.max(rel_err))
+            damp[idx] = np.where(err >= 0.95 * prev_err[idx], 0.5, damp[idx])
+            prev_err[idx] = err
+            al = damp[idx]
+            done = rel_err <= tol_rel
+            w1[idx] = np.where(done, nw1, (1.0 - al) * w1[idx] + al * nw1)
+            e1[idx] = np.where(done, ne1, (1.0 - al) * e1[idx] + al * ne1)
+            w2[idx] = np.where(done, nw2, (1.0 - al) * w2[idx] + al * nw2)
+            e2[idx] = np.where(done, ne2, (1.0 - al) * e2[idx] + al * ne2)
+            act[idx[done]] = False
+            if not np.any(act):
+                last_converged = True
+                break
+
+        aA_all, bA_all = evA(w1, e1)
+        g11_list.append(e1 * aA_all)
+        g12_list.append(bA_all)
+
+    if not last_converged and last_res > warn_tol:
+        warnings.warn(
+            f"brown.brown_boxplus: M_2(C) subordination fixed point did not "
+            f"converge in {max_it} iters (relative residual {last_res:.2e} > {warn_tol:.1e})",
+            RuntimeWarning, stacklevel=3,
+        )
+    return g11_list, g12_list
+
+
+def _reconstruct_potential_from_gradient(gx, gy, hx: float, hy: float, anchor_val: float):
+    """Symmetric 4-corner trapezoidal reconstruction of S(x, y) from exact first
+    partials (∂S/∂x, ∂S/∂y) = (Re g_12, Im g_12), anchored at S[0, 0] = anchor_val."""
+    ny, nx = gx.shape
+    ix = np.zeros((ny, nx), dtype=float)
+    ix[:, 1:] = np.cumsum(0.5 * (gx[:, :-1] + gx[:, 1:]) * hx, axis=1)
+    iy = np.zeros((ny, nx), dtype=float)
+    iy[1:, :] = np.cumsum(0.5 * (gy[:-1, :] + gy[1:, :]) * hy, axis=0)
+
+    p_tl = ix[0:1, :] + iy
+    p_bl = iy[:, 0:1] + ix
+    p_tr = ix[0, -1] + iy[:, -1:] + (ix - ix[:, -1:])
+    p_br = iy[-1, 0] + ix[-1:, :] + (iy - iy[-1:, :])
+    S = 0.25 * (p_tl + p_bl + p_tr + p_br)
+    S += (anchor_val - float(S[0, 0]))
+    return S
+
+
 def brown_boxplus(A, B, N: int | None = None, grid=(-2.2, 2.2, -2.2, 2.2, 21),
                   rmatvecA=None, rmatvecB=None, k: int = 64, probes: int = 16,
                   seed: int = 0, eta_free: float = 1e-2,
                   sigma_floor: float = 1e-3, span_pad: float = 0.5,
                   nfreq: int = 121, exact: bool = False, nbins: int = 80,
                   assume_self_adjoint: bool = False) -> dict:
-    """(STRETCH) The Brown measure of a *-FREE sum A + B, from the per-z free
-    convolution of the two HERMITIZED symmetrized singular distributions.
+    """The Brown measure and log-potential of a *-FREE sum A + B via
+    Belinschi–Śniady–Speicher M_2(C)-amalgamated operator-valued subordination.
 
-    At each grid point z we hermitize A and B separately, read each symmetrized
-    singular measure ν_{A−z}, ν_{B−z} (eigenvalues ±σ_i), free-ADD the two
-    Hermitian measures with the Belinschi–Bercovici subordination fixed point
-    (`_free_add_dos`), and read the log-potential
+    For *-free A, B ∈ (M, τ), their Feinberg–Zee Hermitian dilations
+        Ã = [[0, A], [A^*, 0]],   B̃ = [[0, B], [B^*, 0]]
+    are free with amalgamation over M_2(C) with respect to E = id_{M_2} ⊗ τ
+    (Belinschi, Śniady & Speicher, Compos. Math. 154, 2018).  Solving the
+    M_2(C)-valued subordination system at Λ(z, u) = [[i u, z], [z̄, i u]] retains
+    both the singular-value moduli AND the off-diagonal complex operator phase
+    β_X = τ((w I − X)(u² I + (w I − X)^*(w I − X))⁻¹), recovering:
+      • S_{A+B}(z, η) = ½ ln(η² + |z − μ₁|² + σ²_{AB})
+                        + ∫_η^∞ (u / (u² + |z − μ₁|² + σ²_{AB}) − g₁₁(z, u)) du
+        (where the 2-moment matched reference cancels both O(u⁻¹) and O(u⁻³) tails
+        to O(u⁻⁵), integrated by Gauss–Legendre quadrature without `sigma_floor`),
+      • ∂_x S_{A+B}(z, η) + i ∂_y S_{A+B}(z, η) = g₁₂(z, η),
+      • μ_{A+B} = (1/2π) Δ S.
 
-        S_{A+B}(z) = ∫ log|x| · ρ_{A+B−z}(x) dx,
-
-    then μ_{A+B} = (1/2π) Δ S as in `brown_measure`.
-
-    Returns the same dict as `brown_measure`.
-
-    The σ→0 ridge log-integral is
-    regularised at `sigma_floor` and the DOS is η-broadened at `eta_free`; both
-    bias S a little.  This is a sanity-level free-sum read, not a sharp law.
+    Returns the same dict as `brown_measure`: {'X', 'Y', 'Z', 'S', 'mu', 'mu_raw', 'mass'}.
     """
     matA, rmvA, n = _coerce(A, N, rmatvecA, assume_self_adjoint)
     matB, rmvB, nB = _coerce(B, N, rmatvecB, assume_self_adjoint)
     if n != nB:
         raise ShapeError(f"A and B must act on the same dimension ({n} vs {nB})")
-    Ad = np.asarray(A) if exact else None        # dense fast path for the symm. measure
-    Bd = np.asarray(B) if exact else None
+    if exact and (callable(A) or callable(B)):
+        raise OperatorAccessError("brown_boxplus(exact=True) needs dense arrays A and B")
 
     X, Y, Z, hx, hy = _grid(grid)
     flatZ = Z.ravel()
-    S = np.empty(len(flatZ))
-    for i, zz in enumerate(flatZ):
-        if exact:                                # direct SVD — no SLQ, clean & fast
-            tA, wA = _sv_measure_dense(Ad, zz, n)
-            tB, wB = _sv_measure_dense(Bd, zz, n)
-        else:
-            # distinct seeds: a shared probe seed couples the two SLQ estimates.
-            tA, wA = _signed_sv_measure(matA, rmvA, n, zz, k, probes, seed)
-            tB, wB = _signed_sv_measure(matB, rmvB, n, zz, k, probes, seed + 1)
-        tA, wA = _bin_atoms(tA, wA, nbins)       # 2N atoms → ~nbins: ~Nx cheaper free conv
-        tB, wB = _bin_atoms(tB, wB, nbins)
-        span = float(np.max(np.abs(tA)) + np.max(np.abs(tB))) + span_pad
-        xs = np.linspace(-span, span, int(nfreq))
-        if int(nfreq) % 2 == 1:
-            # both measures are symmetric (atoms ±σ) ⇒ ρ(−x) = ρ(x): solve the
-            # fixed point on x ≥ 0 only and mirror (half the work)
-            mid = int(nfreq) // 2
-            half = _free_add_dos(tA, wA, tB, wB, xs[mid:], eta_free, iters=600)
-            dos = np.concatenate([half[:0:-1], half])
-        else:
-            dos = _free_add_dos(tA, wA, tB, wB, xs, eta_free, iters=600)
-        Z0 = _trapz(dos, xs)
-        if Z0 <= 0:
-            S[i] = np.nan                        # degenerate DOS → no log-potential
-            continue
-        dos = dos / Z0                           # renormalize the η-broadened DOS
-        xr = np.where(np.abs(xs) < sigma_floor, sigma_floor, np.abs(xs))
-        S[i] = float(_trapz(np.log(xr) * dos, xs))
 
-    S = S.reshape(Z.shape)
+    if exact:
+        evA, muA, varA, fastA = _make_m2_resolvent_dense(A, seed + 101, nbins)
+        evB, muB, varB, fastB = _make_m2_resolvent_dense(B, seed + 202, nbins)
+    else:
+        evA, muA, varA, fastA = _make_m2_resolvent_matrixfree(matA, rmvA, n, k, probes, seed)
+        evB, muB, varB, fastB = _make_m2_resolvent_matrixfree(matB, rmvB, n, k, probes, seed + 1)
+
+    mu1 = muA + muB
+    sigAB2 = varA + varB
+    z_span = float(np.max(np.abs(flatZ - mu1))) if flatZ.size else 0.0
+    prob_scale = max(float(np.max(np.abs(flatZ))) if flatZ.size else 0.0,
+                     abs(mu1), math.sqrt(sigAB2), z_span, 1e-150)
+    eta = max(abs(float(eta_free)), 1e-12 * prob_scale)
+    s0 = max(eta, math.sqrt(sigAB2 + z_span * z_span), 1e-150)
+
+    pointwise_quad = (fastA and fastB) or (len(flatZ) <= 36)
+    nq = 12 if (fastA and fastB) else 8
+    gx_q, gw_q = np.polynomial.legendre.leggauss(nq)
+    u_nodes = eta + s0 * (1.0 + gx_q) / (1.0 - gx_q)
+    du_weights = gw_q * (2.0 * s0 / (1.0 - gx_q) ** 2)
+    ord_q = np.argsort(u_nodes)[::-1]
+    u_nodes = u_nodes[ord_q]
+    du_weights = du_weights[ord_q]
+
+    if pointwise_quad:
+        tol_q = 1e-11 if (fastA and fastB) else 2e-4
+        max_it_q = 100 if (fastA and fastB) else 35
+        g11_list, _ = _solve_m2_subordination(
+            evA, evB, muA, muB, flatZ, u_nodes, tol_rel=tol_q, max_it=max_it_q
+        )
+        r2 = np.abs(flatZ - mu1) ** 2 + sigAB2
+        S_flat = 0.5 * np.log(eta ** 2 + r2)
+        for u_val, w_quad, g11 in zip(u_nodes, du_weights, g11_list):
+            g_ref = float(u_val) / (float(u_val) ** 2 + r2)
+            S_flat = S_flat + float(w_quad) * (g_ref - g11)
+        S = S_flat.reshape(Z.shape)
+    else:
+        # Anchor S[0, 0] by full Gauss–Legendre u-quadrature (O(u^-5) remainder),
+        # then evaluate exact Wirtinger gradient g_12(z, η) = ∂_x S + i ∂_y S across
+        # the 2-D mesh via 2-step continuation in u.
+        z_anc = flatZ[0:1]
+        g11_anc, _ = _solve_m2_subordination(
+            evA, evB, muA, muB, z_anc, u_nodes, tol_rel=1e-7, max_it=50
+        )
+        r2_anc = float(abs(z_anc[0] - mu1) ** 2 + sigAB2)
+        S_anc = 0.5 * math.log(eta ** 2 + r2_anc) + sum(
+            float(wq) * (float(uq) / (float(uq) ** 2 + r2_anc) - float(g11[0]))
+            for uq, wq, g11 in zip(u_nodes, du_weights, g11_anc)
+        )
+        u_warm = max(0.5 * s0, 10.0 * eta)
+        u_sched = [u_warm, eta] if u_warm > 1.5 * eta else [eta]
+        _, g12_list = _solve_m2_subordination(
+            evA, evB, muA, muB, flatZ, u_sched, tol_rel=2e-4, max_it=30
+        )
+        g12 = g12_list[-1].reshape(Z.shape)
+        S = _reconstruct_potential_from_gradient(g12.real, g12.imag, hx, hy, S_anc)
+
     lap = np.zeros_like(S)
     lap[1:-1, 1:-1] = (
         (S[1:-1, 2:] - 2 * S[1:-1, 1:-1] + S[1:-1, :-2]) / hx ** 2 +
         (S[2:, 1:-1] - 2 * S[1:-1, 1:-1] + S[:-2, 1:-1]) / hy ** 2)
     mu_raw = lap / (2.0 * np.pi)
     mu = np.maximum(mu_raw, 0.0)
-    # integrate the SIGNED density (mu_raw), not the clipped mu (see brown_measure).
-    mass = float(mu_raw.sum() * hx * hy)
+    mass = float(mu_raw.sum() * abs(hx * hy))
     return {"X": X, "Y": Y, "Z": Z, "S": S, "mu": mu, "mu_raw": mu_raw,
             "mass": mass}
 

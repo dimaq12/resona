@@ -26,3 +26,9 @@ __all__ = ["cauchy", "r_transform", "s_transform", "r_inverse", "s_inverse", "cu
            "subordination_contraction", "burgers_flow", "shock_time", "caustic_time",
            "brown_measure", "brown_boxplus", "log_potential", "block_subordination", "block_caustic",
            "CausticResult", "BlockSubordinationResult", "BlockCausticResult"]
+
+import sys as _sys
+
+
+def __getattr__(name):
+    return _sys.modules["resona"]._resolve_subpkg_legacy("free", name)

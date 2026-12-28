@@ -36,6 +36,7 @@ orders, and the observed order of the successive defects certifies the claim.
 """
 from __future__ import annotations
 
+from decimal import Decimal as _Decimal, localcontext as _localcontext
 import inspect
 import math
 import numbers
@@ -43,9 +44,9 @@ import warnings
 
 import numpy as np
 
-from .._core._backend import (_as_operator, _astype, _colstack, _complexified, _dtype_of, _eye,
-                              _host, _iscomplex, _norm, _put, _safe_host_norm, _to, _unit_and_norm,
-                              _xp, _zeros)
+from .._core._backend import (_as_operator, _astype, _check_operator_dtype, _colstack, _complexified,
+                              _copy, _dtype_of, _eye, _host, _iscomplex, _norm, _put, _safe_host_norm,
+                              _to, _unit_and_norm, _xp, _zeros)
 from .._core._chebyshev import _adjoint_probe, _dense_defect, _resolve_conj
 from .._core._krylov import eigsh, gmres, minres
 from .._core._richardson import (expansion_orders, observed_orders, orders_consistent,
@@ -57,6 +58,16 @@ __all__ = ["fractional_power", "z_resolvent"]
 
 EPS = float(np.finfo(float).eps)
 _WIDEN = math.log(1e4)                 # window growth of the certifying rule (ln units)
+_LN2_HI = float.fromhex("0x1.62e42fefa0000p-1")
+with _localcontext() as _ctx:
+    _ctx.prec = 64
+    _LN2_LO = float(_Decimal(2).ln() - _Decimal.from_float(_LN2_HI))
+
+
+def _flat(x):
+    """1-D flattened view across host numpy and strict Array-API arrays."""
+    xp = _xp(x)
+    return x.reshape(-1) if xp is None else xp.mod.reshape(x, (-1,))
 
 
 # ── fractional power ─────────────────────────────────────────────────────────
@@ -116,11 +127,11 @@ def _device_dense_shift_apply(M, xp):
     the namespace has no general eigenvalue routine (the caller then goes
     matrix-free)."""
     n = M.shape[0]
-    nM = _norm(M.reshape(-1))
+    nM = _norm(_flat(M))
     if not math.isfinite(nM):
         raise NonFiniteInput("A contains NaN or inf")
     MH = xp.conj(M).T
-    d = _norm((M - MH).reshape(-1)) / nM if nM > 0 else 0.0
+    d = _norm(_flat(M - MH)) / nM if nM > 0 else 0.0
     eps_M = float(np.finfo(np.result_type(_dtype_of(M), np.float32)).eps)
     if d <= 8.0 * eps_M * math.sqrt(n):
         lam, V = xp.mod.linalg.eigh(0.5 * (M + MH))
@@ -130,7 +141,9 @@ def _device_dense_shift_apply(M, xp):
 
         def shift_apply(shift, x):
             c = VH @ x
-            r = lam0 / (shift + lam0)
+            r = lam0 / (float(shift) + lam0)
+            if xp.iscomplex(c) and not xp.iscomplex(r):
+                r = xp.as_complex(r)
             return V @ (r[:, None] * c if len(c.shape) == 2 else r * c)
         shift_apply.modes = (np.maximum(lam_h.astype(float), 0.0), lambda x: np.asarray(_host(VH @ x)))
         return shift_apply, lam_h.astype(complex)
@@ -142,7 +155,7 @@ def _device_dense_shift_apply(M, xp):
     eye = _eye(n, M)
 
     def shift_apply(shift, x):
-        return M @ solve(shift * eye + M, x)
+        return M @ solve(float(shift) * eye + M, x)
     return shift_apply, ev
 
 
@@ -333,7 +346,7 @@ def _estimate_operator_scale(A, N: int, vh, xa, like):
             return max(float(np.max(np.abs(A.real))), float(np.max(np.abs(A.imag))))
         return float(np.max(np.abs(A)))
     if xa is not None and len(getattr(A, "shape", ())) == 2 and not hasattr(A, "matvec"):
-        return _norm(A.reshape(-1))
+        return _norm(_flat(A))
     if hasattr(A, "data") and hasattr(A, "shape") and not hasattr(A, "matvec"):
         data = np.asarray(A.data)
         return float(np.max(np.abs(data))) if data.size else 0.0
@@ -412,77 +425,113 @@ def _window(lmax, beta, L):
 _Y_SAFE = 650.0
 
 
-def _quadrature(shift_apply, beta, v, y0, y1, h, *, Av_lazy=None):
+def _sin_pi_over_pi(beta: float) -> float:
+    """Evaluate sin(pi * beta) / pi accurately across all beta in (0, 1),
+    eliminating catastrophic cancellation near beta -> 1^- and subnormal loss near 0^+."""
+    alpha = (1.0 - beta) if beta > 0.5 else beta
+    if alpha < 1e-4:
+        t2 = (math.pi * alpha) ** 2
+        return alpha * (1.0 - t2 * (1.0 / 6.0 - t2 / 120.0))
+    return math.sin(math.pi * alpha) / math.pi
+
+
+def _sinc_pi(alpha: float) -> float:
+    """Evaluate sin(pi * alpha) / (pi * alpha) for alpha in (0, 0.5]."""
+    if alpha < 1e-4:
+        t2 = (math.pi * alpha) ** 2
+        return 1.0 - t2 * (1.0 / 6.0 - t2 / 120.0)
+    return math.sin(math.pi * alpha) / (math.pi * alpha)
+
+
+def _x_over_1mexp(x: float) -> float:
+    """Evaluate x / (1 - exp(-x)) for x >= 0 without 0/0 cancellation."""
+    if x < 1e-4:
+        return 1.0 + x * (0.5 + x * (1.0 / 12.0 - x * x / 720.0))
+    return x / (-math.expm1(-x))
+
+
+def _quadrature(shift_apply, beta, v, y0, y1, h, *, Av_lazy=None, y_anchor: float = 0.0, L_win: float = 60.0):
     """(value, nodes, solve defect): the sinc rule and the weighted sum of the true
     residuals of shifted solves that stopped short.  For an accretive normal A,
     ‖A (t + A)⁻¹‖ ≤ 1, so the defect bounds the error those solves add.
 
     When β approaches 1 or 0 so that y1 > 650 or y0 < −650 would overflow / underflow
     ``exp(y)`` in IEEE-754 float64, the lattice nodes past ±650 are summed in closed
-    form as finite geometric series on the exact sinc grid (where e^{−y}‖A‖ ≪ ε gives
-    e^{βy} A(e^y I + A)⁻¹v = e^{−(1−β)y} Av on the upper tail, and t = e^{−650} pins
-    A(t I + A)⁻¹v on the lower tail), keeping O(1) solves and avoiding overflow.
+    form as exact geometric series on the sinc grid (using sin(π(1−β))/(π(1−β)) and
+    x/(1 − e^{−x}) so no precision is lost even at nextafter(1, 0) or nextafter(0, 1)).
     """
-    n_total = max(1, int(math.floor((y1 + 0.5 * h - y0) / h)) + 1)
+    c = _sin_pi_over_pi(beta) * h
     acc = None
     defect = 0.0
     box = getattr(shift_apply, "residual", None)
 
-    # Lower underflow tail: y_k = y0 + k*h < -_Y_SAFE
-    k_lo = 0
-    if y0 < -_Y_SAFE:
-        k_lo = min(n_total, int(math.floor((-_Y_SAFE - y0) / h)) + 1)
-        if k_lo > 0:
-            y_last_lo = y0 + (k_lo - 1) * h
-            # Sum_{j=0}^{k_lo-1} exp(beta * (y_last_lo - j*h))
-            denom_lo = -math.expm1(-beta * h)
-            g_lo = (math.exp(beta * y_last_lo) * (-math.expm1(-beta * k_lo * h)) / denom_lo
-                    if denom_lo > 0.0 else float(k_lo) * math.exp(beta * y_last_lo))
-            v_lo = shift_apply(math.exp(-_Y_SAFE), v)
-            if box is not None:
-                defect += g_lo * box[0]
-                box[0] = 0.0
-            acc = g_lo * v_lo
-
-    # Upper overflow tail: y_k = y0 + k*h > _Y_SAFE
-    k_hi = n_total
-    if y0 + (n_total - 1) * h > _Y_SAFE:
-        k_hi = max(k_lo, int(math.floor((_Y_SAFE - y0) / h)) + 1)
-
-    # Interior sinc nodes: exact original loop when [y0, y1] lies inside [-650, 650]
-    if k_lo == 0 and k_hi == n_total:
+    # Normal interior-only path when [y0, y1] lies strictly within [-650, 650]
+    if y0 >= -_Y_SAFE and y1 <= _Y_SAFE:
         ys = np.arange(y0, y1 + 0.5 * h, h)
         for y in ys:
-            wy = math.exp(beta * float(y))
-            term = wy * shift_apply(math.exp(float(y)), v)
-            if box is not None:
-                defect += wy * box[0]
-                box[0] = 0.0
-            acc = term if acc is None else acc + term
-        n_eval = len(ys)
-    else:
-        for k in range(k_lo, k_hi):
-            yf = y0 + k * h
+            yf = float(y)
             wy = math.exp(beta * yf)
             term = wy * shift_apply(math.exp(yf), v)
             if box is not None:
                 defect += wy * box[0]
                 box[0] = 0.0
             acc = term if acc is None else acc + term
-        if k_hi < n_total:
-            n_up = n_total - k_hi
-            y_first_hi = y0 + k_hi * h
-            om = 1.0 - beta
-            denom_hi = -math.expm1(-om * h)
-            g_hi = (math.exp(-om * y_first_hi) * (-math.expm1(-om * n_up * h)) / denom_hi
-                    if denom_hi > 0.0 else float(n_up) * math.exp(-om * y_first_hi))
-            Av = Av_lazy()
-            term_hi = g_hi * Av
-            acc = term_hi if acc is None else acc + term_hi
-        n_eval = (k_hi - k_lo) + (1 if k_lo > 0 else 0)
+        return c * acc, len(ys), c * defect
 
-    c = (math.sin(math.pi * beta) / math.pi) * h
-    return c * acc, n_eval, c * defect
+    # Overflow/underflow-safe anchored sinc lattice y_m = y_anchor + m * h
+    lo_clamp = max(y0, -_Y_SAFE)
+    hi_clamp = min(y1, _Y_SAFE)
+    m_lo = int(math.ceil((lo_clamp - y_anchor) / h))
+    m_hi = int(math.floor((hi_clamp - y_anchor) / h))
+    n_eval = 0
+
+    # Lower tail: y_m < lo_clamp (y0 < -_Y_SAFE)
+    if y0 < -_Y_SAFE:
+        y_last_lo = y_anchor + (m_lo - 1) * h
+        span_lo = max(0.0, L_win + beta * (y_last_lo + h - y_anchor))
+        tail_factor_lo = -math.expm1(-span_lo)
+        if beta <= 0.5:
+            w_lo = _sinc_pi(beta) * _x_over_1mexp(beta * h) * math.exp(beta * y_last_lo) * tail_factor_lo
+        else:
+            w_lo = c * math.exp(beta * y_last_lo) * tail_factor_lo / (-math.expm1(-beta * h))
+        v_lo = shift_apply(math.exp(-_Y_SAFE), v)
+        n_eval += 1
+        if box is not None:
+            defect += w_lo * box[0]
+            box[0] = 0.0
+        acc = w_lo * v_lo
+
+    # Interior nodes in [-_Y_SAFE, _Y_SAFE]
+    acc_int = None
+    defect_int = 0.0
+    for m in range(m_lo, m_hi + 1):
+        yf = y_anchor + m * h
+        wy = math.exp(beta * yf)
+        term = wy * shift_apply(math.exp(yf), v)
+        n_eval += 1
+        if box is not None:
+            defect_int += wy * box[0]
+            box[0] = 0.0
+        acc_int = term if acc_int is None else acc_int + term
+    if acc_int is not None:
+        scaled_int = c * acc_int
+        acc = scaled_int if acc is None else acc + scaled_int
+        defect += c * defect_int
+
+    # Infinite analytic upper tail: y_m >= y_anchor + (m_hi + 1) * h > _Y_SAFE
+    # Since lmax <= 1e40, ||A|| e^{-y} < 1e-242 for all y >= 650, so A(e^y I + A)^{-1}v == e^{-y} Av.
+    if y1 > _Y_SAFE:
+        y_first_hi = y_anchor + (m_hi + 1) * h
+        om = 1.0 - beta
+        if beta > 0.5:
+            w_hi = _sinc_pi(om) * _x_over_1mexp(om * h) * math.exp(-om * y_first_hi)
+        else:
+            w_hi = c * math.exp(-om * y_first_hi) / (-math.expm1(-om * h))
+        Av = Av_lazy()
+        term_hi = w_hi * Av
+        acc = term_hi if acc is None else acc + term_hi
+
+    return acc, n_eval, defect
 
 
 def _mode_shift(lam, beta, tau):
@@ -565,7 +614,7 @@ def fractional_power(A, exponent, v, *, n_nodes=None, rtol=None, certify=True):
         if len(v.shape) not in (1, 2) or v.shape[0] == 0:
             raise ShapeError(f"v must be (N,) or (N, p); got shape {tuple(v.shape)}")
         vh = v if dv.kind in "fc" else _astype(v, float)
-        if not math.isfinite(_norm(vh.reshape(-1))):
+        if not math.isfinite(_norm(_flat(vh))):
             raise NonFiniteInput("v contains NaN or inf")
     if xa is not None and len(getattr(A, "shape", ())) == 2 and not hasattr(A, "matvec"):
         # a device matrix: v joins it on its device in a common dtype (no host copy of A)
@@ -597,7 +646,8 @@ def fractional_power(A, exponent, v, *, n_nodes=None, rtol=None, certify=True):
                                      shift_solves=sum(c.shift_solves for c in cols),
                                      n_nodes_fine=c0.n_nodes_fine, rtol=rtol, lambda_max=c0.lambda_max)
 
-    # Validate shape/finiteness before scale probing
+    # Validate shape/dtype/finiteness before scale probing
+    _check_operator_dtype(A)
     if isinstance(A, np.ndarray):
         if A.ndim != 2 or A.shape[0] != A.shape[1]:
             raise ShapeError(f"A must be a square matrix; got shape {A.shape}")
@@ -634,7 +684,7 @@ def fractional_power(A, exponent, v, *, n_nodes=None, rtol=None, certify=True):
         A_work = A
 
     exp2_v = 0
-    nv_in = _norm(vh.reshape(-1)) if _xp(vh) is not None else _safe_host_norm(vh)
+    nv_in = _norm(_flat(vh)) if _xp(vh) is not None else _safe_host_norm(vh)
     if nv_in > 0.0 and (nv_in < 1e-100 or nv_in > 1e100):
         _, exp2_v = math.frexp(nv_in)
         vh_work = _pow2_scale(vh, -exp2_v)
@@ -645,7 +695,7 @@ def fractional_power(A, exponent, v, *, n_nodes=None, rtol=None, certify=True):
                        else _shift_apply_factory(A_work, N, rtol, like=like))
     mv_op = _operator_matvec(A_work, N, like=like)
     lmax = _check_branch(np.asarray(ev), N)
-    L = math.log(1.0 / rtol) + math.log(4.0 / (beta * (1.0 - beta)))
+    L = math.log(1.0 / rtol) + math.log(4.0) - math.log(beta) - math.log1p(-beta)
     if lmax == 0.0:                            # A = 0: every mode is a zero mode
         y = _zeros(tuple(vh.shape), _dtype_of(vh), like)
         return FractionalPowerResult(y=_out(y, ref), exponent=beta, n_nodes=0, h=0.0,
@@ -653,6 +703,7 @@ def fractional_power(A, exponent, v, *, n_nodes=None, rtol=None, certify=True):
                                      accept=True if certify else None, shift_solves=0,
                                      n_nodes_fine=0 if certify else None, rtol=rtol,
                                      lambda_max=0.0)
+    y_anchor = math.log(lmax)
     y0, y1 = _window(lmax, beta, L)
     if n_nodes is None:
         h = 2.0 * math.pi ** 2 / math.log(4.0 / rtol)
@@ -679,7 +730,7 @@ def fractional_power(A, exponent, v, *, n_nodes=None, rtol=None, certify=True):
             if not np.all(np.isfinite(scaled)):
                 raise PrecisionLoss("A^exponent @ v overflows working float64 range")
         else:
-            if not math.isfinite(_norm(scaled.reshape(-1))):
+            if not math.isfinite(_norm(_flat(scaled))):
                 raise PrecisionLoss("A^exponent @ v overflows working precision")
         return scaled
 
@@ -687,9 +738,10 @@ def fractional_power(A, exponent, v, *, n_nodes=None, rtol=None, certify=True):
     win_shift = exp2_A * math.log(2.0)
     win_out = (y0 + win_shift, y1 + win_shift)
 
-    Q1, m1, d1 = _quadrature(shift_apply, beta, vh_work, y0, y1, h, Av_lazy=_get_av)
+    Q1, m1, d1 = _quadrature(shift_apply, beta, vh_work, y0, y1, h,
+                             Av_lazy=_get_av, y_anchor=y_anchor, L_win=L)
     if not certify:
-        n1 = _norm(Q1)
+        n1 = _norm(_flat(Q1)) if _xp(Q1) is not None else _norm(Q1)
         if d1 > rtol * n1:
             raise PrecisionLoss(f"shifted solves stopped short: their weighted residual "
                                 f"{d1 / max(n1, 1e-300):.3g} of ‖A^β v‖ exceeds rtol = {rtol:g}")
@@ -697,14 +749,16 @@ def fractional_power(A, exponent, v, *, n_nodes=None, rtol=None, certify=True):
         return FractionalPowerResult(y=_out(y, ref), exponent=beta, n_nodes=m1, h=h, window=win_out,
                                      estimate=None, accept=None, shift_solves=m1, rtol=rtol,
                                      lambda_max=lmax_out)
-    Q2, m2, d2 = _quadrature(shift_apply, beta, vh_work, y0 - _WIDEN / beta, y1 + _WIDEN / (1.0 - beta),
-                             0.5 * h, Av_lazy=_get_av)
-    n2 = _norm(Q2)
+    y0_fine, y1_fine = _window(lmax, beta, L + _WIDEN)
+    Q2, m2, d2 = _quadrature(shift_apply, beta, vh_work, y0_fine, y1_fine,
+                             0.5 * h, Av_lazy=_get_av, y_anchor=y_anchor, L_win=L + _WIDEN)
+    n2 = _norm(_flat(Q2)) if _xp(Q2) is not None else _norm(Q2)
     eps_w = float(np.finfo(np.result_type(_dtype_of(vh), np.float32)).eps)
     if dense and xa is None:
         eps_w = EPS                            # a host matrix is reduced in float64 / complex128
     tau = math.sqrt(N) * eps_w * lmax
-    diff = _norm(Q1 - Q2) + d1 + d2 + _rounding_floor(shift_apply, ev, vh_work, beta, tau)
+    dq = _norm(_flat(Q1 - Q2)) if _xp(Q2) is not None else _norm(Q1 - Q2)
+    diff = dq + d1 + d2 + _rounding_floor(shift_apply, ev, vh_work, beta, tau)
     est = diff / n2 if n2 > 0 else (0.0 if diff == 0 else math.inf)
     if not (math.isfinite(est) and math.isfinite(n2)):
         raise NonFiniteInput("the quadrature produced non-finite values")
@@ -722,7 +776,7 @@ def _realify(y, v):
             return y.real
         return y
     xp = _xp(y)
-    if xp.iscomplex(y) and not _iscomplex(v) and _norm(xp.mod.imag(y).reshape(-1)) == 0.0:
+    if xp.iscomplex(y) and not _iscomplex(v) and _norm(_flat(xp.mod.imag(y))) == 0.0:
         return xp.mod.real(y)
     return y
 
@@ -745,49 +799,145 @@ def _accepts_dt(step):
 
 def _vnorm(x):
     xp = _xp(x)
-    return float(np.linalg.norm(np.ravel(x))) if xp is None else xp.norm(x)
+    return _safe_host_norm(np.ravel(x)) if xp is None else xp.norm(_flat(x))
 
 
 def _laplace_series(step, z, rhs, dt, max_terms, window=50):
     """dt·(½ rhs + Σ_{k≥1} e^{−zk dt} S(dt)^k rhs) until the terms fall below 1e-17 of the sum.
 
-    After 2·window terms the per-term decay rate ρ is read off the last 2·window
-    norms; when ρ ≥ 1 (a constant term on ker(L − ωI) at Re z = ω, or growth) or
-    the terms ρ^j still needed to reach 1e-17 of the sum exceed the remaining
-    budget, the series cannot converge and ``DomainError`` is raised at once,
-    instead of after max_terms steps."""
+    Tracks dynamic power-of-two rescaling ``S(dt)^k rhs == 2**u_exp2 * u`` whenever
+    ``‖u‖`` grows above ``1e100`` or falls below ``1e-100``, combining ``u_exp2 * ln 2``
+    with ``−Re(z)·k·dt`` in the exponent before ``exp(...)`` so growing semigroups with
+    ``Re z > ω > 0`` (e.g. ``e^{100t}`` at ``z = 101``) never overflow prematurely.
+    """
+    zc = complex(z)
+    z_re, z_im = zc.real, zc.imag
     acc = 0.5 * rhs
-    u = rhs
-    q = complex(np.exp(-z * dt))
-    q = q.real if q.imag == 0.0 else q
-    qk = 1.0
+    u = _copy(rhs)
+    u_exp2 = 0
     norms = []
-    for k in range(1, max_terms):
-        u = step(u, dt)
-        qk = qk * q
-        term = qk * u
-        acc = acc + term
-        tn = _vnorm(term)
-        norms.append(tn)
-        if not math.isfinite(tn):
-            raise DomainError("the Laplace series produced non-finite terms: Re z is not to the "
-                              "right of the growth bound of the stepper")
-        an = _vnorm(acc)
-        if k > 5 and tn <= 1e-17 * an:
-            return dt * acc, k
-        if k > 2 * window and norms[-1] > norms[-1 - window] and norms[-1] > norms[0]:
-            raise DomainError("the Laplace series e^{−zk dt}S(dt)^k rhs does not decay: "
-                              "Re z ≤ ω, the growth bound of the stepper")
-        if k > 2 * window and norms[-1 - 2 * window] > 0.0 and tn > 0.0:
-            rho = (tn / norms[-1 - 2 * window]) ** (1.0 / (2 * window))
-            need = math.inf if rho >= 1.0 else math.log(1e-17 * an / tn) / math.log(rho)
-            if need > max_terms - k:
-                raise DomainError(f"the Laplace series e^(−zk dt)S(dt)^k rhs does not decay "
-                                  f"geometrically (term ratio {rho:.6g} per step after {k} terms, "
-                                  f"{need:.3g} more terms needed, {max_terms - k} left): Re z ≤ ω, "
-                                  "the growth bound of the stepper, or too close to it")
+    xp_rhs = _xp(rhs)
+
+    def _fnorm(x):
+        if xp_rhs is not None:
+            return xp_rhs.norm(_flat(x))
+        if isinstance(x, np.ndarray) and x.ndim == 1:
+            s2 = float(np.vdot(x, x).real) if np.iscomplexobj(x) else float(x.dot(x))
+            if 1e-290 < s2 < 1e290:
+                return math.sqrt(s2)
+        return _safe_host_norm(np.ravel(x))
+
+    with np.errstate(over="ignore", under="ignore"):
+        for k in range(1, max_terms):
+            u = step(u, dt)
+            un = _fnorm(u)
+            if not math.isfinite(un):
+                raise DomainError("the Laplace series produced non-finite terms: Re z is not to the "
+                                  "right of the growth bound of the stepper")
+            if un > 0.0 and (un > 1e100 or un < 1e-100):
+                _, de2 = math.frexp(un)
+                u = _pow2_scale(u, -de2)
+                u_exp2 += de2
+                un = math.ldexp(un, -de2)
+            t_k = k * dt
+            re_arg = (u_exp2 * _LN2_HI - z_re * t_k) + u_exp2 * _LN2_LO
+            if re_arg > 709.0:
+                if un == 0.0:
+                    wk = 0.0
+                elif math.log(un) + re_arg > 709.0:
+                    raise DomainError("the Laplace series produced non-finite terms: Re z is not to the "
+                                      "right of the growth bound of the stepper")
+                else:
+                    e_sh = int(math.floor(re_arg / math.log(2.0)))
+                    u = _pow2_scale(u, e_sh)
+                    u_exp2 -= e_sh
+                    un = _fnorm(u)
+                    re_arg = (u_exp2 * _LN2_HI - z_re * t_k) + u_exp2 * _LN2_LO
+                    mag = math.exp(re_arg)
+                    wk = mag if z_im == 0.0 else mag * complex(math.cos(-z_im * t_k), math.sin(-z_im * t_k))
+            elif re_arg < -745.0:
+                wk = 0.0
+            else:
+                mag = math.exp(re_arg)
+                wk = mag if z_im == 0.0 else mag * complex(math.cos(-z_im * t_k), math.sin(-z_im * t_k))
+            term = wk * u
+            acc = acc + term
+            tn = abs(wk) * un
+            norms.append(tn)
+            if not math.isfinite(tn):
+                raise DomainError("the Laplace series produced non-finite terms: Re z is not to the "
+                                  "right of the growth bound of the stepper")
+            if k > 5:
+                an = _fnorm(acc)
+                if tn <= 1e-17 * an:
+                    return dt * acc, k
+            else:
+                an = 0.0
+            if k > 2 * window and norms[-1] > norms[-1 - window] and norms[-1] > norms[0]:
+                raise DomainError("the Laplace series e^{−zk dt}S(dt)^k rhs does not decay: "
+                                  "Re z ≤ ω, the growth bound of the stepper")
+            if k > 2 * window and norms[-1 - 2 * window] > 0.0 and tn > 0.0:
+                rho = (tn / norms[-1 - 2 * window]) ** (1.0 / (2 * window))
+                need = math.inf if rho >= 1.0 else math.log(1e-17 * an / tn) / math.log(rho)
+                if need > max_terms - k:
+                    raise DomainError(f"the Laplace series e^(−zk dt)S(dt)^k rhs does not decay "
+                                      f"geometrically (term ratio {rho:.6g} per step after {k} terms, "
+                                      f"{need:.3g} more terms needed, {max_terms - k} left): Re z ≤ ω, "
+                                      "the growth bound of the stepper, or too close to it")
     raise DomainError(f"the Laplace series did not converge within {max_terms} terms "
                       "(Re z too close to the growth bound)")
+
+
+def _stepper_aliased(step, rhs, dt_min: float, z: complex, growth_bound) -> bool:
+    """Detect high-frequency phase wrapping on the dyadic grid {dt, dt/2, dt/4, ...}.
+
+    Advances 4 steps of ``dt_min`` first so stiff dissipative modes (Re λ · dt_min ≪ −1)
+    have already decayed, then builds the cubic Lagrange interpolant of ``S(s·h_p) u`` on
+    ``s ∈ {0, 1/3, 2/3, 1}`` and checks trajectory consistency at three algebraically
+    independent irrationals ``((√5−1)/2, √2−1, π−3)``."""
+    nrhs = _vnorm(rhs)
+    if nrhs == 0.0:
+        return False
+    u_test = _copy(rhs)
+    for _ in range(4):
+        u_next = step(_copy(u_test), dt_min)
+        nu = _vnorm(u_next)
+        if not math.isfinite(nu):
+            return False
+        if nu > 1e50 or (0.0 < nu < 1e-50):
+            _, e2 = math.frexp(nu)
+            u_next = _pow2_scale(u_next, -e2)
+        u_test = u_next
+    nt = _vnorm(u_test)
+    if nt <= 1e-12 * nrhs:
+        u_test = _copy(rhs)
+        nt = nrhs
+    elif nt > 1e10 or nt < 1e-10:
+        _, e2 = math.frexp(nt)
+        u_test = _pow2_scale(u_test, -e2)
+        nt = math.ldexp(nt, -e2)
+
+    gb_sc = abs(float(growth_bound)) if growth_bound is not None else 0.0
+    h_p = min(0.25 * dt_min, 0.5 / max(gb_sc, abs(z), 1.0 / dt_min))
+    g0 = u_test
+    g1 = step(_copy(u_test), h_p / 3.0)
+    g2 = step(_copy(u_test), 2.0 * h_p / 3.0)
+    g3 = step(_copy(u_test), h_p)
+    span = max(_vnorm(g1 - g0), _vnorm(g2 - g0), _vnorm(g3 - g0))
+    tol = 0.06 * span + 1e3 * EPS * nt
+    for alpha in (0.5 * (math.sqrt(5.0) - 1.0), math.sqrt(2.0) - 1.0, math.pi - 3.0):
+        a1 = alpha - 1.0 / 3.0
+        a2 = alpha - 2.0 / 3.0
+        a3 = alpha - 1.0
+        l0 = -4.5 * a1 * a2 * a3
+        l1 = 13.5 * alpha * a2 * a3
+        l2 = -13.5 * alpha * a1 * a3
+        l3 = 4.5 * alpha * a1 * a2
+        pred = l0 * g0 + l1 * g1 + l2 * g2 + l3 * g3
+        actual = step(_copy(u_test), alpha * h_p)
+        if _vnorm(actual - pred) > tol:
+            return True
+    return False
 
 
 def z_resolvent(step, z, rhs, dt, *, nominal_order=None, richardson_levels=3, growth_bound=None,
@@ -905,14 +1055,8 @@ def z_resolvent(step, z, rhs, dt, *, nominal_order=None, richardson_levels=3, gr
     aliased = bool(abs(z.imag) * dt >= math.pi or abs(z.imag) * dt_min >= 0.5 * math.pi)
     accept = bool((not aliased) and (consistent or roundoff)
                   and est is not None and est <= max(rtol, 1e3 * EPS))
-    if accept:
-        # Incommensurate golden-ratio 1-step check catches generator frequency wrapping on dyadic grids
-        phi = 0.5 * (math.sqrt(5.0) - 1.0)
-        d_dyad = _vnorm(step(rhs, dt_min) - rhs)
-        d_phi = _vnorm(step(rhs, phi * dt_min) - rhs)
-        nrhs = _vnorm(rhs)
-        if d_phi > 1e3 * EPS * nrhs and d_dyad < 0.05 * d_phi:
-            accept = False
+    if accept and _stepper_aliased(step, rhs, dt_min, z, growth_bound):
+        accept = False
     if z.imag == 0.0 and not _iscomplex(rhs):
         y = _realify(y, rhs)
     return ZResolventResult(y=_out(y, ref), orders_assumed=tuple(int(p) for p in orders),

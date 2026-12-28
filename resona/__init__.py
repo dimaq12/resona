@@ -22,17 +22,50 @@ Every deliberate failure raises ``resona.ResonaError`` (a ``ValueError``) with o
 of eleven codes.  The 5.2.1 names keep working and emit a ``DeprecationWarning``
 naming their 6.0 replacement.
 """
+import importlib as _importlib
+
 from ._core.errors import ResonaError
-from . import _core, operator, free, rmt, algebra, dynamics, defect, solve
-from .operator import probe, apply, quadform
-from . import _legacy
+from . import _core
 
-_legacy.install()
-
-__version__ = "6.0.4"
+__version__ = "6.0.5"
 __all__ = ["probe", "apply", "quadform", "ResonaError", "operator", "free", "rmt", "algebra",
            "dynamics", "defect", "solve"]
 
+_SUBSYSTEMS = frozenset({"operator", "free", "rmt", "algebra", "dynamics", "defect", "solve"})
+_OPERATOR_VERBS = frozenset({"probe", "apply", "quadform"})
+
+
+def _resolve_subpkg_legacy(pkg: str, name: str):
+    leg = globals().get("_legacy")
+    if leg is None:
+        leg = _importlib.import_module("._legacy", __name__)
+        globals()["_legacy"] = leg
+    return leg.resolve_subpackage(pkg, name)
+
 
 def __getattr__(name):
-    return _legacy.resolve_top_level(name)
+    if name in _SUBSYSTEMS:
+        mod = _importlib.import_module(f".{name}", __name__)
+        globals()[name] = mod
+        return mod
+    if name in _OPERATOR_VERBS:
+        op = globals().get("operator")
+        if op is None:
+            op = _importlib.import_module(".operator", __name__)
+            globals()["operator"] = op
+        val = getattr(op, name)
+        globals()[name] = val
+        return val
+    if name == "_legacy":
+        leg = _importlib.import_module("._legacy", __name__)
+        globals()["_legacy"] = leg
+        return leg
+    leg = globals().get("_legacy")
+    if leg is None:
+        leg = _importlib.import_module("._legacy", __name__)
+        globals()["_legacy"] = leg
+    return leg.resolve_top_level(name)
+
+
+def __dir__():
+    return sorted(set(globals()) | set(__all__))

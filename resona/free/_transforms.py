@@ -19,7 +19,7 @@ library's spectral reads land on dynamics data.
 """
 from __future__ import annotations
 
-from .._core.errors import DomainError, NonFiniteInput
+from .._core.errors import DomainError, InvalidArgument, NonFiniteInput, ShapeError
 
 from typing import Callable, Sequence, Union
 
@@ -35,15 +35,44 @@ ArrayLike = Union[float, Sequence[float], np.ndarray]
 
 def _nw(s):
     if hasattr(s, "nodes"):
-        return np.asarray(s.nodes, float), np.asarray(s.weights, float)
-    nodes, weights = s
-    return np.asarray(nodes, float), np.asarray(weights, float)
+        raw_n, raw_w = s.nodes, s.weights
+    else:
+        try:
+            raw_n, raw_w = s
+        except (TypeError, ValueError):
+            raise InvalidArgument("spectrum must be a Spectrum or a (nodes, weights) pair") from None
+    if np.iscomplexobj(raw_n) or np.iscomplexobj(raw_w):
+        raise DomainError("spectral measure nodes and weights must be real")
+    return np.asarray(raw_n, float), np.asarray(raw_w, float)
+
+
+def _clean_measure(s, caller: str):
+    """Validate 1-D probability measure, strip zero-weight atoms, and normalise
+    weights safely without intermediate overflow (e.g. w = [1e308, 1e308])."""
+    nodes, w = _nw(s)
+    if nodes.ndim != 1 or w.ndim != 1 or nodes.shape != w.shape:
+        raise ShapeError(f"{caller}: nodes and weights must be 1-D arrays of equal length, "
+                         f"got {nodes.shape} and {w.shape}")
+    if nodes.size == 0:
+        raise DomainError(f"{caller}: spectrum must have at least one atom")
+    if not (np.all(np.isfinite(nodes)) and np.all(np.isfinite(w))):
+        raise NonFiniteInput(f"{caller}: nodes and weights must be finite")
+    if np.any(w < 0.0):
+        raise DomainError(f"{caller}: weights must be non-negative")
+    w_max = float(np.max(w))
+    if not (w_max > 0.0):
+        raise DomainError(f"{caller}: spectrum total weight must be strictly positive")
+    pos = w > 0.0
+    nodes = nodes[pos]
+    w_scaled = w[pos] / w_max
+    w = w_scaled / float(np.sum(w_scaled))
+    return nodes, w
 
 
 def cauchy(s: Spectrum, z) -> Union[complex, np.ndarray]:
     """Stieltjes/Cauchy transform G(z) = Σ w_i/(z − λ_i) of a spectrum;
     z scalar or array (the result has z's shape)."""
-    nodes, w = _nw(s); w = w / w.sum()
+    nodes, w = _clean_measure(s, "cauchy")
     zz = np.asarray(z)
     if zz.ndim == 0:
         return np.sum(w / (z - nodes))
@@ -53,49 +82,98 @@ def cauchy(s: Spectrum, z) -> Union[complex, np.ndarray]:
 def r_transform(s: Spectrum, w: ArrayLike, tol: float = 1e-7) -> Union[float, np.ndarray]:
     """R-transform R(w) = G⁻¹(w) − 1/w (scalar or array w>0). R_{A⊞B}=R_A+R_B.
 
-    Vectorized bisection on the monotone G (55 halvings → machine-tight for
-    float64), all query points solved at once.  After the bisection the root
-    residual |G(z*) − w| is checked against `tol·max(1/scale,|w|)`; a target that no
-    z* in the domain (z > λmax) can realize raises ValueError instead of
-    silently returning a bracket endpoint.
+    Substitutes z = 1/w + λ_max − δ (so R(w) = λ_max − δ directly), turning
+    G(z) = w into the cancellation-free, pole-free monotone equation
 
-    PRECISION NOTE: the root z* ≈ 1/w is found in absolute coordinates and
-    1/w subtracted — for w ≪ 1 this cancels ~|log₁₀ w| digits (R(1e-10)
-    carries ~6 significant digits, not 16).  w ≤ 0 returns R(0) = mean (the
-    analytic limit at 0⁺; strictly negative w is outside the domain).
+        Φ̃(δ) = Σ_i wt_i · (δ − g_i) / (1 + w · (g_i − δ)) = 0
 
-    Scale law: G_{cA}(z) = G_A(z/c)/c, hence R_{cA}(w) = c·R_A(c·w) for c > 0
-    (and R_{A+b} = R_A + b).  The bracket and the residual check are measured
-    in the spectrum's own scale (its width, else max|λ|, else 1), never in an
-    absolute unit, so the law holds to rounding for any c."""
-    nodes, wt = _nw(s); wt = wt / wt.sum(); lam = float(nodes.max())
-    span = float(lam - nodes.min())
-    scale = span or float(np.abs(nodes).max()) or 1.0      # the spectrum's own length unit
-    wq = np.atleast_1d(np.asarray(w, float))
-    out = np.empty(len(wq))
-    pos = wq > 0
-    out[~pos] = float(np.sum(wt * nodes))                   # R(0) = mean
+    with g_i = λ_max − λ_i ≥ 0, bracketed analytically on the compact interval
+    δ ∈ [0, min(λ_max − μ_1, (1 − p_max)/w)] where every denominator is ≥ p_max > 0.
+    This eliminates 1/w subtraction cancellation completely, giving full machine
+    precision across all w ∈ (0, ∞) (down to w = 1e-300 and up to w = 1e300).
+    w ≤ 0 returns R(0) = mean (the analytic limit at 0⁺).
+
+    Scale & shift laws: R_{cA}(w) = c·R_A(c·w) for c > 0 and R_{A+b}(w) = R_A(w) + b."""
+    nodes, wt = _clean_measure(s, "r_transform")
+    if np.iscomplexobj(w):
+        raise DomainError("r_transform: query w must be real")
+    w_arr = np.asarray(w, float)
+    if not np.all(np.isfinite(w_arr)):
+        raise NonFiniteInput("r_transform: query w must be finite")
+    scalar = w_arr.ndim == 0
+    orig_shape = w_arr.shape
+    wq = w_arr.ravel()
+
+    lam_max = float(nodes.max())
+    lam_min = float(nodes.min())
+    g = np.maximum(lam_max - nodes, 0.0)                    # g_i = λ_max − λ_i >= 0
+    mean_gap = float(np.sum(wt * g))                        # λ_max − μ_1 >= 0
+    mean_val = lam_max - mean_gap
+
+    if lam_max == lam_min or mean_gap == 0.0:
+        out = np.full(wq.size, lam_max, dtype=float)
+        return float(out[0]) if scalar else out.reshape(orig_shape)
+
+    out = np.empty(wq.size, dtype=float)
+    pos = wq > 0.0
+    out[~pos] = mean_val
     if pos.any():
         wp = wq[pos]
-        G = lambda z: (wt[None, :] / (z[:, None] - nodes[None, :])).sum(1)
-        lo = np.full(len(wp), lam + 1e-12 * scale)
-        hi = np.full(len(wp), lam + scale)
-        for _ in range(200):                                # bracket: G↓ from +∞ to 0
-            mask = G(hi) > wp
-            if not mask.any():
+        p_max = float(wt[g == 0.0].sum())
+        one_minus_p = max(1.0 - p_max, 0.0)
+        lo = np.zeros(wp.size, dtype=float)
+        with np.errstate(divide="ignore", over="ignore"):
+            bound_w = np.where(wp > 0.0, one_minus_p / wp, mean_gap)
+        hi = np.minimum(mean_gap, bound_w)
+
+        def phi_and_dphi(delta):
+            diff = g[None, :] - delta[:, None]              # g_i − δ
+            den = 1.0 + wp[:, None] * diff                  # >= p_max > 0 on [0, hi]
+            inv_den = 1.0 / den
+            f_val = ((-diff) * inv_den) @ wt                # Σ wt_i (δ − g_i) / (1 + w(g_i − δ))
+            fp_val = (inv_den * inv_den) @ wt               # Φ̃'(δ) > 0
+            return f_val, fp_val
+
+        def phi_only(delta):
+            diff = g[None, :] - delta[:, None]
+            inv_den = 1.0 / (1.0 + wp[:, None] * diff)
+            return ((-diff) * inv_den) @ wt
+
+        # Φ̃ is strictly increasing and strictly convex (Φ̃' > 0, Φ̃'' > 0) on [0, hi]:
+        # starting at delta = hi (where Φ̃(hi) >= 0) gives monotone quadratic
+        # Newton convergence from above without overshooting the root.
+        delta = hi.copy()
+        conv = False
+        for _ in range(16):
+            fv, fpv = phi_and_dphi(delta)
+            lo = np.where(fv < 0.0, np.maximum(lo, delta), lo)
+            hi = np.where(fv > 0.0, np.minimum(hi, delta), hi)
+            exact_hit = fv == 0.0
+            if np.any(exact_hit):
+                lo = np.where(exact_hit, delta, lo)
+                hi = np.where(exact_hit, delta, hi)
+            if np.all((np.abs(fv) <= 1e-14 * np.maximum(hi, mean_gap * 1e-16))
+                      | ((hi - lo) <= 4.0 * np.finfo(float).eps * np.maximum(hi, 1e-300))):
+                conv = True
                 break
-            hi[mask] = lam + (hi[mask] - lam) * 2.0 + scale
-        for _ in range(55):                                 # bisection, machine-tight
-            mid = 0.5 * (lo + hi)
-            high = G(mid) > wp                              # root right of mid
-            lo = np.where(high, mid, lo)
-            hi = np.where(high, hi, mid)
-        mid = 0.5 * (lo + hi)
-        if np.any(np.abs(G(mid) - wp) > tol * np.maximum(1.0 / scale, np.abs(wp))):
+            cand = np.where(fpv > 0.0, delta - fv / np.where(fpv > 0.0, fpv, 1.0), 0.5 * (lo + hi))
+            inside = (cand > lo) & (cand < hi)
+            delta = np.where(inside, cand, 0.5 * (lo + hi))
+        if not conv:
+            for _ in range(55):
+                mid = 0.5 * (lo + hi)
+                fm = phi_only(mid)
+                neg = fm < 0.0
+                lo = np.where(neg, mid, lo)
+                hi = np.where(neg, hi, mid)
+            delta = 0.5 * (lo + hi)
+        fv_final = phi_only(delta)
+        scale = float(lam_max - lam_min) or float(np.abs(nodes).max()) or 1.0
+        if np.any(np.abs(fv_final) > tol * scale):
             raise DomainError("r_transform: target out of achievable range "
-                             "(no z > λmax realizes this w)")
-        out[pos] = mid - 1.0 / wp
-    return float(out[0]) if np.isscalar(w) else out
+                              "(no z > λmax realizes this w)")
+        out[pos] = lam_max - delta
+    return float(out[0]) if scalar else out.reshape(orig_shape)
 
 
 def s_transform(s: Spectrum, w: ArrayLike, tol: float = 1e-7) -> Union[float, np.ndarray]:
@@ -110,18 +188,12 @@ def s_transform(s: Spectrum, w: ArrayLike, tol: float = 1e-7) -> Union[float, np
     whose unique root lies in the analytic bracket [1/m̃_1, 1/p_max] for ALL
     w > 0 (down to 1e-300 and up to 1e300), giving S(w) = ((1 + w) η) /
     (λ_max (1 + w η))."""
-    nodes, wt = _nw(s)
+    nodes, wt = _clean_measure(s, "s_transform")
+    if np.iscomplexobj(w):
+        raise DomainError("s_transform: query w must be real")
     w_arr = np.asarray(w, float)
-    if not (np.all(np.isfinite(nodes)) and np.all(np.isfinite(wt)) and np.all(np.isfinite(w_arr))):
+    if not np.all(np.isfinite(w_arr)):
         raise NonFiniteInput("s_transform: nodes, weights and w must be finite")
-    if nodes.size == 0 or wt.size != nodes.size or np.any(wt < 0.0):
-        raise DomainError("s_transform: spectrum must have non-negative weights of matching non-zero length")
-    wsum = float(wt.sum())
-    if not (wsum > 0.0):
-        raise DomainError("s_transform: spectrum total weight must be strictly positive")
-    pos_w = wt > 0.0
-    nodes = nodes[pos_w]
-    wt = wt[pos_w] / float(wt[pos_w].sum())
     if float(nodes.min()) < 0.0:
         raise DomainError("s_transform requires a non-negative spectrum (found negative atom)")
     lam_max = float(nodes.max())
@@ -307,8 +379,8 @@ def free_convolution(sA: Spectrum, sB: Spectrum, order: int = 6) -> np.ndarray:
     are sensitive — with noisy SLQ input keep order ≲ 4 (or pass accurate moments).
     """
     from ._cumulants import free_cumulants, moments_from_cumulants
-    nA, wA = _nw(sA); wA = wA / wA.sum()
-    nB, wB = _nw(sB); wB = wB / wB.sum()
+    nA, wA = _clean_measure(sA, "free_convolution")
+    nB, wB = _clean_measure(sB, "free_convolution")
     mA = [float(np.sum(wA * nA ** n)) for n in range(1, order + 1)]
     mB = [float(np.sum(wB * nB ** n)) for n in range(1, order + 1)]
     kAB = np.array(free_cumulants(mA)) + np.array(free_cumulants(mB))

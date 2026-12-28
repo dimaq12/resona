@@ -22,7 +22,7 @@ from typing import Callable, Optional
 
 import numpy as np
 
-from ._backend import _host, _safe_host_norm
+from ._backend import _astype, _dtype_of, _host, _iscomplex, _put, _safe_host_norm, _xp
 
 __all__ = ["freivalds", "freivalds_identity", "unit_roundoff", "FreivaldsCertificate", "FREIVALDS_K", "FREIVALDS_SEED"]
 
@@ -83,9 +83,15 @@ def unit_roundoff(*arrays) -> float:
     """Unit roundoff u = eps/2 of the working precision of ``arrays``.
 
     The precision is the widest real floating type among the operands (at
-    least single precision); integer operands count as float64.
+    least single precision); integer operands count as float64.  Inspects
+    dtypes in O(1) without transferring device arrays to the host.
     """
-    dts = [np.asarray(_host(a)).real.dtype for a in arrays]
+    dts = []
+    for a in arrays:
+        dt = np.dtype(_dtype_of(a))
+        if np.issubdtype(dt, np.complexfloating):
+            dt = np.float32 if dt == np.complex64 else np.float64
+        dts.append(dt)
     dt = np.result_type(*dts, np.float32) if dts else np.float64
     if not np.issubdtype(dt, np.floating):
         dt = np.float64
@@ -143,6 +149,8 @@ def freivalds(X, factor, V, s, *, k: int = FREIVALDS_K, seed: int = FREIVALDS_SE
     """Certify polar decomposition X = factor · (V diag(s) Vᴴ) with P = V diag(s) Vᴴ ⪰ 0
     and partial-isometry polar factor ``factor`` on the full domain R^n / C^n.
     """
+    if _xp(X) is not None and _xp(factor) is not None and _xp(V) is not None:
+        return _certify_polar_device(X, factor, V, s, k=k, seed=seed, slack=slack)
     X, Q, V, s = (np.asarray(_host(a)) for a in (X, factor, V, s))
     if (
         X.ndim != 2 or Q.ndim != 2 or Q.shape != X.shape
@@ -152,9 +160,254 @@ def freivalds(X, factor, V, s, *, k: int = FREIVALDS_K, seed: int = FREIVALDS_SE
     ):
         inf_r = {"psd": math.inf, "orthogonality": math.inf, "identity": math.inf}
         return FreivaldsCertificate(accept=False, ratios=inf_r, k=int(k), seed=int(seed))
+    x_max = max(float(np.max(np.abs(X))) if X.size else 0.0, float(np.max(np.abs(s))) if s.size else 0.0)
+    if x_max > 0.0 and (x_max < 1e-120 or x_max > 1e120):
+        inv_sc = math.ldexp(1.0, -max(-1022, min(1022, math.frexp(x_max)[1])))
+        X = X * inv_sc
+        s = s * inv_sc
     aX = np.abs(X)
     return _witness_checks(lambda y: X @ y, lambda ay: aX @ ay, X.shape[0], X.shape[0] + V.shape[0],
                            Q, V, s, unit_roundoff(X, Q, V), k=k, seed=seed, slack=slack)
+
+
+def _dev_mT(mod, A):
+    linalg = getattr(mod, "linalg", None)
+    if linalg is not None and hasattr(linalg, "matrix_transpose"):
+        return linalg.matrix_transpose(A)
+    if hasattr(mod, "swapaxes"):
+        return mod.swapaxes(A, -1, -2)
+    return mod.permute_dims(A, (1, 0))
+
+
+def _dev_mH(xp, A):
+    t = _dev_mT(xp.mod, A)
+    return xp.conj(t) if _iscomplex(A) else t
+
+
+def _dev_col_norms(xp, M) -> np.ndarray:
+    """Overflow/underflow-safe column Euclidean norms of a (d, kk) device matrix,
+    transferring only O(kk) scalars to the host."""
+    mod = xp.mod
+    d, kk = int(M.shape[0]), int(M.shape[1])
+    if d == 0:
+        return np.zeros(kk, dtype=np.float64)
+    aM = mod.abs(M)
+    cmax_d = aM.amax(0) if (hasattr(aM, "amax") and hasattr(aM, "clone")) else mod.max(aM, axis=0)
+    cmax_h = np.asarray(xp.host(cmax_d), dtype=np.float64)
+    if not np.all(np.isfinite(cmax_h)):
+        return np.full(kk, np.nan, dtype=np.float64)
+    if not np.any(cmax_h > 0.0):
+        return np.zeros(kk, dtype=np.float64)
+    c_safe = mod.where(cmax_d > 0, cmax_d, mod.ones_like(cmax_d))
+    Ms = aM / mod.reshape(c_safe, (1, kk))
+    nrm_s = np.asarray(xp.host(mod.sqrt(mod.sum(Ms * Ms, axis=0))), dtype=np.float64)
+    return cmax_h * nrm_s
+
+
+def _dev_batch_ratio(xp, L_d, R_d, B_d, inner: int, slack: float, u: float) -> float:
+    if tuple(L_d.shape) != tuple(R_d.shape) or tuple(L_d.shape) != tuple(B_d.shape):
+        return math.inf
+    c_tau = slack * 4.0 * (inner + 2) * u
+    if not (math.isfinite(c_tau) and c_tau > 0.0):
+        return math.inf
+    res_v = _dev_col_norms(xp, L_d - R_d)
+    bnd_v = _dev_col_norms(xp, B_d)
+    if not (np.all(np.isfinite(res_v)) and np.all(np.isfinite(bnd_v))):
+        return math.inf
+    if not np.any(res_v > 0.0):
+        return 0.0
+    worst = 0.0
+    for j in range(len(res_v)):
+        rj = float(res_v[j])
+        bj = float(bnd_v[j])
+        if rj < 0.0 or bj < 0.0:
+            return math.inf
+        if rj == 0.0:
+            ratio = 0.0
+        elif bj == 0.0:
+            return math.inf
+        else:
+            ratio = (rj / bj) / c_tau
+        if not math.isfinite(ratio):
+            return math.inf
+        if ratio > worst:
+            worst = ratio
+    return worst
+
+
+def _certify_polar_device(X, Q, V, s_in, *, weights=None, weight_condition=None,
+                          k: int = FREIVALDS_K, seed: int = FREIVALDS_SEED,
+                          slack: float = 1.0) -> FreivaldsCertificate:
+    """On-device Freivalds certificate for device / Array-API matrices X, Q (m, n) and V (n, r).
+
+    All matrix-probe products run in X's namespace on its device; only O(k) scalar
+    column norms (k = 30) and the 1-D vector s (when not already on host) are moved
+    to the host — never the m×n matrices X or Q, nor the n×r matrix V.
+    """
+    xp = _xp(X)
+    mod = xp.mod
+    kk = int(k)
+    s_raw = np.asarray(s_in if isinstance(s_in, np.ndarray) else _host(s_in))
+    u = unit_roundoff(X, Q, V)
+    if (
+        len(X.shape) != 2 or len(Q.shape) != 2 or tuple(Q.shape) != tuple(X.shape)
+        or len(V.shape) != 2 or int(V.shape[0]) != int(X.shape[1])
+        or s_raw.ndim != 1 or int(s_raw.shape[0]) != int(V.shape[1])
+        or kk < 1 or not (math.isfinite(slack) and slack > 0.0 and math.isfinite(u) and u > 0.0)
+        or not np.all(np.isfinite(s_raw))
+    ):
+        inf_r = {"psd": math.inf, "orthogonality": math.inf, "identity": math.inf}
+        return FreivaldsCertificate(accept=False, ratios=inf_r, k=kk, seed=int(seed))
+    if np.iscomplexobj(s_raw) and float(np.max(np.abs(s_raw.imag))) > 0.0:
+        inf_r = {"psd": math.inf, "orthogonality": math.inf, "identity": math.inf}
+        return FreivaldsCertificate(accept=False, ratios=inf_r, k=kk, seed=int(seed))
+    if (
+        (X.shape[0] * X.shape[1] > 0 and not (bool(mod.all(mod.isfinite(X))) and bool(mod.all(mod.isfinite(Q)))))
+        or (V.shape[0] * V.shape[1] > 0 and not bool(mod.all(mod.isfinite(V))))
+    ):
+        inf_r = {"psd": math.inf, "orthogonality": math.inf, "identity": math.inf}
+        return FreivaldsCertificate(accept=False, ratios=inf_r, k=kk, seed=int(seed))
+
+    m, n, r_dim = int(X.shape[0]), int(X.shape[1]), int(V.shape[1])
+    s = s_raw.real.astype(np.float64)
+    a_s = np.abs(s)
+    has_weighted_x = False
+    w_factor_h = None
+    w_bound_h = None
+    s_bound_h = a_s
+    if weights is not None:
+        w_h = np.asarray(weights if isinstance(weights, np.ndarray) else _host(weights), dtype=np.float64)
+        if not np.all(np.isfinite(w_h)):
+            inf_r = {"psd": math.inf, "orthogonality": math.inf, "identity": math.inf}
+            return FreivaldsCertificate(accept=False, ratios=inf_r, k=kk, seed=int(seed))
+        if not (np.all(w_h == 1.0) and r_dim == min(m, n)):
+            has_weighted_x = True
+            w_factor_h = w_h
+            w_bound_h = np.abs(w_h)
+            if weight_condition is not None:
+                wc = np.asarray(weight_condition, dtype=np.float64)
+                if not np.all(np.isfinite(wc)):
+                    inf_r = {"psd": math.inf, "orthogonality": math.inf, "identity": math.inf}
+                    return FreivaldsCertificate(accept=False, ratios=inf_r, k=kk, seed=int(seed))
+                s_bound_h = a_s * (1.0 + wc)
+                w_bound_h = w_bound_h * (1.0 + wc)
+
+    w_iso = np.ones_like(s) if w_factor_h is None else w_factor_h
+    wb_iso = np.abs(w_iso) if w_bound_h is None else w_bound_h
+    aw_iso = np.abs(w_iso)
+    scale = float(a_s.max()) if s.size else 0.0
+    neg = float(max(0.0, -float(s.min()))) if s.size else 0.0
+    if neg > 0.0:
+        psd = math.inf if scale == 0.0 else (neg / scale) / (slack * 4.0 * (m + 2) * u)
+    else:
+        psd = 0.0
+
+    dt = _dtype_of(X)
+    aX = mod.abs(X)
+    aQ = mod.abs(Q)
+    aV = mod.abs(V)
+    rdt = _dtype_of(aX)
+    QH = _dev_mH(xp, Q)
+    VH = _dev_mH(xp, V)
+    aQH = _dev_mT(mod, aQ)
+    aVH = _dev_mT(mod, aV)
+
+    def _to_dt(arr):
+        return _astype(_put(np.ascontiguousarray(arr, dtype=rdt), aX), dt, copy=False)
+
+    def _to_rdt(arr):
+        return _astype(_put(np.ascontiguousarray(arr, dtype=rdt), aX), rdt, copy=False)
+
+    rng = np.random.default_rng(seed)
+    if r_dim > 0:
+        R_r = rng.standard_normal((r_dim, kk))
+        R_r_d = _to_dt(R_r)
+        aR_r_d = _to_rdt(np.abs(R_r))
+        orth_v = _dev_batch_ratio(xp, VH @ (V @ R_r_d), R_r_d, aVH @ (aV @ aR_r_d) + aR_r_d, n, slack, u)
+    else:
+        orth_v = 0.0
+
+    if n > 0:
+        Y = rng.standard_normal((n, kk))
+        Y_d = _to_dt(Y)
+        aY_d = _to_rdt(np.abs(Y))
+        VHY = VH @ Y_d if r_dim > 0 else None
+        aVHY = aVH @ aY_d if r_dim > 0 else None
+        if has_weighted_x:
+            wx_col = mod.reshape(_to_dt(w_factor_h), (r_dim, 1))
+            aw_col = mod.reshape(_to_rdt(np.abs(w_factor_h)), (r_dim, 1))
+            XY = X @ (V @ (wx_col * VHY))
+            aXY = aX @ (aV @ (aw_col * aVHY))
+            inner_x = m + 2 * n + r_dim
+        else:
+            XY = X @ Y_d
+            aXY = aX @ aY_d
+            inner_x = m + n
+
+        if r_dim > 0:
+            s_col = mod.reshape(_to_dt(s), (r_dim, 1))
+            bs_col = mod.reshape(_to_rdt(s_bound_h), (r_dim, 1))
+            RHS_id = Q @ (V @ (s_col * VHY))
+            aRHS_id = aQ @ (aV @ (bs_col * aVHY))
+            ident = _dev_batch_ratio(xp, XY, RHS_id, aXY + aRHS_id, inner_x + n + r_dim, slack, u)
+
+            w2s_col = mod.reshape(_to_dt(w_iso * w_iso * s), (r_dim, 1))
+            aw2s_col = mod.reshape(_to_rdt(aw_iso * np.maximum(a_s, 2.0 * s_bound_h - a_s)), (r_dim, 1))
+            RHS_iso = V @ (w2s_col * VHY)
+            aRHS_iso = aV @ (aw2s_col * aVHY)
+            orth_q = _dev_batch_ratio(xp, QH @ XY, RHS_iso, aQH @ aXY + aRHS_iso, inner_x + m + r_dim, slack, u)
+        else:
+            z_id = xp._make(mod.zeros, (m, kk), dtype=X.dtype, like=X)
+            ident = _dev_batch_ratio(xp, XY, z_id, aXY, inner_x + n, slack, u)
+            z_iso = xp._make(mod.zeros, (n, kk), dtype=X.dtype, like=X)
+            orth_q = _dev_batch_ratio(xp, QH @ XY, z_iso, aQH @ aXY, inner_x + m, slack, u)
+
+        k_pi = min(kk, 8)
+        Yp_d = Y_d[:, :k_pi]
+        aYp_d = aY_d[:, :k_pi]
+        QYp = Q @ Yp_d
+        aQYp = aQ @ aYp_d
+        QHQYp = QH @ QYp
+        aQHQYp = aQH @ aQYp
+        if w_factor_h is None:
+            orth_pi = _dev_batch_ratio(xp, Q @ QHQYp, QYp, aQ @ aQHQYp + aQYp, m + n, slack, u)
+        else:
+            if r_dim > 0:
+                w2_col = mod.reshape(_to_dt(w_iso * w_iso), (r_dim, 1))
+                w2_bnd = np.maximum(aw_iso * aw_iso, 2.0 * aw_iso * wb_iso - aw_iso * aw_iso)
+                aw2_col = mod.reshape(_to_rdt(w2_bnd), (r_dim, 1))
+                RHS_w = V @ (w2_col * VHY[:, :k_pi])
+                aRHS_w = aV @ (aw2_col * aVHY[:, :k_pi])
+            else:
+                RHS_w = xp._make(mod.zeros, (n, k_pi), dtype=X.dtype, like=X)
+                aRHS_w = xp._make(mod.zeros, (n, k_pi), dtype=aX.dtype, like=aX)
+            orth_pi = _dev_batch_ratio(xp, QHQYp, RHS_w, aQHQYp + aRHS_w, inner_x + m + r_dim, slack, u)
+
+        nqy_v = _dev_col_norms(xp, QYp)
+        nyp_v = np.linalg.norm(Y[:, :k_pi], axis=0)
+        aqyp_v = _dev_col_norms(xp, aQYp)
+        if not (np.all(np.isfinite(nqy_v)) and np.all(np.isfinite(aqyp_v))):
+            norm_q_excess = math.inf
+        elif not np.any(nqy_v > 0.0):
+            norm_q_excess = 0.0
+        else:
+            w_cap = max(1.0, float(aw_iso.max()) if aw_iso.size else 1.0)
+            norm_q_excess = 0.0
+            for j in range(k_pi):
+                exc = max(0.0, float(nqy_v[j]) - w_cap * float(nyp_v[j]))
+                if exc > 0.0:
+                    tau_n = slack * 4.0 * (max(m, n) + 2) * u * max(w_cap * float(nyp_v[j]), float(aqyp_v[j]))
+                    norm_q_excess = max(norm_q_excess, _ratio(exc, tau_n))
+        orth = max(orth_v, orth_q, orth_pi, norm_q_excess) if all(
+            math.isfinite(v) for v in (orth_v, orth_q, orth_pi, norm_q_excess)
+        ) else math.inf
+    else:
+        ident = 0.0
+        orth = orth_v
+
+    ratios = {"psd": psd, "orthogonality": orth, "identity": ident}
+    ok = all(math.isfinite(v) and v <= 1.0 for v in ratios.values())
+    return FreivaldsCertificate(accept=ok, ratios=ratios, k=kk, seed=int(seed))
 
 
 def _batch_ratio(L_mat: np.ndarray, R_mat: np.ndarray, B_mat: np.ndarray, inner: int, slack: float, u: float) -> float:

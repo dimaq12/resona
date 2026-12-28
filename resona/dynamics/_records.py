@@ -2,9 +2,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from fractions import Fraction
+from typing import Any, Optional, Union
 
-__all__ = ["KoopmanResult", "KoopmanCertificate", "BirkhoffResult", "DuhamelCertificate", "DuhamelGradResult"]
+__all__ = [
+    "KoopmanResult",
+    "KoopmanCertificate",
+    "BirkhoffResult",
+    "DuhamelCertificate",
+    "DuhamelGradResult",
+    "ExactEPCertificate",
+    "ExactEPPoint",
+    "ExactEPAtlasResult",
+]
 
 
 @dataclass(frozen=True)
@@ -200,3 +210,114 @@ class DuhamelGradResult:
     n_steps: int
     memory: str
     certificate: DuhamelCertificate
+
+
+@dataclass(frozen=True)
+class ExactEPCertificate:
+    """Zero-bit-loss algebraic certificate for ``ExactEPAtlasResult`` (``dynamics.exceptional_points_exact``).
+
+    Certifies that the bivariate characteristic polynomial ``P(lambda, mu)``, discriminant
+    ``Delta(mu) = Res_lambda(P, dP/dlambda)``, Yun square-free decomposition, Weyr/Jordan
+    nullity sequence, and Arnold jet transversality derivative ``dP/dmu`` were decided in
+    exact arithmetic over ``Q`` / ``Q(sqrt(d))`` / ``Q[mu]/(h(mu))`` with zero rounding error.
+    """
+
+    accept: bool = True
+    kind: str = "exact_algebraic_arnold_yun_faddeev"
+    roundoff_accounted: bool = True
+    error_bound: float = 0.0
+    failure_probability: float = 0.0
+    check_node_verified: bool = True
+
+    def __bool__(self) -> bool:
+        return bool(self.accept)
+
+    @property
+    def certified(self) -> bool:
+        return bool(self.accept)
+
+    @property
+    def tier(self) -> str:
+        return "exact_algebraic"
+
+    @property
+    def assumptions(self) -> tuple[str, ...]:
+        return ("inputs_interpreted_as_exact_rationals",)
+
+    @property
+    def scope(self) -> str:
+        return "bivariate_charpoly_yun_discriminant_jordan_weyr_and_arnold_jet"
+
+    def _as_dict(self) -> dict[str, Any]:
+        return {
+            "accept": self.accept,
+            "certified": self.certified,
+            "tier": self.tier,
+            "kind": self.kind,
+            "roundoff_accounted": self.roundoff_accounted,
+            "error_bound": self.error_bound,
+            "failure_probability": self.failure_probability,
+            "check_node_verified": self.check_node_verified,
+            "assumptions": self.assumptions,
+            "scope": self.scope,
+        }
+
+    def __getitem__(self, key: str) -> Any:
+        return self._as_dict()[key]
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self._as_dict().get(key, default)
+
+    def keys(self):
+        return self._as_dict().keys()
+
+
+@dataclass(frozen=True)
+class ExactEPPoint:
+    """One exact eigenvalue collision point ``(mu*, lambda*)`` of the linear pencil ``A0 + mu * A1``."""
+
+    mu: Union[float, complex]
+    lambda_ep: Union[float, complex]
+    kind: str
+    order: int
+    geometric_multiplicity: int
+    nullity_profile: tuple[int, ...]
+    jordan_blocks: tuple[int, ...]
+    discriminant_multiplicity: int
+    field: str
+    mu_exact: str
+    lambda_exact: str
+    minimal_polynomial: tuple[Fraction, ...]
+    arnold_dP_dmu_nonzero: bool
+    milnor_number: int
+
+    @property
+    def is_ep(self) -> bool:
+        """True iff the collision is defective (at least one Jordan block of size >= 2)."""
+        return self.geometric_multiplicity < self.order
+
+    @property
+    def is_dp(self) -> bool:
+        """True iff the collision is diagonalizable / semisimple (no Jordan defect)."""
+        return self.geometric_multiplicity == self.order
+
+
+@dataclass(frozen=True)
+class ExactEPAtlasResult:
+    """Complete zero-bit-loss algebraic EP/DP atlas of a matrix pencil ``A0 + mu * A1``."""
+
+    points: tuple[ExactEPPoint, ...]
+    discriminant_degree: int
+    yun_factors: tuple[tuple[tuple[Fraction, ...], int], ...]
+    identically_degenerate: bool
+    certificate: ExactEPCertificate = field(default_factory=ExactEPCertificate)
+
+    @property
+    def ep_points(self) -> tuple[ExactEPPoint, ...]:
+        """All defective Exceptional Points (``geometric_multiplicity < order``)."""
+        return tuple(p for p in self.points if p.geometric_multiplicity < p.order)
+
+    @property
+    def dp_points(self) -> tuple[ExactEPPoint, ...]:
+        """All semisimple / diagonalizable degeneracy points (``geometric_multiplicity == order``)."""
+        return tuple(p for p in self.points if p.geometric_multiplicity == p.order)

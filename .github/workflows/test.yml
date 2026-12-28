@@ -29,12 +29,18 @@ jobs:
       - run: pip install -e ".[exact]" scipy   # the gallery stands use scipy themselves
       - name: run the 5 cheapest stands (the metric ratchet's CI face)
         run: |
-          set -e
+          set -euo pipefail
           for f in examples/spectral_phenomena/free_probability.py \
                    examples/quantum/dequantize.py \
                    examples/quantum/heisenberg_gap.py \
                    examples/wild/impossible_structures.py \
                    examples/covariance_cleaning.py; do
-            echo "== $f"; python3 "$f" > /tmp/out.txt || { cat /tmp/out.txt; exit 1; }
-            grep -qiE "PASS|0 errors|oracle|✓|err" /tmp/out.txt || true
+            echo "== $f"
+            python3 "$f" > /tmp/out.txt 2>&1 || { cat /tmp/out.txt; exit 1; }
+            test -s /tmp/out.txt || { echo "Empty output from $f"; exit 1; }
+            if grep -qE "Traceback \(most recent call last\)|AssertionError|\bNaN\b" /tmp/out.txt; then
+              cat /tmp/out.txt
+              exit 1
+            fi
+            test "$(grep -cE '^={60,}' /tmp/out.txt)" -ge 2 || { cat /tmp/out.txt; exit 1; }
           done

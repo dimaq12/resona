@@ -48,11 +48,20 @@ def rie_precision(lam, q, eta=None, loo=True):
     x = lam / s
     eta_r = n ** -0.5 if eta is None else float(eta) / s
     D = x[:, None] - x[None, :]
-    if loo and n > 1:
-        # Re 1/(d − iη) = d/(d² + η²); the self-term d = 0 contributes nothing
-        re = (D / (D * D + eta_r * eta_r)).sum(axis=1) / (n - 1)
+    # Re 1/(d − iη) = d/(d² + η²); any d = 0 term (the diagonal i = j, plus exact ties)
+    # contributes Re(i/η) = 0 identically for all η > 0 and must never form 0/0 when η² underflows.
+    if 1e-140 <= eta_r <= 1e140:
+        ker = D / (D * D + eta_r * eta_r)
     else:
-        re = (D / (D * D + eta_r * eta_r)).sum(axis=1) / n
+        nz = D != 0.0
+        M = np.where(nz, np.maximum(np.abs(D), eta_r), 1.0)
+        Ds = np.where(nz, D / M, 0.0)
+        es = np.where(nz, eta_r / M, 1.0)
+        ker = np.where(nz, Ds / (M * (Ds * Ds + es * es)), 0.0)
+    if loo and n > 1:
+        re = ker.sum(axis=1) / (n - 1)
+    else:
+        re = ker.sum(axis=1) / n
     zeta = (1.0 - q + 2.0 * q * x * re) / x
     # uᵀΣ⁻¹u ≥ 1/‖Σ‖ ≥ 1/λ_max(E) (the top sample eigenvalue is biased upwards): near
     # q → 1 the finite-η formula dips below zero at the soft edge; the floor keeps

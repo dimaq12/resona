@@ -36,21 +36,39 @@ _EPS = float(np.finfo(float).eps)
 _MAX_ENUM = 12            # vertex enumeration up to 2^12; beyond that a seeded sample
 
 
+def _safe_norm(v) -> float:
+    with np.errstate(over="ignore", under="ignore"):
+        n = float(np.linalg.norm(v))
+    if 1e-140 < n < 1e140:
+        return n
+    v = np.asarray(v, dtype=float)
+    if v.size == 0:
+        return 0.0
+    m = float(np.max(np.abs(v)))
+    if m == 0.0 or not math.isfinite(m):
+        return m
+    return m * float(np.linalg.norm(v / m))
+
+
 def min_norm_point(lmo, p0, max_iter=500, rtol=1e-13):
     """Wolfe's minimum-norm point of a polytope given by its linear minimisation oracle.
 
     ``lmo(x)`` returns a vertex minimising ⟨x, ·⟩; ``p0`` is any vertex.
     Returns the point of minimum Euclidean norm (to ``rtol`` relative to the
-    largest vertex norm seen).
+    norm of the iterate, using un-squared column-scaled QR/least-squares so
+    anisotropic vertex scales never swamp smaller orthogonal coordinates).
     """
     S = [np.asarray(p0, dtype=float)]
     lam = np.array([1.0])
     x = S[0].copy()
-    scale = float(S[0] @ S[0])
+    max_vnorm = _safe_norm(S[0])
     for _ in range(max_iter):
         q = np.asarray(lmo(x), dtype=float)
-        scale = max(scale, float(q @ q))
-        if float(x @ x) - float(x @ q) <= rtol * max(scale, 1e-300):
+        max_vnorm = max(max_vnorm, _safe_norm(q))
+        nx = _safe_norm(x)
+        # Duality gap ⟨x, x − q⟩ ≥ 0 without squaring ‖x‖ or swamping by max ‖S_i‖²
+        gap = float(x @ (x - q))
+        if gap <= rtol * max(nx * nx, nx * _safe_norm(x - q)) + (_EPS * max_vnorm) ** 2:
             break
         if any(np.array_equal(q, s) for s in S):
             break
@@ -59,17 +77,37 @@ def min_norm_point(lmo, p0, max_iter=500, rtol=1e-13):
         for _minor in range(len(S) + 5):
             P = np.stack(S)                                   # k × d
             k = P.shape[0]
-            Gm = P @ P.T
-            K = np.zeros((k + 1, k + 1))
-            K[:k, :k] = Gm
-            K[:k, k] = 1.0
-            K[k, :k] = 1.0
-            rhs = np.zeros(k + 1)
-            rhs[k] = 1.0
-            alpha = np.linalg.lstsq(K, rhs, rcond=None)[0][:k]
+            if k == 1:
+                lam = np.array([1.0])
+                x = P[0].copy()
+                break
+            norms = np.array([_safe_norm(P[i]) for i in range(k)])
+            idx_ref = int(np.argmin(norms))
+            p_ref = P[idx_ref]
+            other_idx = [i for i in range(k) if i != idx_ref]
+            D = (P[other_idx] - p_ref).T                      # d × (k − 1)
+            col_scales = np.array([_safe_norm(D[:, j]) for j in range(k - 1)])
+            nz = col_scales > 0.0
+            beta = np.zeros(k - 1)
+            if np.any(nz):
+                Dn = D[:, nz] / col_scales[nz]
+                gamma = np.linalg.lstsq(Dn, -p_ref, rcond=None)[0]
+                beta[nz] = gamma / col_scales[nz]
+            alpha = np.empty(k)
+            for pos, orig_i in enumerate(other_idx):
+                alpha[orig_i] = beta[pos]
+            alpha[idx_ref] = 1.0 - float(np.sum(beta))
             if np.all(alpha > 1e-14):
                 lam = alpha
-                x = alpha @ P
+                if np.any(nz):
+                    # Exact affine projection of p_ref onto span(D)^⊥ via 2-pass CGS
+                    # avoids catastrophic cancellation in alpha @ P under huge scale anisotropy
+                    Q_L, _ = np.linalg.qr(D[:, nz] / col_scales[nz], mode="reduced")
+                    x_orth = p_ref - Q_L @ (Q_L.T @ p_ref)
+                    x_orth = x_orth - Q_L @ (Q_L.T @ x_orth)
+                    x = x_orth
+                else:
+                    x = p_ref.copy()
                 break
             mask = alpha <= 1e-14
             with np.errstate(divide="ignore", invalid="ignore"):
@@ -107,13 +145,15 @@ def _dist(u, lower):
     if kind == "zono":
         _, c, G = lower
         if G.shape[1] == 0:
-            return float(np.linalg.norm(u - c)), c
+            return _safe_norm(u - c), c
         z = min_norm_point(_zono_lmo(c - u, G), c - u + G @ np.ones(G.shape[1]))
     else:
         _, P = lower
         Pu = P - u[:, None]
-        z = min_norm_point(_hull_lmo(Pu), Pu[:, 0])
-    return float(np.linalg.norm(z)), u + z
+        # Start from the minimum-norm column of Pu to avoid large initial scale bias
+        i0 = min(range(Pu.shape[1]), key=lambda j: _safe_norm(Pu[:, j]))
+        z = min_norm_point(_hull_lmo(Pu), Pu[:, i0])
+    return _safe_norm(z), u + z
 
 
 def _vertices(upper, rng):
@@ -161,6 +201,23 @@ def _qd_directional_deriv(lower, upper, d):
     return sup_l + inf_u
 
 
+def _qd_dir_scale(lower, upper, d) -> float:
+    """Directional numerical cancellation scale max(max_{v in lower}|v·d|, max_{w in upper}|w·d|)."""
+    if lower[0] == "zono":
+        _, cl, Gl = lower
+        sl = abs(float(cl @ d)) + (float(np.sum(np.abs(Gl.T @ d))) if Gl.shape[1] else 0.0)
+    else:
+        Pl = lower[1]
+        sl = float(np.max(np.abs(Pl.T @ d))) if Pl.shape[1] else 0.0
+    if upper[0] == "zono":
+        _, cu, Gu = upper
+        su = abs(float(cu @ d)) + (float(np.sum(np.abs(Gu.T @ d))) if Gu.shape[1] else 0.0)
+    else:
+        Pu = upper[1]
+        su = float(np.max(np.abs(Pu.T @ d))) if Pu.shape[1] else 0.0
+    return max(sl, su)
+
+
 def dr_inclusion(lower, upper, rtol=1e-9, seed=0):
     """Exact test −∂̄f ⊆ ∂̲f.  ``lower`` / ``upper``: ('zono', c, G) or ('hull', P).
 
@@ -171,27 +228,61 @@ def dr_inclusion(lower, upper, rtol=1e-9, seed=0):
     """
     rng = np.random.default_rng(seed)
     verts, complete = _vertices(upper, rng)
-    worst, best = 0.0, None
+    cand_dirs = []
+    worst_dist = 0.0
     for u in verts:
         dist, v = _dist(u, lower)
-        if dist > worst:
-            worst, best = dist, (u, v)
-    tol = rtol * max(_scale(lower, upper), 1e-300)
-    stationary = worst <= tol
-    witness = None
-    rate = -worst
-    if not stationary:
-        u, v = best
+        if dist > worst_dist:
+            worst_dist = dist
         diff = u - v
-        nd = float(np.linalg.norm(diff))
-        witness = diff / nd
-        dqd = _qd_directional_deriv(lower, upper, witness)
-        dqd_neg = _qd_directional_deriv(lower, upper, -witness)
-        if dqd_neg < dqd:
-            witness = -witness
-            dqd = dqd_neg
-        rate = float(min(dqd, -worst)) if abs(dqd + worst) <= 1e-7 * max(worst, 1.0) else float(dqd)
-    return dict(stationary=bool(stationary), rate=rate, witness=witness, complete=complete)
+        nd = _safe_norm(diff)
+        if nd > 0.0:
+            w_dir = diff / nd
+            cand_dirs.append((w_dir, dist))
+            cand_dirs.append((-w_dir, None))
+        nu = _safe_norm(u)
+        if nu > 0.0:
+            u_dir = u / nu
+            cand_dirs.append((u_dir, None))
+            cand_dirs.append((-u_dir, None))
+    # Also evaluate upper generator / SVD directions and coordinate axes (when small d)
+    if upper[0] == "zono":
+        _, cu, Gu = upper
+        M_up = np.column_stack([cu[:, None], Gu]) if Gu.shape[1] else cu[:, None]
+    else:
+        M_up = upper[1]
+    dim = M_up.shape[0]
+    if M_up.size > 0:
+        for j in range(min(M_up.shape[1], 32)):
+            nj = _safe_norm(M_up[:, j])
+            if nj > 0.0:
+                dj = M_up[:, j] / nj
+                cand_dirs.append((dj, None))
+                cand_dirs.append((-dj, None))
+    if dim <= 32:
+        eye = np.eye(dim)
+        for i in range(dim):
+            cand_dirs.append((eye[i], None))
+            cand_dirs.append((-eye[i], None))
+
+    best_rate = 0.0
+    best_witness = None
+    for d, v_dist in cand_dirs:
+        dqd = _qd_directional_deriv(lower, upper, d)
+        dscale = _qd_dir_scale(lower, upper, d)
+        if dqd < -rtol * dscale:
+            eff_rate = (
+                float(min(dqd, -v_dist))
+                if (v_dist is not None and abs(dqd + v_dist) <= 1e-7 * max(v_dist, 1.0))
+                else float(dqd)
+            )
+            if best_witness is None or eff_rate < best_rate:
+                best_rate = eff_rate
+                best_witness = d
+
+    stationary = best_witness is None
+    rate = 0.0 if stationary else float(best_rate)
+    return dict(stationary=bool(stationary), rate=rate, witness=best_witness, complete=complete)
 
 
 def refute_by_quotients_ladder(fun, x, f0, g, t, kink_tol, n_dirs=32, seed=0, ratio=2.0 ** -16, rungs=64):
@@ -212,7 +303,7 @@ def refute_by_quotients_ladder(fun, x, f0, g, t, kink_tol, n_dirs=32, seed=0, ra
         if res["refuted"] or not res.get("rising", False) or res.get("exhausted", False):
             return res
         tj *= ratio
-        if tj <= 0.0 or not math.isfinite(tj) or tj < 1e-300 * max(float(np.linalg.norm(x)), 1e-300):
+        if tj <= 0.0 or not math.isfinite(tj) or tj < 1e-300 * max(_safe_norm(x), 1e-300):
             return res
     return res
 
@@ -226,7 +317,7 @@ def refute_by_quotients(fun, x, f0, g, t, kink_tol, n_dirs=32, seed=0):
     d = x.shape[0]
     rng = np.random.default_rng(seed)
     dirs = []
-    ng = float(np.linalg.norm(g))
+    ng = _safe_norm(g)
     if ng > 0.0:
         dirs.append(-g / ng)
     for _ in range(n_dirs):

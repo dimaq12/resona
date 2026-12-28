@@ -418,12 +418,124 @@ def _weierstrass(q_asc, z):
     return cen, r2, n - 1
 
 
+def _decimal_approx(q_high, dps):
+    """Pure-Python arbitrary-precision complex Aberth–Ehrlich solver using stdlib ``decimal``."""
+    from decimal import Decimal, localcontext
+
+    cs_g = [_gauss(c) for c in q_high]
+    deg = len(cs_g) - 1
+    if deg <= 0:
+        return []
+    if deg == 1:
+        return [_cdiv((-cs_g[1][0], -cs_g[1][1]), cs_g[0])]
+    lead = cs_g[0]
+    monic = [(Fr(1), Fr(0))] + [_cdiv(c, lead) for c in cs_g[1:]]
+    best_l2 = -math.inf
+    for k in range(1, deg + 1):
+        cr, ci = monic[k]
+        m2 = cr * cr + ci * ci
+        if m2:
+            l2 = 0.5 * (math.log2(m2.numerator) - math.log2(m2.denominator)) / k
+            if l2 > best_l2:
+                best_l2 = l2
+    e = int(math.ceil(best_l2)) if math.isfinite(best_l2) else 0
+    cs_sc = [(Fr(1), Fr(0))]
+    for k in range(1, deg + 1):
+        ek = e * k
+        sc_k = Fr(1, 1 << ek) if ek >= 0 else Fr(1 << (-ek), 1)
+        cs_sc.append((monic[k][0] * sc_k, monic[k][1] * sc_k))
+
+    try:
+        with np.errstate(all="ignore"):
+            z0 = np.roots(np.array([complex(float(cr), float(ci)) for cr, ci in cs_sc], dtype=complex))
+        ok = len(z0) == deg and np.all(np.isfinite(z0))
+    except (OverflowError, np.linalg.LinAlgError):
+        ok = False
+    if not ok:
+        z0 = 1.5 * np.exp(2j * np.pi * (np.arange(deg) + 0.25) / deg)
+    idx_k = np.arange(deg)
+    z0 = z0 + 1e-11 * (1.0 + np.abs(z0)) * np.exp(1j * (2.39996 * idx_k + 0.3))
+
+    def _cadd(a, b):
+        return (a[0] + b[0], a[1] + b[1])
+
+    def _csub(a, b):
+        return (a[0] - b[0], a[1] - b[1])
+
+    def _cmul_d(a, b):
+        return (a[0] * b[0] - a[1] * b[1], a[0] * b[1] + a[1] * b[0])
+
+    def _cdiv_d(a, b):
+        br, bi = b[0], b[1]
+        if abs(br) >= abs(bi):
+            r = bi / br
+            den = br + bi * r
+            return ((a[0] + a[1] * r) / den, (a[1] - a[0] * r) / den)
+        r = br / bi
+        den = bi + br * r
+        return ((a[0] * r + a[1]) / den, (a[1] * r - a[0]) / den)
+
+    def _cabs_inf(a):
+        ar, ai = abs(a[0]), abs(a[1])
+        return ar if ar >= ai else ai
+
+    with localcontext() as ctx:
+        ctx.prec = max(2 * int(dps) + 32, 64)
+        D0, D1 = Decimal(0), Decimal(1)
+        cs_d = [
+            (Decimal(cr.numerator) / Decimal(cr.denominator),
+             Decimal(ci.numerator) / Decimal(ci.denominator))
+            for cr, ci in cs_sc
+        ]
+        z = [(Decimal(float(x.real)), Decimal(float(x.imag))) for x in z0]
+        stop = Decimal(10) ** (-(int(dps) + 10))
+        tiny = Decimal(10) ** (-(ctx.prec - 6))
+        one_c = (D1, D0)
+        for _ in range(200 + 25 * deg):
+            worst = D0
+            for k in range(deg):
+                zk = z[k]
+                p = cs_d[0]
+                dp = (D0, D0)
+                for c in cs_d[1:]:
+                    dp = _cadd(_cmul_d(dp, zk), p)
+                    p = _cadd(_cmul_d(p, zk), c)
+                if _cabs_inf(p) == D0:
+                    continue
+                s = (D0, D0)
+                for j in range(deg):
+                    if j != k:
+                        diff = _csub(zk, z[j])
+                        if _cabs_inf(diff) == D0:
+                            pt = tiny * (D1 + _cabs_inf(zk))
+                            diff = (pt, pt)
+                        s = _cadd(s, _cdiv_d(one_c, diff))
+                if _cabs_inf(dp) == D0:
+                    pt = tiny * (D1 + _cabs_inf(zk))
+                    w = (pt, pt)
+                else:
+                    ratio = _cdiv_d(p, dp)
+                    den = _csub(one_c, _cmul_d(ratio, s))
+                    w = _cdiv_d(ratio, den) if _cabs_inf(den) != D0 else ratio
+                z[k] = _csub(zk, w)
+                zmag = _cabs_inf(z[k])
+                rel = _cabs_inf(w) / (zmag if zmag >= tiny else tiny)
+                if rel > worst:
+                    worst = rel
+            if worst <= stop:
+                break
+        scale_fr = Fr(1 << e, 1) if e >= 0 else Fr(1, 1 << (-e))
+        return [(Fr(zr) * scale_fr, Fr(zi) * scale_fr) for zr, zi in z]
+
+
 def _mp_approx(q_high, dps):
-    """All roots of a square-free factor at ``dps`` digits (mpmath; Aberth fallback)."""
+    """All roots of a square-free factor at ``dps`` digits (mpmath; pure-Python Decimal Aberth fallback)."""
     try:
         import mpmath as mp
-    except ImportError as exc:                     # the 'exact' extra
-        raise PrecisionLoss("non-real roots need mpmath (pip install resona[exact])") from exc
+    except ImportError:
+        mp = None
+    if mp is None:
+        return _decimal_approx(q_high, dps)
     from ._solve_v5 import _aberth, _mp_coeffs, _no_convergence
     deg = len(q_high) - 1
     old = mp.mp.dps
@@ -624,9 +736,10 @@ def cluster_order(p_asc, cluster_tol):
         z = z_u * math.ldexp(1.0, k_exp)
         work_poly = p_asc
     else:
+        from ._solve_v5 import _GaussQ
         z = z_u
         work_poly = [
-            type("G", (), {"re": c[0], "im": c[1]})() if c[1] else c[0]
+            _GaussQ(c[0], c[1]) if c[1] else c[0]
             for c in sc_poly
         ]
     if cluster_tol != "auto":
@@ -713,34 +826,35 @@ def certify_polynomial(exact_high, factors, target_digits, cluster_tol):
     fixed_discs = []                               # (centre, r2n, mult) for exact point complex roots
     cplx_jobs = []                                 # (factor_idx, Q_high, qa_gauss, is_real_poly, mult)
     sturm_bits = 0
+    from ._solve_v5 import _GaussQ
     for fidx, (m, Qh) in enumerate(factors):
         cplx = any(hasattr(c, "im") and not isinstance(c, (int, Fr)) for c in Qh)
         if cplx:
             qa = [_gauss(c) for c in reversed(Qh)]
             while len(qa) > 1 and qa[0] == (0, 0):
-                real_recs.append([Fr(0), Fr(0), m, None, fidx])
+                real_recs.append([Fr(0), Fr(0), m, None, -1])
                 qa = qa[1:]
             if len(qa) <= 1:
                 continue
             if len(qa) == 2:
                 r = _cdiv((-qa[0][0], -qa[0][1]), qa[1])
                 if r[1] == 0:
-                    real_recs.append([r[0], r[0], m, None, fidx])
+                    real_recs.append([r[0], r[0], m, None, -1])
                 else:
                     fixed_discs.append((r, Fr(0), m))
                 continue
-            Qh_trim = [type("G", (), {"re": c[0], "im": c[1]})() if c[1] else c[0] for c in reversed(qa)]
+            Qh_trim = [_GaussQ(c[0], c[1]) if c[1] else c[0] for c in reversed(qa)]
             cplx_jobs.append((fidx, Qh_trim, qa, False, m))
             continue
         qa = [int(Fr(c)) for c in reversed(Qh)]
-        if qa[0] == 0:                             # exact root 0 (square-free: once)
-            real_recs.append([Fr(0), Fr(0), m, None, fidx])
+        while len(qa) > 1 and qa[0] == 0:          # exact root 0 (stripped out of deflated qa)
+            real_recs.append([Fr(0), Fr(0), m, None, -1])
             qa = qa[1:]
         if len(qa) <= 1:
             continue
         if len(qa) == 2:                           # linear: exact rational root
             r = Fr(-qa[0], qa[1])
-            real_recs.append([r, r, m, None, fidx])
+            real_recs.append([r, r, m, None, -1])
             continue
         ivs, sb = _isolate_real(qa)
         sturm_bits = max(sturm_bits, sb)

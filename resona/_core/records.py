@@ -81,17 +81,60 @@ class Spectrum:
     n: Optional[int] = None
 
     def __post_init__(self):
-        nodes, weights = _frozen(self.nodes), _frozen(self.weights)
-        if np.ndim(nodes) != 1 or np.ndim(weights) != 1 or len(nodes) != len(weights):
-            from .errors import ShapeError
-            raise ShapeError("Spectrum needs 1-D nodes and weights of equal length")
-        if _xp(weights) is None:
-            if not (np.all(np.isfinite(nodes)) and np.all(np.isfinite(weights))):
+        sn, sw = self.nodes, self.weights
+        if (isinstance(sn, np.ndarray) and sn.dtype == np.float64
+                and isinstance(sw, np.ndarray) and sw.dtype == np.float64):
+            if sn.ndim != 1 or sw.ndim != 1 or sn.shape[0] != sw.shape[0]:
+                from .errors import ShapeError
+                raise ShapeError("Spectrum needs 1-D nodes and weights of equal length")
+            if not (np.all(np.isfinite(sn)) and np.all(np.isfinite(sw))):
                 from .errors import NonFiniteInput
                 raise NonFiniteInput("Spectrum nodes and weights must be finite")
-            if np.any(np.asarray(weights).real < 0):
+            if sw.size and float(sw.min()) < 0.0:
                 from .errors import InvalidArgument
                 raise InvalidArgument("Spectrum weights must be non-negative")
+            nodes = _frozen(sn, np.float64)
+            weights = _frozen(sw, np.float64)
+            if self.n is not None and int(self.n) < 1:
+                from .errors import InvalidArgument
+                raise InvalidArgument("Spectrum dimension n must be >= 1")
+            object.__setattr__(self, "nodes", nodes)
+            object.__setattr__(self, "weights", weights)
+            if self.n is not None:
+                object.__setattr__(self, "n", int(self.n))
+            return
+        xp_n, xp_w = _xp(sn), _xp(sw)
+        nodes_raw = sn if xp_n is not None else np.asarray(sn)
+        weights_raw = sw if xp_w is not None else np.asarray(sw)
+        if xp_n is None:
+            if (nodes_raw.dtype == object or nodes_raw.dtype == np.bool_
+                    or not np.issubdtype(nodes_raw.dtype, np.number)):
+                from .errors import UnsupportedType
+                raise UnsupportedType(f"Spectrum nodes must be numeric, got dtype {nodes_raw.dtype}")
+        if xp_w is None:
+            if (weights_raw.dtype == object or weights_raw.dtype == np.bool_
+                    or not np.issubdtype(weights_raw.dtype, np.number)):
+                from .errors import UnsupportedType
+                raise UnsupportedType(f"Spectrum weights must be numeric, got dtype {weights_raw.dtype}")
+        if np.ndim(nodes_raw) != 1 or np.ndim(weights_raw) != 1 or len(nodes_raw) != len(weights_raw):
+            from .errors import ShapeError
+            raise ShapeError("Spectrum needs 1-D nodes and weights of equal length")
+        if xp_n is None and xp_w is None:
+            if not (np.all(np.isfinite(nodes_raw)) and np.all(np.isfinite(weights_raw))):
+                from .errors import NonFiniteInput
+                raise NonFiniteInput("Spectrum nodes and weights must be finite")
+            if np.iscomplexobj(weights_raw):
+                if np.any(weights_raw.imag != 0):
+                    from .errors import DomainError
+                    raise DomainError("Spectrum weights must be real and non-negative")
+                weights_raw = weights_raw.real
+            if np.any(weights_raw < 0):
+                from .errors import InvalidArgument
+                raise InvalidArgument("Spectrum weights must be non-negative")
+            nodes = _frozen(nodes_raw, np.complex128 if np.iscomplexobj(nodes_raw) else np.float64)
+            weights = _frozen(weights_raw, np.float64)
+        else:
+            nodes, weights = _frozen(self.nodes), _frozen(self.weights)
         if self.n is not None and int(self.n) < 1:
             from .errors import InvalidArgument
             raise InvalidArgument("Spectrum dimension n must be >= 1")
@@ -115,10 +158,18 @@ class Spectrum:
     def mass(self) -> float:
         return float(np.sum(self.weights))
 
-    def moment(self, p: int) -> float:
+    def moment(self, p: int):
         """Σ_i w_i λ_i^p / Σ_i w_i (unit-mass moment)."""
         w = np.asarray(self.weights, float)
-        return float(np.sum(w * np.asarray(self.nodes) ** int(p)) / np.sum(w))
+        wsum = float(np.sum(w))
+        if wsum <= 0.0:
+            from .errors import DomainError
+            raise DomainError("Spectrum has zero total mass; unit-mass moment is undefined")
+        nd = np.asarray(self.nodes)
+        is_c = np.iscomplexobj(nd)
+        nd_w = nd.astype(np.complex128, copy=False) if is_c else nd.astype(np.float64, copy=False)
+        val = np.sum((w / wsum) * (nd_w ** int(p)))
+        return complex(val) if is_c else float(val)
 
 
 @dataclass(frozen=True)

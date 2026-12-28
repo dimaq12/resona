@@ -67,17 +67,35 @@ def marchenko_pastur(X, *, center=False) -> MPDecomposition:
     return MPDecomposition.from_fit(sv, X.shape, r.spikes, r.gd_rank, r.edge, r.sigma2)
 
 
+def _matrix_transpose(mod, X):
+    linalg = getattr(mod, "linalg", None)
+    if linalg is not None and hasattr(linalg, "matrix_transpose"):
+        return linalg.matrix_transpose(X)
+    if hasattr(mod, "swapaxes"):
+        return mod.swapaxes(X, -1, -2)
+    axes = tuple(range(len(X.shape) - 2)) + (len(X.shape) - 1, len(X.shape) - 2)
+    return mod.permute_dims(X, axes)
+
+
+def _amax_last2(mod, X):
+    if hasattr(mod, "max") and not hasattr(X, "clone"):
+        return mod.max(X, axis=(-2, -1))
+    if hasattr(mod, "amax"):
+        return mod.amax(X, (-2, -1))
+    return mod.max(X, axis=(-2, -1))
+
+
 def _clean_vector(lam, aspect_ratio, mode, inverse, preserve_trace, noise_sigma, loo, eta,
                   precision="reciprocal"):
     """Cleaned eigenvalues of one spectrum and whether the trace was renormalised."""
+    pt_flag = True if preserve_trace is None else bool(preserve_trace)
     if inverse and precision == "zeta":
         return np.asarray(rie_precision(lam, float(aspect_ratio), eta=eta, loo=loo)), False
     if inverse:
         return reciprocal_precision(lam, float(aspect_ratio), eta=eta, loo=loo,
-                                    preserve_trace=preserve_trace is not False)
+                                    preserve_trace=pt_flag)
     if mode == "multiplicative":
-        pt = True if preserve_trace is None else bool(preserve_trace)
-        xi, applied = _rie_clean_with_flag(lam, aspect_ratio, eta=eta, loo=loo, preserve_trace=pt)
+        xi, applied = _rie_clean_with_flag(lam, aspect_ratio, eta=eta, loo=loo, preserve_trace=pt_flag)
         return np.asarray(xi), bool(applied)
     return np.asarray(rie_clean_additive(lam, noise_sigma, eta=eta)), False
 
@@ -134,6 +152,12 @@ def clean_covariance(C, aspect_ratio=None, *, mode="multiplicative", inverse=Fal
     InvalidArgument; an unknown precision → InvalidArgument; non-finite C →
     NonFiniteInput; a non-symmetric square matrix → ShapeError.
     """
+    if isinstance(inverse, (bool, np.bool_)):
+        inverse = bool(inverse)
+    if preserve_trace is not None:
+        if not isinstance(preserve_trace, (bool, np.bool_)):
+            raise InvalidArgument(f"preserve_trace must be True, False or None, got {preserve_trace!r}")
+        preserve_trace = bool(preserve_trace)
     if mode not in ("multiplicative", "additive"):
         raise InvalidArgument(f"mode must be 'multiplicative' or 'additive', got {mode!r}")
     if inverse and mode == "additive":
@@ -176,10 +200,10 @@ def clean_covariance(C, aspect_ratio=None, *, mode="multiplicative", inverse=Fal
         if np.prod(Cd.shape) > 0 and not bool(xc.mod.all(xc.mod.isfinite(Cd))):
             raise NonFiniteInput("C contains non-finite entries")
         if Cd.shape[-1] > 0 and np.prod(Cd.shape) > 0:
-            CdH = xc.mod.swapaxes(xc.conj(Cd), -1, -2)
-            diff_h = np.asarray(xc.host(xc.mod.amax(xc.mod.abs(Cd - CdH), (-2, -1))))
+            CdH = _matrix_transpose(xc.mod, xc.conj(Cd))
+            diff_h = np.asarray(xc.host(_amax_last2(xc.mod, xc.mod.abs(Cd - CdH))))
             sc_h = np.maximum(
-                np.asarray(xc.host(xc.mod.amax(xc.mod.abs(Cd), (-2, -1)))),
+                np.asarray(xc.host(_amax_last2(xc.mod, xc.mod.abs(Cd)))),
                 np.finfo(float).tiny,
             )
             if np.any(diff_h > 1e-10 * sc_h):
@@ -234,7 +258,8 @@ def clean_covariance(C, aspect_ratio=None, *, mode="multiplicative", inverse=Fal
     if dev_V is not None:                    # device matrix: eigenvectors never left the device
         xi_d = _put(np.ascontiguousarray(xi), C)
         xi_cast = _astype(xi_d, _dtype_of(dev_V), copy=False)
-        Md = (dev_V * xi_cast[..., None, :]) @ xc.mod.swapaxes(xc.conj(dev_V), -1, -2)
+        xi_exp = xc.mod.expand_dims(xi_cast, axis=-2) if hasattr(xc.mod, "expand_dims") else xi_cast[..., None, :]
+        Md = (dev_V * xi_exp) @ _matrix_transpose(xc.mod, xc.conj(dev_V))
         return CleanCovarianceResult(xi_d, Md, applied, bool(inverse))
     M = None if V is None else (V * xi[..., None, :]) @ np.swapaxes(V, -1, -2).conj()
     if xc is not None:                       # device input: results go back to its device and namespace
@@ -244,8 +269,8 @@ def clean_covariance(C, aspect_ratio=None, *, mode="multiplicative", inverse=Fal
 
 
 def levels(spectrum, n=None):
-    """All n eigenvalues from the support and first two moments of a probed
-    spectrum (maximum-entropy Beta closure)."""
+    """All n eigenvalues unfolded from the support and first two moments of a
+    probed spectrum (Pearson Type-I Beta two-moment closure)."""
     return beta_from(spectrum, n)
 
 

@@ -6,12 +6,19 @@ The canonical coordinates of the response algebra are the FREE cumulants κ_n
 the moment↔cumulant map running over NON-CROSSING partitions (the 2κ₂² vs the
 classical 3κ₂² is exactly the free-vs-classical signature).
 
-WHY FREE PROBABILITY IS EVERYWHERE — the free CLT: summing K free copies
-(normalized) kills every cumulant beyond the second, κ_{n>2} → 0, so the
-spectrum flows to the SEMICIRCLE — the free Gaussian, the universal
-attractor.  Every random/disordered/generic system is asymptotically free at
-scale; that is why ⊞ keeps appearing.  (Verified: theory/free_clt.py —
-κ₄ ∝ 1/K measured.)
+WHY FREE PROBABILITY APPEARS IN RANDOM MATRIX THEORY — the free CLT and
+Voiculescu's asymptotic freeness theorem: summing K free copies (normalized)
+sends higher cumulants κ_{n>2} → 0, so the law converges to the SEMICIRCLE
+(the free Gaussian).  Independent sequences of N×N matrices A_N, B_N with
+convergent empirical spectral distributions and uniformly bounded operator
+norms (or bounded moments of all orders) become asymptotically free as N → ∞
+when at least one ensemble has a Haar-unitarily (or Haar-orthogonally)
+invariant eigenbasis (e.g. Wigner / Wishart ensembles or U_N B_N U_N^* with
+U_N ~ Haar(U(N))).  Mere probabilistic independence is NOT sufficient:
+independent random diagonal matrices commute and remain classically
+independent, not free (for instance, independent random ±1 diagonals satisfy
+τ(ABAB) = 1 ≠ 0 for every even N).  (Verified: theory/free_clt.py —
+κ₄ ∝ 1/K measured on unitarily rotated ensembles.)
 
 FREENESS — the exact condition under which the response composes — is the
 vanishing of MIXED cumulants, equivalently of alternating CENTERED moments
@@ -130,7 +137,12 @@ _FREENESS_WORDS = ("ABAB", "A2B2", "A2BAB", "AB2AB")
 
 
 def _word_tokens(word):
-    """('A', 'B2', …) for a word over A, B and their squares A2, B2."""
+    """('A', 'B2', …) for an alternating word over A, B and their squares A2, B2."""
+    if not isinstance(word, str) or not word:
+        raise InvalidArgument(
+            f"freeness_defect: word {word!r} must be a non-empty alternating string "
+            "over 'A', 'B', 'A2', 'B2'"
+        )
     toks, i = [], 0
     while i < len(word):
         ch = word[i]
@@ -141,6 +153,11 @@ def _word_tokens(word):
             toks.append(ch + "2"); i += 2
         else:
             toks.append(ch); i += 1
+    if len(toks) < 2 or any(toks[k][0] == toks[k + 1][0] for k in range(len(toks) - 1)):
+        raise InvalidArgument(
+            f"freeness_defect: word {word!r} must be an alternating mixed word of "
+            "at least two factors (e.g. 'ABAB', 'A2B2', 'A2BAB')"
+        )
     return tuple(toks)
 
 

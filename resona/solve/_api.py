@@ -252,7 +252,7 @@ def nonsmooth_ravine(func, x0, *, memory_rank=32, alpha=2.0, step_rule="ralgb5",
     import numpy as np
 
     from ._quasidiff import dr_inclusion, refute_by_quotients_ladder
-    from ._ravine import _Budget, _call, check_inputs, run_ravine
+    from ._ravine import _Budget, _call, _safe_norm, check_inputs, run_ravine
 
     x0, memory_rank, alpha, stagnation_tol, max_iter, max_calls, kink_tol = check_inputs(
         func, x0, memory_rank, alpha, step_rule, stagnation_tol, max_iter, max_calls, kink_tol)
@@ -284,7 +284,7 @@ def nonsmooth_ravine(func, x0, *, memory_rank=32, alpha=2.0, step_rule="ralgb5",
             res = dr_inclusion(("hull", extra[0]), ("hull", extra[1]))
             return dict(refuted=not res["stationary"], witness=res["witness"], cert_level="quasidiff_oracle",
                         rate=res["rate"])
-        t = math.sqrt(_EPS) * max(float(np.linalg.norm(x)), run["h_scale"])
+        t = math.sqrt(_EPS) * max(_safe_norm(x), run["h_scale"])
 
         def fun(y):
             if not budget.calls_left():
@@ -303,7 +303,7 @@ def nonsmooth_ravine(func, x0, *, memory_rank=32, alpha=2.0, step_rule="ralgb5",
             x = run["x_best"]
             f_prev, x_prev = run["f_best"], x
             w = qd["witness"]
-            t = qd.pop("_step", None) or math.sqrt(_EPS) * max(float(np.linalg.norm(x)), run["h_scale"])
+            t = qd.pop("_step", None) or math.sqrt(_EPS) * max(_safe_norm(x), run["h_scale"])
             x_esc, f_esc = x, math.inf
             # no decrease at this step: the scale of the descent region is smaller; walk down first
             for _ in range(64):
@@ -314,7 +314,7 @@ def nonsmooth_ravine(func, x0, *, memory_rank=32, alpha=2.0, step_rule="ralgb5",
                 budget.calls += 1
                 if f1 < f_esc:
                     x_esc, f_esc = x_try, f1
-                if f1 < f_prev or t < 1e-300 * max(float(np.linalg.norm(x)), 1e-300):
+                if f1 < f_prev or t < 1e-300 * max(_safe_norm(x), 1e-300):
                     break
                 t *= 2.0 ** -16
             ft = None
@@ -375,23 +375,30 @@ def spectral_complexity(spectrum, *, eps=1e-8, rtol=None):
         condition         max|λ| / min|λ|  (inf with a zero eigenvalue)
         definite          all eigenvalues of one sign
         krylov_steps      steps to reduce the residual by ``eps``: the conjugate-
-                          gradient bound 2((√κ−1)/(√κ+1))^k ≤ eps when definite, the
-                          MINRES bound 2((κ−1)/(κ+1))^⌊k/2⌋ ≤ eps when indefinite,
+                          gradient A-norm bound 2((√κ−1)/(√κ+1))^k ≤ eps (requiring
+                          k ≥ 2 whenever the exact 1-step Kantorovich Euclidean
+                          residual (κ−1)/(2√κ) > eps) when definite, the MINRES
+                          bound 2((κ−1)/(κ+1))^⌊k/2⌋ ≤ eps when indefinite,
                           capped by ``distinct_levels``
 
     Scale invariant (λ → cλ leaves every entry unchanged).
-    Errors: ShapeError (empty / not 1-D), NonFiniteInput, UnsupportedType
-    (complex eigenvalues), InvalidArgument (eps ∉ (0, 1), rtol < 0).
+    Errors: ShapeError (empty / not 1-D), DomainError (non-positive total weight),
+    NonFiniteInput, UnsupportedType (complex eigenvalues),
+    InvalidArgument (eps ∉ (0, 1), rtol < 0).
     """
     import math
 
     import numpy as np
 
-    from .._core.errors import NonFiniteInput, ShapeError, UnsupportedType
+    from .._core.errors import DomainError, NonFiniteInput, ShapeError, UnsupportedType
 
+    known_n = None
     if hasattr(spectrum, "nodes") and hasattr(spectrum, "weights"):
         lam = np.asarray(spectrum.nodes)
         w = np.asarray(spectrum.weights, dtype=float)
+        known_n = getattr(spectrum, "N", None)
+        if known_n is None:
+            known_n = getattr(spectrum, "n", None)
     else:
         lam = np.asarray(spectrum)
         w = None
@@ -402,47 +409,73 @@ def spectral_complexity(spectrum, *, eps=1e-8, rtol=None):
     lam = lam.astype(float)
     if lam.ndim != 1 or lam.size == 0:
         raise ShapeError(f"spectral_complexity needs a non-empty 1-D spectrum, got shape {lam.shape}")
-    if w is None:
+    w_was_none = w is None
+    if w_was_none:
         w = np.ones_like(lam)
     elif w.shape != lam.shape:
         raise ShapeError("spectral_complexity: weights and nodes differ in shape")
     if not (np.all(np.isfinite(lam)) and np.all(np.isfinite(w))):
         raise NonFiniteInput("spectral_complexity: non-finite eigenvalue or weight")
-    if not (isinstance(eps, (int, float, np.floating)) and 0 < eps < 1):
+    if np.any(w < 0.0):
+        raise DomainError("spectral_complexity: weights must be non-negative")
+    if isinstance(eps, (bool, np.bool_)) or not (isinstance(eps, (int, float, np.floating, np.integer)) and 0 < eps < 1):
         raise InvalidArgument(f"spectral_complexity: eps must lie in (0, 1), got {eps!r}")
-    keep = w > 0
+    keep = w > 0.0
     lam, w = lam[keep], w[keep]
-    n_eff = float(w.sum() / w.min()) if w.size else 0.0
-    n = int(round(n_eff)) if w.size and np.allclose(w, w[0]) else n_eff
+    if w.size == 0:
+        raise DomainError("spectral_complexity: spectrum has zero total weight")
+    w_max = float(np.max(w))
+    w_scaled = w / w_max
+    wn = w_scaled / float(np.sum(w_scaled))
+    if known_n is not None:
+        n = int(known_n)
+    elif w_was_none:
+        n = int(lam.size)
+    else:
+        n_eff = float(1.0 / float(np.min(wn)))
+        n = int(round(n_eff)) if np.allclose(wn, wn[0]) else n_eff
     if rtol is None:
-        rtol = max(lam.size, 1) * _EPS
+        rtol = max(int(known_n) if known_n is not None else lam.size, 1) * _EPS
     if not rtol >= 0:
         raise InvalidArgument(f"spectral_complexity: rtol must be >= 0, got {rtol!r}")
     a = np.abs(lam)
     amax = float(a.max())
-    s2 = float(w @ (lam * lam))
-    eff = float((w @ a) ** 2 / s2 / w.min()) if s2 > 0 else 0.0
+    if amax > 0.0:
+        a_u = a / amax
+        m1 = float(wn @ a_u)
+        m2 = float(wn @ (a_u * a_u))
+        eff_raw = float(n) * (m1 * m1 / m2) if m2 > 0.0 else 0.0
+        eff = float(min(max(eff_raw, 1.0), float(n))) if known_n is not None else eff_raw
+    else:
+        eff = 0.0
     srt = np.sort(lam)
-    distinct = 1 + int(np.sum(np.diff(srt) > rtol * amax)) if amax > 0 else 1
+    distinct = 1 + int(np.sum(np.diff(srt) > rtol * amax)) if amax > 0.0 else 1
+    if known_n is not None:
+        distinct = min(distinct, int(known_n))
     amin = float(a.min())
-    cond = amax / amin if amin > 0 else math.inf
-    definite = bool(np.all(lam > 0) or np.all(lam < 0))
-    if amax == 0:
+    cond = (amax / amin) if amin > 0.0 else math.inf
+    definite = bool(np.all(lam > 0.0) or np.all(lam < 0.0))
+    if amax == 0.0:
         steps = 0
     elif not math.isfinite(cond):
         steps = distinct
     else:
         if definite:
             sk = math.sqrt(cond)
-            rate = (sk - 1) / (sk + 1)
+            rate = (sk - 1.0) / (sk + 1.0)
             per = 1
         else:
-            rate = (cond - 1) / (cond + 1)
+            sk = 1.0
+            rate = (cond - 1.0) / (cond + 1.0)
             per = 2
-        if rate <= 0:
-            k = 1
+        if rate <= 0.0:
+            k = per
+        elif rate < 1.0:
+            k = per * math.ceil(math.log(eps / 2.0) / math.log(rate))
+            if definite and k <= 1 and (cond - 1.0) / (2.0 * sk) > eps:
+                k = 2
         else:
-            k = per * math.ceil(math.log(eps / 2) / math.log(rate)) if rate < 1 else distinct
+            k = distinct
         steps = int(min(max(k, 1), distinct))
     return dict(n=n, effective_rank=eff, distinct_levels=distinct, condition=cond, definite=definite,
                 krylov_steps=steps)

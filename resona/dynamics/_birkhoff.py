@@ -161,11 +161,13 @@ def birkhoff_probe(trajectory, *, max_period=None, rtol=None) -> BirkhoffResult:
     amax_raw = np.abs(x).max(axis=1)
     need_scale = bool(np.any((amax_raw > 0.0) & ((amax_raw < 1e-100) | (amax_raw > 1e100))))
     if need_scale:
-        row_scale = np.array([
-            math.ldexp(1.0, math.frexp(float(am))[1]) if (am > 0.0 and (am < 1e-100 or am > 1e100)) else 1.0
+        row_exps = [
+            max(-1022, min(1022, math.frexp(float(am))[1])) if (am > 0.0 and (am < 1e-100 or am > 1e100)) else 0
             for am in amax_raw
-        ], dtype=float)
-        x_s = x / row_scale[:, None]
+        ]
+        row_scale = np.array([math.ldexp(1.0, e) for e in row_exps], dtype=float)
+        inv_row_scale = np.array([math.ldexp(1.0, -e) for e in row_exps], dtype=float)
+        x_s = x * inv_row_scale[:, None]
         a_s, b_s = _wb(x_s[:, :h]), _wb(x_s[:, h:2 * h])
         avg_s = _wb(x_s)
         sd_s = x_s.std(axis=1)
@@ -180,22 +182,28 @@ def birkhoff_probe(trajectory, *, max_period=None, rtol=None) -> BirkhoffResult:
         avg = _wb(x)
         sd = sd_s = x.std(axis=1)
         amax_s = amax_raw
-    live = sd_s > 1e-14 * amax_s
+    is_const = np.all(x_s == x_s[:, :1], axis=1)
+    if np.any(is_const):
+        sd_s = np.where(is_const, 0.0, sd_s)
+        sd = np.where(is_const, 0.0, sd)
+    live = (~is_const) & (sd_s > 0.0)
     if not np.any(live):
         return BirkhoffResult(orbit_class="constant", drift_rel=0.0, period=1, rotation_number=None,
                               average=avg, half_averages=(a, b), scale=sd, rtol_effective=rtol,
                               T_min=T_MIN, n_times=T)
     # every feature carries its own precision floor 16·eps·max|x_i|/std_i: a nearly
-    # constant observable cannot resolve the bands, but it must not blind the others
-    with np.errstate(divide="ignore", invalid="ignore"):
-        drift = np.where(live, np.abs(a_s - b_s) / np.where(live, sd_s, 1.0), 0.0)
-        floor = np.where(live, 16 * _EPS * amax_s / np.where(live, sd_s, 1.0), np.inf)
-    resolved = live & (floor < _PRECISION_CEILING)
+    # constant observable (or a coarse rtol >= 1e-3) cannot resolve the bands and is
+    # left out of the decision without being mislabelled 'constant'
+    drift = np.zeros(x_s.shape[0], dtype=float)
+    floor = np.full(x_s.shape[0], np.inf, dtype=float)
+    np.divide(np.abs(a_s - b_s), sd_s, out=drift, where=live)
+    np.divide(16.0 * _EPS * amax_s, sd_s, out=floor, where=live)
     rtol_i = np.maximum(rtol, floor)
+    resolved = live & (rtol_i < _PRECISION_CEILING)
     if not np.any(resolved):
         period = None
         drift_rel = float(np.max(drift[live]))
-        rtol_eff = max(rtol, float(np.max(floor[live])))
+        rtol_eff = float(np.max(rtol_i[live]))
         cls = "undetermined"
     else:
         tol_res = rtol_i[resolved] * sd_s[resolved]

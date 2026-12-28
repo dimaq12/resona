@@ -23,14 +23,19 @@ import sys
 import types
 import warnings
 
-from ..operator._cloud import NonHermitianSpectrum
-
-__all__ = ["make_shim_module", "install", "resolve_top_level", "reset_warnings", "OLD_MODULES", "Cloud"]
-
-# 5.x name of the non-Hermitian probe record (6.0: resona.operator.NonHermitianSpectrum)
-Cloud = NonHermitianSpectrum
+__all__ = ["make_shim_module", "install", "resolve_top_level", "resolve_subpackage",
+           "reset_warnings", "OLD_MODULES", "Cloud"]
 
 _WARNED: set = set()
+_SUBPKG_GETATTR_CACHE: dict = {}
+
+
+def __getattr__(name):
+    if name == "Cloud":
+        from ..operator._cloud import NonHermitianSpectrum
+        globals()["Cloud"] = NonHermitianSpectrum
+        return NonHermitianSpectrum
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def reset_warnings():
@@ -236,7 +241,8 @@ def _subpackage_getattr(pkg: str):
 
     def __getattr__(name):
         if name in table:
-            _warn(f"resona.{pkg}.{name}", _replacement(f"{pkg}.{name}"), _NOTES.get(f"{pkg}.{name}", ""))
+            _warn(f"resona.{pkg}.{name}", _replacement(f"{pkg}.{name}"),
+                  _NOTES.get(f"{pkg}.{name}", ""), stacklevel=5)
             return _obj(table[name])
         if name.startswith("_") and not name.startswith("__"):
             for m in private:
@@ -249,11 +255,18 @@ def _subpackage_getattr(pkg: str):
     return __getattr__
 
 
+def resolve_subpackage(pkg: str, name: str):
+    """Resolve a 5.2.1 deprecated or private attribute on ``resona.<pkg>`` lazily."""
+    fn = _SUBPKG_GETATTR_CACHE.get(pkg)
+    if fn is None:
+        fn = _subpackage_getattr(pkg)
+        _SUBPKG_GETATTR_CACHE[pkg] = fn
+    return fn(name)
+
+
 def install():
-    """Attach the legacy-name resolvers to the free / defect / solve subpackages."""
-    for pkg in SUBPACKAGE_LEGACY:
-        m = importlib.import_module(f"resona.{pkg}")
-        m.__dict__["__getattr__"] = _subpackage_getattr(pkg)
+    """Back-compat hook; subpackages now delegate lazily via ``_resolve_subpkg_legacy``."""
+    return None
 
 
 # --------------------------------------------------------------------------- resona.<old name>

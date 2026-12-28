@@ -23,7 +23,8 @@ Everything else is read off the same object:
 """
 from __future__ import annotations
 
-from .._core.errors import DomainError, InvalidArgument, OperatorAccessError, PrecisionLoss, ShapeError
+from .._core.errors import (DomainError, InvalidArgument, NonFiniteInput, NotHermitian,
+                            OperatorAccessError, PrecisionLoss, ShapeError, UnsupportedType)
 
 import math
 import warnings
@@ -39,7 +40,56 @@ __all__ = ["HermitianSpectrum", "quadform", "grad_trace", "local_spectrum", "loc
            "from_measure", "from_eigenbasis", "synthesize"]
 
 from .._core._lanczos import (_BREAKDOWN, _slq_harvest, _FAMS, _WORKSPACE, _bracket, _coalesce, _eigh_tridiag, _exp_with_norm_sq, _finite_tridiags, _gauss_rules, _gauss_value, _harvest_chunked, _harvest_xp, _kpm_tridiags, _lanczos, _lanczos_at, _lanczos_block, _lanczos_block_xp, _lanczos_herm, _resolve_f, _topk_pairs, apply)
-from .._core._backend import (_MUTATED, _as_operator, _norm, _promote_vec, _require_self_adjoint, _cdots, _count, _dtype_of, _fingerprint, _fingerprint_moved, _positive, _probe_operator, _rvdot, _safe_host_norm, _snapshot, _supports_block, _supports_block_xp, _unit_and_norm, _xp)
+from .._core._backend import (_MUTATED, _as_operator, _check_operator_dtype, _dense_hermiticity_defect, _norm, _promote_vec, _require_self_adjoint, _cdots, _count, _dtype_of, _fingerprint, _fingerprint_moved, _positive, _probe_operator, _rvdot, _safe_host_norm, _snapshot, _supports_block, _supports_block_xp, _unit_and_norm, _xp)
+
+
+def _scale_bracket_nv2(lo: float, hi: float, nv: float) -> Tuple[float, float]:
+    """Scale unit-vector certified bracket ``[lo, hi]`` by ``nv**2`` with strict
+    outward IEEE-754 rounding (including subnormal / underflow intervals)."""
+    if nv == 0.0:
+        return 0.0, 0.0
+    eps = float(np.finfo(float).eps)
+    m_nv, e_nv = math.frexp(nv)
+    m_nv2 = m_nv * m_nv
+
+    if lo == 0.0:
+        lo_out = 0.0
+    else:
+        m_lo, e_lo = math.frexp(lo)
+        p_lo = m_nv2 * m_lo
+        p_lo = math.nextafter(p_lo - 4.0 * eps * abs(p_lo), -math.inf)
+        exp_lo = 2 * e_nv + e_lo
+        try:
+            lo_out = math.ldexp(p_lo, exp_lo)
+        except OverflowError as exc:
+            raise PrecisionLoss("certified quadratic-form bracket overflowed working float64 range") from exc
+        if exp_lo < -1020:
+            if p_lo > 0.0:
+                if lo_out > 0.0:
+                    lo_out = max(0.0, math.nextafter(lo_out, -math.inf))
+            else:
+                lo_out = math.nextafter(lo_out, -math.inf)
+
+    if hi == 0.0:
+        hi_out = 0.0
+    else:
+        m_hi, e_hi = math.frexp(hi)
+        p_hi = m_nv2 * m_hi
+        p_hi = math.nextafter(p_hi + 4.0 * eps * abs(p_hi), math.inf)
+        exp_hi = 2 * e_nv + e_hi
+        try:
+            hi_out = math.ldexp(p_hi, exp_hi)
+        except OverflowError as exc:
+            raise PrecisionLoss("certified quadratic-form bracket overflowed working float64 range") from exc
+        if exp_hi < -1020:
+            if p_hi > 0.0:
+                hi_out = math.nextafter(hi_out, math.inf)
+            elif hi_out < 0.0:
+                hi_out = min(0.0, math.nextafter(hi_out, math.inf))
+
+    if not (math.isfinite(lo_out) and math.isfinite(hi_out)):
+        raise PrecisionLoss("certified quadratic-form bracket overflowed working float64 range")
+    return lo_out, hi_out
 
 
 
@@ -62,15 +112,51 @@ def quadform(matvec: Operator, f: Func, v: ArrayLike, k: int = 48,
     Money case: GP posterior variance kᵀ(K+σ²I)⁻¹k with support=(σ², None).
     """
     _count("k", k)
+    if certified not in (True, False):
+        raise InvalidArgument(f"certified must be True or False, got {certified!r}")
     func, fam = _resolve_f(f)
     if certified and fam is None:
         raise OperatorAccessError("certified=True needs f as a family name "
                                   f"({list(_FAMS)}), not a callable — derivative signs "
                                   "must be known for the bracket to be a theorem")
     vh = _promote_vec(v)
-    N = int(vh.shape[0])
+    v_shp = tuple(vh.shape)
+    if len(v_shp) != 1 or v_shp[0] == 0:
+        raise ShapeError(f"v must be a non-empty 1-D vector, got shape {v_shp}")
+    N = int(v_shp[0])
     raw_op = matvec
     matvec, _ = _as_operator(matvec, N)
+    if certified:
+        d_herm = _dense_hermiticity_defect(raw_op)
+        if d_herm is not None:
+            if not math.isfinite(d_herm):
+                raise NonFiniteInput("operator contains non-finite entries")
+            eps_op = float(np.finfo(np.result_type(raw_op.dtype, np.float32)).eps)
+            if d_herm > 8.0 * eps_op * math.sqrt(N):
+                raise NotHermitian(
+                    f"certified=True requires a Hermitian operator (‖A − Aᴴ‖_F/‖A‖_F = {d_herm:.3g})")
+        elif _xp(raw_op) is not None and len(getattr(raw_op, "shape", ())) == 2 and not hasattr(raw_op, "matvec"):
+            xa_op = _xp(raw_op)
+            nA = _norm(xa_op.mod.reshape(raw_op, (-1,)))
+            if not math.isfinite(nA):
+                raise NonFiniteInput("operator contains non-finite entries")
+            if nA > 0.0:
+                d_dev = _norm(xa_op.mod.reshape(raw_op - xa_op.conj(raw_op).T, (-1,))) / nA
+                eps_op = float(np.finfo(np.result_type(_dtype_of(raw_op), np.float32)).eps)
+                if d_dev > 8.0 * eps_op * math.sqrt(N):
+                    raise NotHermitian(
+                        f"certified=True requires a Hermitian operator (‖A − Aᴴ‖_F/‖A‖_F = {d_dev:.3g})")
+        elif hasattr(raw_op, "tocsr") and hasattr(raw_op, "conj"):
+            nA = _safe_host_norm(np.asarray(raw_op.data)) if getattr(raw_op, "nnz", 0) else 0.0
+            if not math.isfinite(nA):
+                raise NonFiniteInput("operator contains non-finite entries")
+            if nA > 0.0:
+                diff_sp = (raw_op - raw_op.conj().T).tocsr()
+                d_sp = (_safe_host_norm(np.asarray(diff_sp.data)) / nA) if diff_sp.nnz else 0.0
+                eps_op = float(np.finfo(np.result_type(raw_op.dtype, np.float32)).eps)
+                if d_sp > 8.0 * eps_op * math.sqrt(N):
+                    raise NotHermitian(
+                        f"certified=True requires a Hermitian operator (‖A − Aᴴ‖_F/‖A‖_F = {d_sp:.3g})")
     nv = _norm(vh)
     if nv == 0.0:
         if not certified:
@@ -132,10 +218,7 @@ def quadform(matvec: Operator, f: Func, v: ArrayLike, k: int = 48,
                         matvec_err=matvec_err, nv_scale=float(nv))
     lo, hi = _bracket(al, be, fam, support, broke_down=broke_down, b_stop=b_stop,
                       matvec_err=matvec_err)
-    lo_out, hi_out = (nv * lo) * nv, (nv * hi) * nv
-    if not (math.isfinite(lo_out) and math.isfinite(hi_out)):
-        raise PrecisionLoss("certified quadratic-form bracket overflowed working float64 range")
-    return lo_out, hi_out
+    return _scale_bracket_nv2(lo, hi, float(nv))
 
 
 class HermitianSpectrum:
@@ -961,21 +1044,62 @@ def from_measure(nodes: ArrayLike, weights: ArrayLike, k: Optional[int] = None,
     constant shift (the leading Weyl correction) — exact for the mean of q,
     blind to its higher Fourier content beyond the observed window.
     """
-    lam = np.asarray(nodes, float); w = np.asarray(weights, float)
+    if k is not None:
+        _count("k", k)
+    if (isinstance(nodes, np.ndarray) and nodes.dtype == np.float64
+            and isinstance(weights, np.ndarray) and weights.dtype == np.float64):
+        lam, w = nodes, weights
+    else:
+        nd_raw, wt_raw = np.asarray(nodes), np.asarray(weights)
+        for arr_r, label in ((nd_raw, "nodes"), (wt_raw, "weights")):
+            if arr_r.dtype == object or arr_r.dtype == np.bool_ or not np.issubdtype(arr_r.dtype, np.number):
+                raise UnsupportedType(f"from_measure {label} must be numeric, got dtype {arr_r.dtype}")
+            if np.iscomplexobj(arr_r) and np.any(arr_r.imag != 0):
+                raise DomainError(f"from_measure {label} must be real")
+        lam = np.asarray(nd_raw.real if np.iscomplexobj(nd_raw) else nd_raw, dtype=float)
+        w = np.asarray(wt_raw.real if np.iscomplexobj(wt_raw) else wt_raw, dtype=float)
+    if lam.ndim != 1 or w.ndim != 1 or lam.size == 0 or lam.size != w.size:
+        raise ShapeError("from_measure needs non-empty 1-D nodes and weights of equal length")
+    if not (np.all(np.isfinite(lam)) and np.all(np.isfinite(w))):
+        raise NonFiniteInput("from_measure nodes and weights must be finite")
+    if np.any(w < 0.0):
+        raise DomainError("from_measure weights must be non-negative")
+    w_max = float(np.max(w))
+    if w_max <= 0.0:
+        raise DomainError("from_measure weights must have positive total mass")
     if ref_measure is not None:
         o = np.argsort(lam); lam, w = lam[o], w[o]
-        l0 = np.asarray(ref_measure[0], float); w0 = np.asarray(ref_measure[1], float)
+        l0_raw, w0_raw = np.asarray(ref_measure[0]), np.asarray(ref_measure[1])
+        if ((np.iscomplexobj(l0_raw) and np.any(l0_raw.imag != 0))
+                or (np.iscomplexobj(w0_raw) and np.any(w0_raw.imag != 0))):
+            raise DomainError("ref_measure nodes and weights must be real")
+        l0 = np.asarray(l0_raw.real if np.iscomplexobj(l0_raw) else l0_raw, dtype=float)
+        w0 = np.asarray(w0_raw.real if np.iscomplexobj(w0_raw) else w0_raw, dtype=float)
+        if l0.ndim != 1 or w0.ndim != 1 or l0.size != w0.size:
+            raise ShapeError("ref_measure must be a pair of 1-D arrays of equal length")
+        if not (np.all(np.isfinite(l0)) and np.all(np.isfinite(w0))):
+            raise NonFiniteInput("ref_measure nodes and weights must be finite")
+        if np.any(w0 < 0.0):
+            raise DomainError("ref_measure weights must be non-negative")
         o0 = np.argsort(l0); l0, w0 = l0[o0], w0[o0]
         M = len(lam)
         if len(l0) <= M:
             raise ShapeError(f"ref_measure needs more atoms ({len(l0)}) than the "
                              f"observed prefix ({M}) to complete a tail")
-        B = float(np.mean(lam[M // 2:] - l0[M // 2:M]))
-        tail = w0[M:].sum()
-        scale = max(1e-8, 1.0 - float(w.sum())) / tail if tail > 0 else 0.0
-        lam = np.concatenate([lam, l0[M:] + B])
-        w = np.concatenate([w, w0[M:] * scale])
-    return _lanczos(lambda x: lam * x, np.sqrt(np.clip(w, 0.0, None)), k or len(lam))
+        w_sum = float(w.sum())
+        if not math.isfinite(w_sum) or w_sum > 1.0 + 1e-8:
+            raise DomainError(f"observed prefix weights sum to {w_sum:.6g} > 1; cannot complete tail")
+        missing = 1.0 - w_sum
+        if missing > 1e-12:
+            B = float(np.mean(lam[M // 2:] - l0[M // 2:M]))
+            tail = float(w0[M:].sum())
+            scale = (missing / tail) if tail > 0.0 else 0.0
+            if scale > 0.0:
+                lam = np.concatenate([lam, l0[M:] + B])
+                w = np.concatenate([w, w0[M:] * scale])
+                w_max = max(w_max, float(np.max(w)))
+    v0 = np.sqrt(w / w_max)
+    return _lanczos(lambda x: lam * x, v0, min(int(k), len(lam)) if k is not None else len(lam))
 
 
 def synthesize(nodes: ArrayLike, weights: ArrayLike, k: Optional[int] = None
@@ -1001,5 +1125,23 @@ def from_eigenbasis(eigenvalues: ArrayLike, eigenvectors: ArrayLike
     everywhere — at the cost of needing the whole spectral data, not just the
     boundary measure.  Returns (diag, off-diagonal).
     """
-    lam = np.asarray(eigenvalues, float); V = np.asarray(eigenvectors, float)
-    return (V * V) @ lam, (V[:-1, :] * V[1:, :]) @ lam
+    lam_raw, V_raw = np.asarray(eigenvalues), np.asarray(eigenvectors)
+    for arr_r, label in ((lam_raw, "eigenvalues"), (V_raw, "eigenvectors")):
+        if arr_r.dtype == object or arr_r.dtype == np.bool_ or not np.issubdtype(arr_r.dtype, np.number):
+            raise UnsupportedType(f"from_eigenbasis {label} must be numeric, got dtype {arr_r.dtype}")
+    if np.iscomplexobj(lam_raw) and np.any(lam_raw.imag != 0):
+        raise DomainError("from_eigenbasis eigenvalues must be real (Hermitian operator)")
+    lam = np.asarray(lam_raw.real if np.iscomplexobj(lam_raw) else lam_raw, dtype=float)
+    V = np.asarray(V_raw, dtype=complex if np.iscomplexobj(V_raw) else float)
+    if lam.ndim != 1 or V.ndim != 2 or V.shape[1] != lam.size or V.shape[0] == 0:
+        raise ShapeError(f"expected 1-D eigenvalues (M,) and 2-D eigenvectors (N, M), got {lam.shape} and {V.shape}")
+    if not (np.all(np.isfinite(lam)) and np.all(np.isfinite(V))):
+        raise NonFiniteInput("from_eigenbasis inputs must be finite")
+    if not np.iscomplexobj(V):
+        return (V * V) @ lam, (V[:-1, :] * V[1:, :]) @ lam
+    diag = (V.real * V.real + V.imag * V.imag) @ lam
+    off_c = (V[:-1, :] * V[1:, :].conj()) @ lam
+    scale = max(float(np.max(np.abs(lam))) if lam.size else 0.0, 1e-300)
+    if off_c.size == 0 or np.all(np.abs(off_c.imag) <= 16.0 * float(np.finfo(float).eps) * scale):
+        return diag, off_c.real
+    return diag, off_c

@@ -38,12 +38,11 @@ def _complex_accept_radius_f64(cen: complex, rad: float) -> float:
     if not (math.isfinite(cen.real) and math.isfinite(cen.imag) and math.isfinite(rad)):
         return math.inf
     with np.errstate(all="ignore"):
-        mag = max(abs(cen.real), abs(cen.imag), abs(cen), 1e-300)
-        if not math.isfinite(mag):
+        ulp_c = math.hypot(math.ulp(cen.real), math.ulp(cen.imag))
+        if not math.isfinite(ulp_c):
             return math.inf
-        r1 = float(np.nextafter(rad, np.inf))
-        sp = float(np.spacing(mag))
-        return float(np.nextafter(r1 + sp, np.inf))
+        r1 = float(np.nextafter(rad, np.inf)) if rad > 0.0 else 0.0
+        return float(np.nextafter(r1 + ulp_c, np.inf))
 
 
 class _ExactComplex:
@@ -200,11 +199,15 @@ class RootsResult:
         ``claimed``: root values (floats, ints, Fractions or complex numbers).
         With ``multiplicity`` (one positive integer per claim) each distinct root
         must be claimed once with its exact multiplicity; without it, each root
-        must appear as many times as its multiplicity.  When distinct roots are
-        separable in IEEE 754 float64, a 1-ulp float margin is permitted (bounded
-        strictly below half the gap to neighboring intervals); when roots lie
-        closer than float64 precision (``float64_separable == False``), exact
-        rational inclusion is required so duplicate collapsed floats are rejected.
+        must appear as many times as its multiplicity.  Exact claims (``int``,
+        ``Fraction``, ``Decimal``) are checked directly against the exact rational
+        isolating intervals / discs without floating-point ULP inflation.  For
+        floating-point (``float`` / ``complex``) claims, when distinct roots are
+        separable in IEEE 754 float64, a 1-ulp float margin around the represented
+        interval / center is permitted (bounded strictly below half the gap to
+        neighboring intervals); when roots lie closer than float64 precision
+        (``float64_separable == False``), exact rational inclusion is required so
+        duplicate collapsed floats are rejected.
         """
         from decimal import Decimal
         from fractions import Fraction as Fr
@@ -244,6 +247,17 @@ class RootsResult:
             if len(claimed_list) != sum(mult):
                 return False
             caps = list(mult)
+
+        def _is_exact_scalar(v) -> bool:
+            if isinstance(v, (bool, np.bool_)):
+                return False
+            if isinstance(v, (int, np.integer, Fr, Decimal, _ExactComplex)):
+                return True
+            if hasattr(v, "re") and hasattr(v, "im") and not isinstance(v, (int, float, complex, Fr)):
+                return True
+            if isinstance(v, tuple) and len(v) == 2:
+                return _is_exact_scalar(v[0]) and _is_exact_scalar(v[1])
+            return False
 
         def _to_exact_real(v):
             if isinstance(v, (bool, np.bool_)):
@@ -295,12 +309,13 @@ class RootsResult:
         for k, z in enumerate(claimed_list):
             if isinstance(z, (bool, np.bool_)):
                 return False
+            z_is_exact = _is_exact_scalar(z)
             found = None
             for i, iv in enumerate(ivs):
                 if hits[i] >= caps[i]:
                     continue
                 eiv = exact_ivs[i] if exact_ivs is not None else None
-                if not f64_sep and eiv is not None:
+                if (not f64_sep or z_is_exact) and eiv is not None:
                     if isinstance(eiv[0], Fr):
                         elo, ehi = eiv
                         zr = _to_exact_real(z)
@@ -325,6 +340,10 @@ class RootsResult:
                     zc_ex = _to_exact_complex(z)
                     if zc_ex is None:
                         ok = False
+                    elif z_is_exact:
+                        c, r = iv
+                        r_fr = Fr(r) if math.isfinite(r) else None
+                        ok = (r_fr is not None and (zc_ex[0] - Fr(c.real)) ** 2 + (zc_ex[1] - Fr(c.imag)) ** 2 <= r_fr * r_fr)
                     else:
                         c, r = iv
                         r_acc = _complex_accept_radius_f64(c, r)
@@ -337,6 +356,9 @@ class RootsResult:
                     zr = _to_exact_real(z)
                     if zr is None:
                         ok = False
+                    elif z_is_exact:
+                        lo, hi = iv
+                        ok = (math.isfinite(lo) and math.isfinite(hi) and Fr(lo) <= zr <= Fr(hi))
                     else:
                         lo, hi = iv
                         lo_pad_f = float(np.nextafter(lo, -np.inf))

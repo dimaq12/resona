@@ -27,7 +27,7 @@ import numbers
 import numpy as np
 
 from .._core._backend import _host, _put, _xp
-from .._core._freivalds import FREIVALDS_K, FREIVALDS_SEED, freivalds_identity
+from .._core._freivalds import FREIVALDS_K, FREIVALDS_SEED, freivalds_identity, unit_roundoff
 from .._core._shrink import shrink_weights
 from .._core.errors import InvalidArgument, NonFiniteInput, ShapeError, UnsupportedType
 from ._records import KoopmanCertificate, KoopmanResult
@@ -50,6 +50,8 @@ def _check_args(dt, affine, denoise, rank, rtol):
         raise InvalidArgument(f"dt must be a finite float > 0, got {dt!r}")
     if not isinstance(affine, (bool, np.bool_)):
         raise InvalidArgument(f"affine must be True or False, got {affine!r}")
+    if isinstance(denoise, np.bool_):
+        denoise = bool(denoise)
     if denoise is not False and not (isinstance(denoise, (bool, str)) and denoise in _DENOISE):
         raise InvalidArgument(f"denoise must be False, 'optshrink' or 'gavish_donoho', got {denoise!r}")
     if rank is not None and (isinstance(rank, bool) or not isinstance(rank, numbers.Integral) or rank < 1):
@@ -60,10 +62,12 @@ def _check_args(dt, affine, denoise, rank, rtol):
 
 def _as_snapshots(snapshots):
     X = np.asarray(_host(snapshots))
-    if X.dtype == object or X.dtype.kind in "USVMm":
+    if X.dtype == object or X.dtype == np.bool_ or X.dtype.kind in "bUSVMm":
         raise UnsupportedType(f"snapshots must be a numeric array, got dtype {X.dtype}")
-    if not np.issubdtype(X.dtype, np.inexact):
-        X = X.astype(float)                      # complex data keeps its phase
+    if X.dtype == np.float16 or not np.issubdtype(X.dtype, np.inexact):
+        X = X.astype(np.float64)                 # integer and float16 data promoted losslessly to float64
+    elif X.dtype not in (np.float32, np.float64, np.complex64, np.complex128):
+        X = X.astype(np.complex128 if np.iscomplexobj(X) else np.float64)
     if X.ndim != 2:
         raise ShapeError(f"snapshots must be a 2-D (n_features, n_times) array, got shape {X.shape}")
     if not np.all(np.isfinite(X)):
@@ -92,16 +96,17 @@ def certify_koopman(X0, X1, M, U, weights=None, *, k: int = FREIVALDS_K, seed: i
     rng = np.random.default_rng(seed)
     aU, aX0, aX1, aM = np.abs(U), np.abs(X0), np.abs(X1), np.abs(M)
     Uh = U.conj().T
+    u = unit_roundoff(X0, X1, M, U)
     orth = freivalds_identity(lambda q: Uh @ (U @ q), lambda q: q, r, inner=n,
                               lhs_bound=lambda aq: aU.T @ (aU @ aq), rhs_bound=lambda aq: aq,
-                              k=k, rng=rng)
+                              k=k, rng=rng, u=u)
     g = lambda q: X0.conj().T @ (U @ (w * q))
     ag = lambda aq: aX0.T @ (aU @ (w * aq))
     normal = freivalds_identity(lambda q: M @ (w * (Uh @ (X0 @ g(q)))), lambda q: Uh @ (X1 @ g(q)), r,
                                 inner=n + T,
                                 lhs_bound=lambda aq: aM @ (w * (aU.T @ (aX0 @ ag(aq)))),
                                 rhs_bound=lambda aq: aU.T @ (aX1 @ ag(aq)),
-                                k=k, slack=slack, rng=rng)
+                                k=k, slack=slack, rng=rng, u=u)
     return {"orthogonality": float(orth), "normal_equation": float(normal)}
 
 

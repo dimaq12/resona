@@ -21,3 +21,9 @@ __all__ = ["discretization_defect", "richardson_extrapolate", "richardson_limit"
            "generator_symbol", "dispersion_phase", "band_barycentres", "smallest_singular_value",
            "normality_defect", "pseudospectrum", "pseudospectral_radius", "hard_points", "spectral_mismatch",
            "semigroup_certificate", "SemigroupCertificate"]
+
+import sys as _sys
+
+
+def __getattr__(name):
+    return _sys.modules["resona"]._resolve_subpkg_legacy("defect", name)

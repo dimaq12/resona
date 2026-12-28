@@ -130,7 +130,13 @@ class _XP:
     def _make(self, fn, x, dtype, like):
         try:
             return fn(x, dtype=dtype, device=like.device)
-        except TypeError:                        # namespaces without device=
+        except TypeError:                        # namespaces without device= or rejecting foreign ndarray
+            if isinstance(x, np.ndarray):
+                xl = x.tolist()
+                try:
+                    return fn(xl, dtype=dtype, device=like.device)
+                except TypeError:
+                    return fn(xl, dtype=dtype)
             return fn(x, dtype=dtype)
 
     def iscomplex(self, x):
@@ -574,6 +580,20 @@ def _complexified(matvec, xp):
     return mvc
 
 
+def _check_operator_dtype(A):
+    """Refuse non-numeric / boolean matrix dtypes with UnsupportedType."""
+    dt = getattr(A, "dtype", None)
+    if dt is None:
+        return
+    xp = _xp(A)
+    try:
+        np_dt = dt if isinstance(dt, np.dtype) else (xp.npdt(dt) if xp is not None else np.dtype(dt))
+    except (TypeError, ValueError) as exc:
+        raise UnsupportedType(f"operator matrix must have a numeric dtype, got {dt!r}") from exc
+    if np_dt == np.bool_ or np_dt == object or not np.issubdtype(np_dt, np.number):
+        raise UnsupportedType(f"operator matrix must have a numeric dtype, got {dt}")
+
+
 def _as_operator(A, N=None):
     """(matvec, N) from whatever the caller has: a bare matvec callable, a
     scipy.sparse.linalg.LinearOperator, a scipy sparse matrix, or an ndarray.
@@ -589,6 +609,9 @@ def _as_operator(A, N=None):
                              "operator objects (LinearOperator / sparse / "
                              "ndarray) carry it in .shape")
         return A, int(N)
+    if not hasattr(A, "shape"):
+        raise InvalidArgument(f"expected an operator matrix, LinearOperator or callable, got {type(A).__name__}")
+    _check_operator_dtype(A)
     shp = tuple(int(d) for d in A.shape)
     if len(shp) != 2 or shp[0] != shp[1]:
         raise ShapeError(f"expected a 2-D square matrix, got shape {shp}")
@@ -678,12 +701,42 @@ def _dense_hermiticity_defect(A):
     """‖A − Aᴴ‖_F / ‖A‖_F for a dense square numpy operand, else None."""
     if not isinstance(A, np.ndarray) or A.ndim != 2 or A.shape[0] != A.shape[1]:
         return None
+    _check_operator_dtype(A)
+    n = A.shape[0]
+    if n == 0:
+        return 0.0
+    is_c = np.iscomplexobj(A)
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        if is_c:
+            sA = float(np.vdot(A, A).real)
+        else:
+            ar = A.ravel() if A.flags.c_contiguous or A.flags.f_contiguous else None
+            sA = float(ar.dot(ar)) if ar is not None else float(np.einsum("ij,ij->", A, A))
+        if 1e-280 < sA < 1e280:
+            d2 = 0.0
+            AT = A.T
+            step = 8 if n > 8 else n
+            buf = np.empty((step, n), dtype=A.dtype)
+            for i in range(0, n, step):
+                j = min(n, i + step)
+                b = buf[:j - i]
+                if is_c:
+                    np.conjugate(AT[i:j, :], out=b)
+                    np.subtract(A[i:j, :], b, out=b)
+                    d2 += float(np.vdot(b, b).real)
+                else:
+                    np.subtract(A[i:j, :], AT[i:j, :], out=b)
+                    br = b.ravel()
+                    d2 += float(br.dot(br))
+            del buf
+            if math.isfinite(d2):
+                return math.sqrt(d2 / sA)
     nrm = _safe_host_norm(A)
     if nrm == 0.0:
         return 0.0
     if not (1e-145 < nrm < 1e145):
         _, e2 = math.frexp(nrm)
-        As = (np.ldexp(A.real, -e2) + 1j * np.ldexp(A.imag, -e2)) if np.iscomplexobj(A) else np.ldexp(A, -e2)
+        As = (np.ldexp(A.real, -e2) + 1j * np.ldexp(A.imag, -e2)) if is_c else np.ldexp(A, -e2)
         return _safe_host_norm(As - As.conj().T) / math.ldexp(nrm, -e2)
     return _safe_host_norm(A - A.conj().T) / nrm
 
@@ -794,13 +847,17 @@ def _realified_AHA(matvec, rmatvec, N, z):
         xp = _xp(x)
         mv, rmv = matvec, rmatvec
         if xp is not None:
-            if not dev:
-                dev["mv"], dev["rmv"] = _complexified(matvec, xp), _complexified(rmatvec, xp)
-            mv, rmv = dev["mv"], dev["rmv"]
+            pair = dev.get(xp.mod)
+            if pair is None:
+                mv, rmv = _complexified(matvec, xp), _complexified(rmatvec, xp)
+            else:
+                mv, rmv = pair
         w = x[:N] + 1j * x[N:]
         bw = mv(w) - zc * w                      # (A − z) w
         btw = rmv(bw) - zc.conjugate() * bw      # (A − z)^* (A − z) w
         if xp is not None:
+            if xp.mod not in dev:
+                dev[xp.mod] = (mv, rmv)
             return _concat0([xp.mod.real(btw), xp.mod.imag(btw)])
         return np.concatenate([np.real(btw), np.imag(btw)], axis=0)
 

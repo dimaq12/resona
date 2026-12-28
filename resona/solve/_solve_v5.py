@@ -131,23 +131,41 @@ class _GaussQ:
         return f"_GaussQ({self.re}, {self.im})"
 
 
+def _real_floating_to_fraction(x) -> Fraction:
+    """Exact rational value of any Python float or NumPy floating scalar (including 80-bit np.longdouble)."""
+    if not np.isfinite(x):
+        raise NonFiniteInput(f"catastrophe_solve: non-finite coefficient {x!r}")
+    if hasattr(x, "as_integer_ratio"):
+        num, den = x.as_integer_ratio()
+        return Fraction(int(num), int(den))
+    m, e = np.frexp(x)
+    if m == 0:
+        return Fraction(0)
+    nmant = int(np.finfo(type(x)).nmant) + 1
+    man_int = int(np.ldexp(m, nmant))
+    sh = int(e) - nmant
+    return Fraction(man_int << sh, 1) if sh >= 0 else Fraction(man_int, 1 << (-sh))
+
+
 def _exact_coeff(c):
     """One coefficient at its EXACT value: Fraction, or _GaussQ if non-real.
 
-    ints / Fractions / Decimals are exact; a float is taken at its exact binary
-    value (as `exact_poly` does); a complex number by its real and imaginary
-    parts.  Non-finite values raise ValueError."""
+    ints / Fractions / Decimals are exact; a float (including wider NumPy floating
+    types such as ``np.longdouble``) is taken at its exact binary value; a complex
+    number by its real and imaginary parts.  Non-finite values raise NonFiniteInput."""
     if isinstance(c, _GaussQ):
         return c if c.im else c.re
+    if hasattr(c, "re") and hasattr(c, "im") and not isinstance(c, (int, float, complex, Fraction)):
+        re_fr, im_fr = Fraction(c.re), Fraction(c.im)
+        return _GaussQ(re_fr, im_fr) if im_fr else re_fr
     if isinstance(c, (bool, np.bool_)):
         return Fraction(int(c))
     if isinstance(c, (complex, np.complexfloating)):
-        c = complex(c)
-        if not (np.isfinite(c.real) and np.isfinite(c.imag)):
-            raise NonFiniteInput(f"catastrophe_solve: non-finite coefficient {c!r}")
-        return _GaussQ(Fraction(c.real), Fraction(c.imag)) if c.imag else Fraction(c.real)
-    if isinstance(c, (float, np.floating)) and not np.isfinite(float(c)):
-        raise NonFiniteInput(f"catastrophe_solve: non-finite coefficient {c!r}")
+        re_fr = _real_floating_to_fraction(c.real)
+        im_fr = _real_floating_to_fraction(c.imag)
+        return _GaussQ(re_fr, im_fr) if im_fr else re_fr
+    if isinstance(c, (float, np.floating)):
+        return _real_floating_to_fraction(c)
     if isinstance(c, np.integer):
         return Fraction(int(c))
     try:
@@ -296,9 +314,16 @@ def _yun_square_free(coeffs):
 
 
 def _mp_coeffs(mp, q):
-    return [mp.mpc(mp.mpf(c.re.numerator) / c.re.denominator,
-                   mp.mpf(c.im.numerator) / c.im.denominator) if isinstance(c, _GaussQ)
-            else mp.mpf(c.numerator) / c.denominator for c in q]
+    out = []
+    for c in q:
+        if isinstance(c, _GaussQ) or (hasattr(c, "re") and hasattr(c, "im") and not isinstance(c, (int, Fraction))):
+            re_f, im_f = Fraction(c.re), Fraction(c.im)
+            out.append(mp.mpc(mp.mpf(re_f.numerator) / re_f.denominator,
+                              mp.mpf(im_f.numerator) / im_f.denominator))
+        else:
+            cf = Fraction(c)
+            out.append(mp.mpf(cf.numerator) / cf.denominator)
+    return out
 
 
 def _horner2(cs, z):

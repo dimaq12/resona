@@ -24,9 +24,10 @@ What the cloud is good for, with the right epistemics:
 """
 from __future__ import annotations
 
-from .._core.errors import InvalidArgument, NonFiniteInput, OperatorAccessError
-
+import math
 import numpy as np
+
+from .._core.errors import InvalidArgument, NonFiniteInput, OperatorAccessError
 
 __all__ = ["NonHermitianSpectrum", "cloud"]
 
@@ -43,7 +44,7 @@ def _arnoldi_ritz(matvec, v0, k, full=False):
     the k×k projection, zero matvecs): ‖H_m‖_F, a ‖H_m‖₂ bound, the
     projected eigenvalue condition κ_j = ‖(Y⁻¹)_{j,:}‖·‖Y_{:,j}‖ (∞ when Y
     is singular) and the gap from θ_j to the nearest other Ritz value."""
-    from .._core._backend import _asarray, _astype, _dtype_of, _host, _norm, _zeros
+    from .._core._backend import _asarray, _astype, _dtype_of, _host, _norm, _safe_host_norm, _zeros
     N = v0.shape[0]                               # v0 on a device → the basis lives there
     q0 = v0 / _norm(v0)
     w0 = _asarray(matvec(q0))
@@ -79,29 +80,34 @@ def _arnoldi_ritz(matvec, v0, k, full=False):
     # EXACT conjugate pairs (equal modulus), the complex one only to rounding
     Hr = Hm.real if not np.any(Hm.imag) else Hm
     vals, Y = np.linalg.eig(Hr)
-    scale = max(float(np.linalg.norm(Hm)), 1e-300)
-    ycol = np.linalg.norm(Y, axis=0)
-    res = abs(H[m, m - 1]) * np.abs(Y[-1, :]) / np.maximum(ycol, 1e-300)
+    scale = max(_safe_host_norm(Hm), 1e-300)
+    ycol = np.array([_safe_host_norm(Y[:, j]) for j in range(m)], dtype=float)
+    h_rel = abs(H[m, m - 1]) / scale
+    rel_res = h_rel * (np.abs(Y[-1, :]) / np.maximum(ycol, 1e-300))
     if full:
         try:
             Yi = np.linalg.inv(Y)
-            Yi2 = Yi.real ** 2 + Yi.imag ** 2 if np.iscomplexobj(Yi) else Yi ** 2
+            yi_row = np.array([_safe_host_norm(Yi[j, :]) for j in range(m)], dtype=float)
             with np.errstate(over="ignore", invalid="ignore"):
-                kappa = np.sqrt(Yi2.sum(axis=1)) * ycol
+                kappa = yi_row * ycol
             kappa[~np.isfinite(kappa)] = np.inf
         except np.linalg.LinAlgError:
             kappa = np.full(m, np.inf)
         if m > 1:
-            x, y = vals.real, vals.imag
-            D = (x[:, None] - x[None, :]) ** 2 + (y[:, None] - y[None, :]) ** 2
-            np.fill_diagonal(D, np.inf)
-            gap = np.sqrt(D.min(axis=1))
+            gap = np.empty(m, dtype=float)
+            for j in range(m):
+                dists = [math.hypot(float(vals[j].real - vals[r].real),
+                                    float(vals[j].imag - vals[r].imag))
+                         for r in range(m) if r != j]
+                gap[j] = min(dists)
         else:
             gap = np.full(m, np.inf)
         A1 = np.abs(Hr)
-        nrm2 = float(np.sqrt(A1.sum(axis=0).max() * A1.sum(axis=1).max()))  # ≥ ‖H_m‖₂
-        return vals, res / scale, scale, nrm2, kappa, gap
-    return vals, res / scale
+        cmax = float(A1.sum(axis=0).max())
+        rmax = float(A1.sum(axis=1).max())
+        nrm2 = float(math.sqrt(cmax) * math.sqrt(rmax))  # ≥ ‖H_m‖₂, overflow-free
+        return vals, rel_res, scale, nrm2, kappa, gap
+    return vals, rel_res
 
 
 class NonHermitianSpectrum:
@@ -201,10 +207,17 @@ class NonHermitianSpectrum:
             return keep
         z = self.nodes
         fro, nrm = self._scales[:, 0], self._scales[:, 1]
+        s_max = float(np.max(np.maximum(fro, nrm))) if len(fro) else 0.0
+        if s_max > 0.0 and not (1e-140 < s_max < 1e140):
+            _, e2 = math.frexp(s_max)
+            x, y = np.ldexp(z.real, -e2), np.ldexp(z.imag, -e2)
+            fro = np.ldexp(fro, -e2)
+            nrm = np.ldexp(nrm, -e2)
+        else:
+            x, y = z.real, z.imag
         rho = self.residuals * fro                       # absolute residuals
         S = np.maximum(nrm[cand, None], nrm[None, :])
         rad2 = S * (0.01 * (rho[cand, None] + rho[None, :]) + np.finfo(float).eps * S)
-        x, y = z.real, z.imag
         close = (x[cand, None] - x[None, :]) ** 2 + (y[cand, None] - y[None, :]) ** 2 <= rad2
         probe = np.repeat(np.arange(len(sizes)), sizes)
         ok = np.ones(cand.size, bool)
@@ -247,9 +260,10 @@ class NonHermitianSpectrum:
             raise OperatorAccessError("this spectrum carries no Arnoldi residuals (build it with cloud())")
         if not tol >= 0:
             raise InvalidArgument(f"tol must be >= 0, got {tol!r}")
-        keep = self.residuals <= tol
+        keep = np.isfinite(self.residuals) & (self.residuals <= tol)
         if self._err is not None and self._scales is not None:
-            keep &= (self._err <= tol * self._scales[:, 0]) & (self._err <= 0.5 * self._gap)
+            keep &= (np.isfinite(self._err) & np.isfinite(self._scales[:, 0])
+                     & (self._err <= tol * self._scales[:, 0]) & (self._err <= 0.5 * self._gap))
         keep = self._probe_stable(keep)
         out = self._derive(keep)
         checks = ("residual",) + (("isolated_disk",) if self._err is not None else ()) + \
@@ -305,7 +319,8 @@ def cloud(matvec, N: int | None = None, k: int = 48, probes: int = 4,
         res.append(r)
         sizes.append(len(th))
         scales.append(np.tile((fro, nrm2), (len(th), 1)))
-        err.append(kappa * (r + len(th) * eps) * fro)          # m-step Arnoldi+QR backward error ~ m·eps
+        with np.errstate(over="ignore", invalid="ignore"):
+            err.append(kappa * ((r + len(th) * eps) * fro))          # m-step Arnoldi+QR backward error ~ m·eps
         gaps.append(gap)
         kappas.append(np.broadcast_to(kappa, np.shape(th)).astype(float))
     c = NonHermitianSpectrum(np.concatenate(nodes), matvec, N, probe_sizes=sizes,

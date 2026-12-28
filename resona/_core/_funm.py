@@ -11,6 +11,8 @@ Provides three paths for evaluating f(H_m) e_1 on the m x m Arnoldi projection H
 """
 from __future__ import annotations
 
+import cmath
+from decimal import Decimal as _Decimal, localcontext as _localcontext
 import math
 import numpy as np
 
@@ -21,25 +23,21 @@ _PADE13 = tuple(
     for k in range(14)
 )
 _THETA13 = 5.371920351148152
+_LN2_HI = float.fromhex("0x1.62e42fefa0000p-1")
+with _localcontext() as _ctx:
+    _ctx.prec = 64
+    _LN2_LO = float(_Decimal(2).ln() - _Decimal.from_float(_LN2_HI))
 
 
-def expm_pade13(A: np.ndarray) -> np.ndarray:
-    """Matrix exponential exp(A) by shifted [13/13] Pade scaling and squaring."""
-    A = np.asarray(A, dtype=complex)
-    n = A.shape[0]
-    if n == 0:
-        return A.copy()
-    if n == 1:
-        return np.exp(A)
-    mu = np.trace(A) / n
-    B = A.copy()
-    B.flat[::n + 1] -= mu
+def _pade13_unshifted(B: np.ndarray) -> np.ndarray:
+    """[13/13] Pade scaling-and-squaring on a pre-shifted small-spread matrix B."""
+    n = B.shape[0]
     norm1 = float(np.max(np.sum(np.abs(B), axis=0)))
     if not math.isfinite(norm1):
         raise NonFiniteInput("matrix exponential received non-finite projection")
     s = max(0, int(math.ceil(math.log2(norm1 / _THETA13)))) if norm1 > _THETA13 else 0
     if s:
-        B *= 2.0 ** (-s)
+        B = B * (2.0 ** (-s))
     I = np.eye(n, dtype=complex)
     B2 = B @ B
     B4 = B2 @ B2
@@ -52,10 +50,91 @@ def expm_pade13(A: np.ndarray) -> np.ndarray:
     R = np.linalg.solve(V - U, V + U)
     for _ in range(s):
         R = R @ R
-    scale = np.exp(mu)
-    if not np.isfinite(scale):
+    return R
+
+
+def expm_pade13_scaled(A: np.ndarray):
+    """Return ``(R_mant, k_exp2)`` such that ``exp(A) == R_mant * 2**k_exp2``.
+
+    Separates the global base-2 exponent so large positive eigenvalues (e.g. +720)
+    do not overflow before vector norm compensation, and uses Schur-Parlett block
+    Sylvester evaluation when ``||A - (tr(A)/n) I||_1 > 64`` so wide non-normal
+    spectra (e.g. ``[[0, 0], [1, -1600]]``) never overflow an intermediate squaring.
+    """
+    A = np.asarray(A, dtype=complex)
+    n = A.shape[0]
+    if n == 0:
+        return A.copy(), 0
+    if not np.all(np.isfinite(A)):
+        raise NonFiniteInput("matrix exponential received non-finite projection")
+    if n == 1:
+        z = complex(A[0, 0])
+        k_exp2 = int(math.floor(z.real / math.log(2.0)))
+        rem_re = (z.real - k_exp2 * _LN2_HI) - k_exp2 * _LN2_LO
+        return np.array([[cmath.exp(complex(rem_re, z.imag))]], dtype=complex), k_exp2
+
+    mu = complex(np.trace(A) / n)
+    B = A.copy()
+    B.flat[::n + 1] -= mu
+    norm1 = float(np.max(np.sum(np.abs(B), axis=0)))
+    if not math.isfinite(norm1):
+        raise NonFiniteInput("matrix exponential received non-finite projection")
+    if norm1 <= 64.0:
+        k_exp2 = int(math.floor(mu.real / math.log(2.0)))
+        rem_re = (mu.real - k_exp2 * _LN2_HI) - k_exp2 * _LN2_LO
+        R = _pade13_unshifted(B)
+        return cmath.exp(complex(rem_re, mu.imag)) * R, k_exp2
+
+    # Wide-spread / large-norm matrix: Schur + Cluster Ordering + Block Parlett-Sylvester
+    T, U_schur = complex_schur_hessenberg(A)
+    re_max = float(np.max(np.real(np.diag(T))))
+    k_exp2 = int(math.floor(re_max / math.log(2.0)))
+    T_sh = T.copy()
+    T_sh.flat[::n + 1] -= (k_exp2 * _LN2_HI + k_exp2 * _LN2_LO)
+    blocks = _cluster_and_order_schur(T_sh, U_schur, 2.0)
+    nb = len(blocks)
+    F = np.zeros((n, n), dtype=complex)
+    for a0, a1 in blocks:
+        q = a1 - a0
+        T_cc = T_sh[a0:a1, a0:a1]
+        if q == 1:
+            z = complex(T_cc[0, 0])
+            F[a0, a0] = cmath.exp(z) if z.real > -750.0 else 0.0j
+        else:
+            mu_c = complex(np.trace(T_cc) / q)
+            if mu_c.real < -750.0 - 2.0 * q:
+                F[a0:a1, a0:a1] = 0.0j
+            else:
+                B_c = T_cc.copy()
+                B_c.flat[::q + 1] -= mu_c
+                F[a0:a1, a0:a1] = cmath.exp(mu_c) * _pade13_unshifted(B_c)
+    for d in range(1, nb):
+        for bi in range(nb - d):
+            bj = bi + d
+            r0, r1 = blocks[bi]
+            c0, c1 = blocks[bj]
+            T_ij = T_sh[r0:r1, c0:c1]
+            rhs = F[r0:r1, r0:r1] @ T_ij - T_ij @ F[c0:c1, c0:c1]
+            for bk in range(bi + 1, bj):
+                k0, k1 = blocks[bk]
+                rhs += F[r0:r1, k0:k1] @ T_sh[k0:k1, c0:c1] - T_sh[r0:r1, k0:k1] @ F[k0:k1, c0:c1]
+            F[r0:r1, c0:c1] = _solve_sylvester_tri(T_sh[r0:r1, r0:r1], T_sh[c0:c1, c0:c1], rhs)
+    out = U_schur @ F @ U_schur.conj().T
+    if not np.all(np.isfinite(out)):
         raise NonFiniteInput("matrix exponential overflowed working precision")
-    return scale * R
+    return out, k_exp2
+
+
+def expm_pade13(A: np.ndarray) -> np.ndarray:
+    """Matrix exponential exp(A) by shifted [13/13] Pade / Schur-Parlett."""
+    R_mant, k_exp2 = expm_pade13_scaled(A)
+    if R_mant.size == 0 or k_exp2 == 0:
+        return R_mant
+    with np.errstate(over="ignore", under="ignore"):
+        out = np.ldexp(R_mant.real, k_exp2) + 1j * np.ldexp(R_mant.imag, k_exp2)
+    if not np.all(np.isfinite(out)):
+        raise NonFiniteInput("matrix exponential overflowed working precision")
+    return out
 
 
 def _givens(a: complex, b: complex):
@@ -380,23 +459,34 @@ def _solve_sylvester_tri(A: np.ndarray, B: np.ndarray, C: np.ndarray) -> np.ndar
     return X
 
 
-def funm_hessenberg_e1(Hm: np.ndarray, f, *, exp_scale: complex | float | None = None) -> np.ndarray:
+def funm_hessenberg_e1(Hm: np.ndarray, f, *, exp_scale: complex | float | None = None,
+                       return_exp2: bool = False):
     """Compute f(Hm) @ e_1 accurately even when Hm is non-normal or defective (Jordan blocks)."""
     Hm = np.asarray(Hm, dtype=complex)
     m = Hm.shape[0]
     if m == 0:
-        return np.zeros(0, dtype=complex)
+        z0 = np.zeros(0, dtype=complex)
+        return (z0, 0) if return_exp2 else z0
     if not np.all(np.isfinite(Hm)):
         raise NonFiniteInput("Arnoldi Hessenberg projection contains non-finite entries")
-    if exp_scale is not None:
-        return expm_pade13(complex(exp_scale) * Hm)[:, 0]
-    if f is np.exp or f is math.exp:
-        return expm_pade13(Hm)[:, 0]
+    if exp_scale is not None or f is np.exp or f is math.exp:
+        sc = complex(1.0 if exp_scale is None else exp_scale)
+        R_mant, k_exp2 = expm_pade13_scaled(sc * Hm)
+        col = R_mant[:, 0]
+        if return_exp2:
+            return col, k_exp2
+        if k_exp2 != 0:
+            with np.errstate(over="ignore", under="ignore"):
+                col = np.ldexp(col.real, k_exp2) + 1j * np.ldexp(col.imag, k_exp2)
+            if not np.all(np.isfinite(col)):
+                raise NonFiniteInput("matrix exponential overflowed working precision")
+        return col
     if m == 1:
         val = _eval_callable_array(f, np.array([Hm[0, 0]], dtype=complex))[0]
         if not np.isfinite(val):
             raise NonFiniteInput("f evaluated to non-finite value")
-        return np.array([val], dtype=complex)
+        out1 = np.array([val], dtype=complex)
+        return (out1, 0) if return_exp2 else out1
 
     # Fast path when eigenvectors of Hm are well-conditioned
     vals, W = np.linalg.eig(Hm)
@@ -408,7 +498,8 @@ def funm_hessenberg_e1(Hm: np.ndarray, f, *, exp_scale: complex | float | None =
         fv = _eval_callable_array(f, vals)
         if not np.all(np.isfinite(fv)):
             raise NonFiniteInput("f evaluated to non-finite values on Ritz eigenvalues")
-        return W @ (fv * c)
+        out_eig = W @ (fv * c)
+        return (out_eig, 0) if return_exp2 else out_eig
 
     # Defective / near-defective path: Complex Schur + Cluster Ordering + Block Parlett
     T, U = complex_schur_hessenberg(Hm)
@@ -420,4 +511,4 @@ def funm_hessenberg_e1(Hm: np.ndarray, f, *, exp_scale: complex | float | None =
     out = U @ (F @ U[0, :].conj())
     if not np.all(np.isfinite(out)):
         raise NonFiniteInput("f(Hm) produced non-finite values")
-    return out
+    return (out, 0) if return_exp2 else out

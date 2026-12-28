@@ -17,7 +17,7 @@ import math
 
 import numpy as np
 
-from .._core._backend import _host, _norm
+from .._core._backend import _host, _norm, _xp
 from .._core._richardson import richardson_tableau
 from .._core.errors import InvalidArgument, NonFiniteInput, ShapeError
 from ._records import SemigroupCertificate
@@ -46,11 +46,24 @@ def _accepts_two_args(f) -> bool:
     return True
 
 
+def _copy_state(u):
+    if isinstance(u, np.ndarray):
+        return u.copy()
+    if hasattr(u, "clone"):
+        return u.clone()
+    if hasattr(u, "copy"):
+        return u.copy()
+    xp = _xp(u)
+    if xp is not None:
+        return xp.mod.asarray(u, copy=True)
+    return np.array(u, copy=True)
+
+
 def _propagate(step, u0, t, n, n0, capture=()):
     """S(t/n)^n u0 and the largest ‖U_k‖/‖u0‖ (inf on a non-finite state),
     plus optional intermediate states at step indices in ``capture``."""
     dt = t / n
-    u = u0
+    u = _copy_state(u0)
     gmax = 1.0
     snaps = {} if capture else None
     cap_set = set(capture) if capture else None
@@ -61,7 +74,7 @@ def _propagate(step, u0, t, n, n0, capture=()):
             return (u, math.inf, ()) if capture else (u, math.inf)
         gmax = max(gmax, nu / n0)
         if cap_set is not None and k in cap_set:
-            snaps[k] = u
+            snaps[k] = _copy_state(u)
     if capture:
         return u, gmax, tuple(snaps[k] for k in capture if k in snaps)
     return u, gmax
@@ -99,7 +112,7 @@ def _residual_limit(step, generator, u, h, up):
     best = None                                               # (unc, r0, e)
     for e, j_pow in enumerate(range(up, -_LADDER_DEPTH - 1, -1)):
         eta = h * 2.0 ** j_pow
-        r = (step(u, eta) - u) / eta - Lu
+        r = (step(_copy_state(u), eta) - u) / eta - Lu
         a = float(_norm(r))
         an.append(a)
         if j_pow <= 0 and len(cs) < 3:
@@ -237,7 +250,10 @@ def semigroup_certificate(step, u0, t, n_steps, *, nominal_order=1, rtol=None, s
         U1, g1 = _propagate(step, u0, t, n, n0)
         U2, g2 = _propagate(step, u0, t, 2 * n, n0)
         if generator is not None:
-            U4, g4, mid_snaps = _propagate(step, u0, t, 4 * n, n0, capture=(n, 2 * n))
+            k_phi = max(1, min(4 * n - 1, int(round(4 * n * _GOLDEN_SPLIT))))
+            k_s2 = max(1, min(4 * n - 1, int(round(4 * n / math.sqrt(2.0)))))
+            cap_idx = tuple(dict.fromkeys(k for k in (1, k_phi, k_s2, n, 2 * n) if 1 <= k < 4 * n))
+            U4, g4, mid_snaps = _propagate(step, u0, t, 4 * n, n0, capture=cap_idx)
         else:
             U4, g4 = _propagate(step, u0, t, 4 * n, n0)
             mid_snaps = ()
@@ -268,13 +284,20 @@ def semigroup_certificate(step, u0, t, n_steps, *, nominal_order=1, rtol=None, s
         up_c = (4 * n).bit_length() - 1
         with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
             cons, cons0, cons_ok, gen = _consistency(step, generator, end_states, h_c, up_c)
-            if cons_ok and mid_snaps:
+            probe_snaps = list(mid_snaps)
+            if cons_ok:
+                # Also probe at an irrational micro-step from u0 so frequencies commensurate
+                # with every grid step k * h_c cannot return to span(u0) at all sampled states.
+                u_irr = step(_copy_state(u0), h_c * _GOLDEN_SPLIT)
+                if math.isfinite(float(_norm(u_irr))):
+                    probe_snaps.append(u_irr)
+            if cons_ok and probe_snaps:
                 eta_a, eta_b = 0.25 * h_c, 0.125 * h_c
-                for u_m in mid_snaps:
+                for u_m in probe_snaps:
                     Lu_m = generator(u_m)
                     nu_m, nL_m = float(_norm(u_m)), float(_norm(Lu_m))
-                    a_a = float(_norm((step(u_m, eta_a) - u_m) / eta_a - Lu_m))
-                    a_b = float(_norm((step(u_m, eta_b) - u_m) / eta_b - Lu_m))
+                    a_a = float(_norm((step(_copy_state(u_m), eta_a) - u_m) / eta_a - Lu_m))
+                    a_b = float(_norm((step(_copy_state(u_m), eta_b) - u_m) / eta_b - Lu_m))
                     lvl_b = _ROUNDOFF * _EPS * (nu_m / eta_b + nL_m)
                     # Fast 2-point interior screen: consistent order p >= 1 shrinks by <= 0.5 per halving;
                     # any stagnation/discrepancy triggers the full Neville extrapolation ladder on u_m.
@@ -302,8 +325,8 @@ def semigroup_certificate(step, u0, t, n_steps, *, nominal_order=1, rtol=None, s
         denom_phi = max(1.0 - (_GOLDEN_SPLIT ** (p + 1)) - ((1.0 - _GOLDEN_SPLIT) ** (p + 1)), 1e-6)
         st_end = U4 if math.isfinite(growth) else u0
         with np.errstate(over="ignore", invalid="ignore"):
-            w_full = step(st_end, h4)
-            w_split = step(step(st_end, h_a), h_b)
+            w_full = step(_copy_state(st_end), h4)
+            w_split = step(step(_copy_state(st_end), h_a), h_b)
             delta_phi = float(_norm(w_split - w_full))
         if not math.isfinite(delta_phi):
             verdict = "unstable"

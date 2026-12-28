@@ -38,7 +38,7 @@ from typing import Any, Optional, Tuple
 
 import numpy as np
 
-from ._backend import _as_operator, _complexified, _safe_host_norm, _xp
+from ._backend import _as_operator, _check_operator_dtype, _complexified, _safe_host_norm, _xp
 from .errors import (DemandViolated, DomainError, InvalidArgument, NonFiniteInput, NotHermitian,
                      PrecisionLoss, ShapeError)
 
@@ -73,26 +73,27 @@ def _decimal_pi(prec: int) -> Decimal:
     return pi_val
 
 
-def _exact_exp_center(s: complex, c: float, shift: complex) -> complex:
-    """Evaluate exp(s * c + shift) accurately to < 1 ULP even when |s * c| >> 1."""
-    if (abs(s.real) + abs(s.imag)) * abs(c) <= 16.0:
-        return complex(np.exp(s * c + shift))
+def _exact_exp_center_ldexp(s: complex, c: float, shift: complex) -> Tuple[complex, int]:
+    """Return ``(phase_mant, k_exp2)`` such that ``exp(s * c + shift) == phase_mant * 2**k_exp2``
+    to < 1 ULP without premature overflow or underflow of the scalar exponential factor."""
+    if (abs(s.real) + abs(s.imag)) * abs(c) + abs(shift.real) + abs(shift.imag) <= 16.0:
+        return complex(np.exp(s * c + shift)), 0
     re_q = Fraction(s.real) * Fraction(c) + Fraction(shift.real)
     im_q = Fraction(s.imag) * Fraction(c) + Fraction(shift.imag)
-    re_approx = float(re_q)
-    if re_approx > LOG_REALMAX:
-        raise PrecisionLoss("e^(s*c + shift) overflows working precision")
-    if re_approx < -746.0:
-        return 0.0 + 0.0j
+    re_approx = abs(float(re_q))
     im_abs = abs(float(im_q))
+    re_digits = int(math.ceil(math.log10(re_approx))) + 2 if re_approx >= 1.0 else 1
     mag_digits = int(math.ceil(math.log10(im_abs))) + 1 if im_abs >= 1.0 else 1
-    prec = max(64, mag_digits + 32)
+    prec = max(64, mag_digits + 32, re_digits + 32)
     with localcontext() as ctx:
         ctx.prec = prec
+        ln2_dec = Decimal(2).ln()
         re_dec = Decimal(re_q.numerator) / Decimal(re_q.denominator)
-        mag = float(re_dec.exp())
+        k_exp2 = int((re_dec / ln2_dec).to_integral_value(rounding=ROUND_HALF_EVEN))
+        rem_dec = re_dec - k_exp2 * ln2_dec
+        mag = float(rem_dec.exp())
         if im_q == 0:
-            return complex(mag, 0.0)
+            return complex(mag, 0.0), k_exp2
         pi_dec = _decimal_pi(prec)
         half_pi = pi_dec / 2
         im_dec = Decimal(im_q.numerator) / Decimal(im_q.denominator)
@@ -108,7 +109,41 @@ def _exact_exp_center(s: complex, c: float, shift: complex) -> complex:
         cs, sn = -ct, -st
     else:
         cs, sn = st, -ct
-    return complex(mag * cs, mag * sn)
+    return complex(mag * cs, mag * sn), k_exp2
+
+
+def _exact_exp_center(s: complex, c: float, shift: complex) -> complex:
+    """Evaluate exp(s * c + shift) accurately to < 1 ULP even when |s * c| >> 1."""
+    mant, k_exp2 = _exact_exp_center_ldexp(s, c, shift)
+    if k_exp2 == 0:
+        return mant
+    if k_exp2 > 1024:
+        raise PrecisionLoss("e^(s*c + shift) overflows working precision")
+    if k_exp2 < -1075:
+        return 0.0 + 0.0j
+    try:
+        return complex(math.ldexp(mant.real, k_exp2), math.ldexp(mant.imag, k_exp2))
+    except OverflowError as exc:
+        raise PrecisionLoss("e^(s*c + shift) overflows working precision") from exc
+
+
+def _ldexp_arr(x, exp2: int):
+    """Exact power-of-two scaling of a real/complex host or device array."""
+    if exp2 == 0:
+        return x
+    if _xp(x) is None:
+        arr = np.asarray(x)
+        with np.errstate(over="ignore", under="ignore"):
+            if np.iscomplexobj(arr):
+                return np.ldexp(arr.real, exp2) + 1j * np.ldexp(arr.imag, exp2)
+            return np.ldexp(arr, exp2)
+    rem = int(exp2)
+    out = x
+    while rem != 0:
+        step = max(-1000, min(1000, rem))
+        out = out * math.ldexp(1.0, step)
+        rem -= step
+    return out
 
 
 @dataclass(frozen=True)
@@ -311,7 +346,7 @@ def _eps_of(x):
 def _norm(x):
     xp = _xp(x)
     if xp is None:
-        return float(np.linalg.norm(x))
+        return _safe_host_norm(x)
     return xp.norm(x)
 
 
@@ -321,7 +356,7 @@ def _colnorms(x):
         return np.array([_norm(x)])
     xp = _xp(x)
     if xp is None:
-        return np.linalg.norm(x, axis=0)
+        return np.array([_safe_host_norm(x[:, j]) for j in range(x.shape[1])], dtype=float)
     return xp.colnorms(x)
 
 
@@ -329,6 +364,7 @@ def _dense_defect(A):
     """‖A − Aᴴ‖_F / ‖A‖_F of a dense numpy matrix, else None."""
     if not isinstance(A, np.ndarray) or A.ndim != 2 or A.shape[0] != A.shape[1]:
         return None
+    _check_operator_dtype(A)
     if not np.all(np.isfinite(A)):
         return math.nan
     nA = _safe_host_norm(A)
@@ -588,8 +624,6 @@ def chebyshev_propagate(A, s, v, *, spectral_interval=None, rtol=None, certify: 
         r = 0.5 * (b - a)
     lam_star = b if s.real >= 0 else a
     log_scale = s.real * lam_star
-    if log_scale > LOG_REALMAX - 1.0:
-        raise PrecisionLoss(f"e^(sλ*) overflows: Re(s)·λ* = {log_scale:.1f} > log(realmax)")
     w = s * r
     if kmax is None:
         K, g, shift, tail, km = chebyshev_terms(w, rtol)
@@ -601,6 +635,52 @@ def chebyshev_propagate(A, s, v, *, spectral_interval=None, rtol=None, certify: 
         gfull, shift = bessel_scaled(w, km)
         g = gfull[:K + 1]
         tail = float(2.0 * np.abs(gfull[K + 1:]).sum() + factorial_tail(abs(w), km))
+
+    phase_mant, k_exp2 = _exact_exp_center_ldexp(s, c, complex(shift))
+    # Separate v's base-2 exponent whenever the scalar exponential or v's scale is extreme,
+    # keeping normal O(1) calls zero-allocation and device calls free of extra syncs.
+    v_work = v
+    exp2_v = None
+    nv_cached = None
+    need_v_scale = (k_exp2 != 0)
+    if not need_v_scale and xv is None:
+        with np.errstate(over="ignore", under="ignore"):
+            v_amax = float(np.max(np.abs(v))) if v.size else 0.0
+        need_v_scale = (v_amax > 0.0 and not (1e-140 < v_amax < 1e140))
+    if need_v_scale:
+        nv_cached = _colnorms(v)
+        nz_mask = nv_cached > 0.0
+        if np.any(nz_mask):
+            log2_scale = log_scale / math.log(2.0)
+            for nv_j in nv_cached[nz_mask]:
+                _, ej = math.frexp(float(nv_j))
+                log2_denom = log2_scale + (ej + math.log2(math.ldexp(float(nv_j), -ej)))
+                if log2_denom > 1023.9:
+                    raise PrecisionLoss(
+                        f"e^(sλ*)·‖v‖ overflows float64: log2(scale) = {log2_denom:.1f} > 1024")
+                if log2_denom < -1021.0:
+                    raise PrecisionLoss(
+                        f"e^(sλ*)·‖v‖ underflows normal float64: log2(scale) = {log2_denom:.1f} < -1021")
+            if len(v.shape) == 1:
+                _, e0 = math.frexp(float(nv_cached[0]))
+                exp2_v = int(e0)
+                v_work = _ldexp_arr(v, -exp2_v)
+            elif xv is None:
+                exp2_cols = [math.frexp(float(nv_cached[j]))[1] if nz_mask[j] else 0
+                             for j in range(v.shape[1])]
+                exp2_v = exp2_cols
+                v_work = np.column_stack([_ldexp_arr(v[:, j], -exp2_cols[j])
+                                          for j in range(v.shape[1])])
+            else:
+                _, e0 = math.frexp(float(np.max(nv_cached[nz_mask])))
+                exp2_v = int(e0)
+                v_work = _ldexp_arr(v, -exp2_v)
+        else:
+            if log_scale > LOG_REALMAX - 1.0:
+                raise PrecisionLoss(f"e^(sλ*) overflows: Re(s)·λ* = {log_scale:.1f} > log(realmax)")
+            exp2_v = 0
+    elif log_scale > LOG_REALMAX - 1.0:
+        raise PrecisionLoss(f"e^(sλ*) overflows: Re(s)·λ* = {log_scale:.1f} > log(realmax)")
 
     # Diagonal Sterbenz pre-shift when A is an explicit matrix and |c| > 2*r:
     # for any Hermitian A with spectrum in [c - r, c + r], every diagonal entry A_ii
@@ -644,7 +724,7 @@ def chebyshev_propagate(A, s, v, *, spectral_interval=None, rtol=None, certify: 
 
     # Python scalars: a numpy scalar times a device tensor would pull it to the host
     coef = [complex(x) for x in g] if np.iscomplexobj(g) else [float(x) for x in g]
-    t0 = v
+    t0 = v_work
     y = coef[0] * t0
     t1 = None
     if K >= 1 or certify:
@@ -653,7 +733,7 @@ def chebyshev_propagate(A, s, v, *, spectral_interval=None, rtol=None, certify: 
         try:
             t1 = X(t0)
         except Exception:                      # a complex operator that refuses real v
-            t0 = _to_complex(v)
+            t0 = _to_complex(v_work)
             y = _to_complex(y)
             t1 = X(t0)
     if K >= 1:
@@ -663,19 +743,25 @@ def chebyshev_propagate(A, s, v, *, spectral_interval=None, rtol=None, certify: 
             y = y + (2.0 * coef[k]) * t2
             t0, t1 = t1, t2
     rec_mv = counter.n - setup_mv
-    phase = _exact_exp_center(s, c, complex(shift))
-    if phase.imag == 0.0 and s.imag == 0.0 and np.isrealobj(g):
-        y = float(phase.real) * y
+    if phase_mant.imag == 0.0 and s.imag == 0.0 and np.isrealobj(g):
+        y = float(phase_mant.real) * y
     else:
-        y = complex(phase) * y
+        y = complex(phase_mant) * y
+    if exp2_v is None:
+        if k_exp2 != 0:
+            y = _ldexp_arr(y, k_exp2)
+    elif isinstance(exp2_v, list):
+        y = np.column_stack([_ldexp_arr(y[:, j], k_exp2 + exp2_v[j]) for j in range(y.shape[1])])
+    else:
+        y = _ldexp_arr(y, k_exp2 + exp2_v)
     if xv is None:
         y = np.asarray(y)
         if not np.all(np.isfinite(y)):
             raise NonFiniteInput("operator produced non-finite values")
     interval_ok, ratio, final_norms = None, None, 0
     if certify:
-        last = t1                              # T_K(X)v, and X·v when K = 0
-        nv = _colnorms(v)
+        last = t1                              # T_K(X)v_work, and X·v_work when K = 0
+        nv = _colnorms(v_work)
         nl = _colnorms(last)
         final_norms = 2
         mask = nv > 0

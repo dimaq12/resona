@@ -56,9 +56,25 @@ def _is_torch(x):
     return _xp(x) is not None and hasattr(x, "clone") and not hasattr(x, "get")
 
 
+def _reshape(x, shape):
+    """Reshape x across numpy, torch, cupy and strict Array-API backends."""
+    if _xp(x) is None:
+        return x.reshape(shape)
+    return _ns(x).reshape(x, shape)
+
+
 def _mT(x):
     """Transpose of the last two axes."""
-    return _ns(x).swapaxes(x, -1, -2)
+    if _xp(x) is None:
+        return np.swapaxes(x, -1, -2)
+    mod = _ns(x)
+    linalg = getattr(mod, "linalg", None)
+    if linalg is not None and hasattr(linalg, "matrix_transpose"):
+        return linalg.matrix_transpose(x)
+    if hasattr(mod, "swapaxes"):
+        return mod.swapaxes(x, -1, -2)
+    axes = tuple(range(len(x.shape) - 2)) + (len(x.shape) - 1, len(x.shape) - 2)
+    return mod.permute_dims(x, axes)
 
 
 def _mH(x):
@@ -76,7 +92,7 @@ def _diag(x):
 
 def _cat_axis(parts, axis):
     m = _ns(parts[0])
-    cat = getattr(m, "concatenate", None) or m.cat
+    cat = getattr(m, "concatenate", None) or getattr(m, "cat", None) or m.concat
     return cat(parts, axis)
 
 
@@ -117,7 +133,10 @@ def _mask(b, like):
 
 
 def _all_finite(x):
-    return bool(_ns(x).isfinite(x).all())
+    if _xp(x) is None:
+        return bool(np.isfinite(x).all())
+    mod = _ns(x)
+    return bool(mod.all(mod.isfinite(x)))
 
 
 def _float_dtype(x):
@@ -456,8 +475,9 @@ def _gram_polar(X, w=None, V=None):
     mod = _ns(X)
     if w is None:
         w, V = mod.linalg.eigh(_mH(X) @ X)
-    inv = 1.0 / mod.sqrt(w)
-    return X @ ((V * _astype(inv, _dtype_of(V), copy=False)[:, None, :]) @ _mH(V))
+    inv = _astype(1.0 / mod.sqrt(w), _dtype_of(V), copy=False)
+    inv_exp = _reshape(inv, (inv.shape[0], 1, inv.shape[1]))
+    return X @ ((V * inv_exp) @ _mH(V))
 
 
 def _orth_correct(Q):
@@ -548,36 +568,57 @@ def polar(X, denoise: bool = False, rtol: float = 1e-12):
         return _mH(polar(_mH(X), denoise=denoise, rtol=rtol))
     mod = _ns(X)
     B = int(np.prod(shape[:-2], dtype=np.int64))
-    Xb = X.reshape((B, m_, n_))
+    Xb = _reshape(X, (B, m_, n_))
     # Q is scale invariant: normalize each slice by its largest entry so the
     # Gram matrix neither overflows nor underflows (zero slices left as is)
-    amax = mod.abs(Xb).reshape((B, -1))
-    amax = amax.amax(-1) if _is_torch(amax) else amax.max(axis=-1)
+    amax = _reshape(mod.abs(Xb), (B, m_ * n_))
+    amax = amax.amax(-1) if _is_torch(amax) else mod.max(amax, axis=-1)
     amax = mod.where(amax > 0, amax, mod.ones_like(amax))
-    Xb = Xb / amax[:, None, None]
+    Xb = Xb / _reshape(amax, (B, 1, 1))
     rdt = _real_dt(X)
     eps = float(np.finfo(rdt).eps)
 
     if not denoise:
         w, V = mod.linalg.eigh(_mH(Xb) @ Xb)          # ascending, (B, n)
-        wh = _host(w)
+        wh = np.asarray(_host(w))
         cut2 = max(eps ** 0.5, (float(rtol) * 1.01) ** 2)
         good = (float(rtol) < 1.0) & (wh[:, -1] > 0) & (wh[:, 0] > wh[:, -1] * cut2)   # κ ≤ ε^{−1/4} and s_min > rtol·s_max
         if good.all():
-            return _orth_correct(_gram_polar(Xb, w, V)).reshape(shape)
+            return _reshape(_orth_correct(_gram_polar(Xb, w, V)), shape)
+        if not good.any():
+            U_, s, Vh = _svd_orth(Xb)
+            sh = np.asarray(_host(s))
+            keep = ((sh > rtol * sh[:, :1]) & (sh > 0)).astype(rdt)
+            kd = _astype(_put(keep, s), _dtype_of(U_), copy=False)
+            Q = (U_ * _reshape(kd, (kd.shape[0], 1, kd.shape[1]))) @ Vh
+            return _reshape(Q, shape)
+        if _xp(Xb) is not None and not _is_torch(Xb) and not hasattr(Xb, "get"):
+            slices = []
+            for b_i in range(B):
+                xb_i = Xb[b_i:b_i + 1]
+                if good[b_i]:
+                    qb_i = _orth_correct(_gram_polar(xb_i, w[b_i:b_i + 1], V[b_i:b_i + 1]))
+                else:
+                    U_i, s_i, Vh_i = _svd_orth(xb_i)
+                    sh_i = np.asarray(_host(s_i))
+                    keep_i = ((sh_i > rtol * sh_i[:, :1]) & (sh_i > 0)).astype(rdt)
+                    kd_i = _astype(_put(keep_i, s_i), _dtype_of(U_i), copy=False)
+                    qb_i = (U_i * _reshape(kd_i, (1, 1, kd_i.shape[1]))) @ Vh_i
+                slices.append(qb_i[0, ...])
+            return _reshape(mod.stack(slices, axis=0), shape)
         Q = _zeros_like((B, m_, n_), Xb)
-        if good.any():
-            gi = _index(np.flatnonzero(good), Xb)
-            Q[gi] = _orth_correct(_gram_polar(Xb[gi], w[gi], V[gi]))
+        gi = _index(np.flatnonzero(good), Xb)
+        Q[gi] = _orth_correct(_gram_polar(Xb[gi], w[gi], V[gi]))
         bi = _index(np.flatnonzero(~good), Xb)
         U_, s, Vh = _svd_orth(Xb[bi])
-        sh = _host(s)
+        sh = np.asarray(_host(s))
         keep = ((sh > rtol * sh[:, :1]) & (sh > 0)).astype(rdt)
-        Q[bi] = (U_ * _astype(_put(keep, s), _dtype_of(U_), copy=False)[:, None, :]) @ Vh
-        return Q.reshape(shape)
+        kd = _astype(_put(keep, s), _dtype_of(U_), copy=False)
+        Q[bi] = (U_ * _reshape(kd, (kd.shape[0], 1, kd.shape[1]))) @ Vh
+        return _reshape(Q, shape)
 
     U_, s, Vh = _svd_orth(Xb)
-    wk = _gd_weights(_host(s).astype(np.float64), m_, n_, rtol).astype(rdt)
-    wk = _put(wk, s)
-    Q = (U_ * _astype(wk, _dtype_of(U_), copy=False)[:, None, :]) @ Vh
-    return Q.reshape(shape)
+    wk = _gd_weights(np.asarray(_host(s), dtype=np.float64), m_, n_, rtol).astype(rdt)
+    wk = _astype(_put(wk, s), _dtype_of(U_), copy=False)
+    Q = (U_ * _reshape(wk, (wk.shape[0], 1, wk.shape[1]))) @ Vh
+    return _reshape(Q, shape)

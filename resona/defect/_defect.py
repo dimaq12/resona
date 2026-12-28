@@ -108,10 +108,12 @@ def _adjoint(A, N, rmatvec, seed=0):
     nAu, nAv = _safe_host_norm(Au), _safe_host_norm(Av)
     scale_a = max(nAu, nAv)
     if scale_a > 0.0 and (scale_a < 1e-100 or scale_a > 1e100):
-        sc_a = float(2.0 ** np.frexp(scale_a)[1])
-        lhs = np.vdot(np.asarray(Au).ravel() / sc_a, np.asarray(vh).ravel())
-        rhs = np.vdot(np.asarray(uh).ravel(), np.asarray(Av).ravel() / sc_a)
-        bound_scale = (nAu / sc_a) * nv + nu * (nAv / sc_a)
+        import math
+        e_a = max(-1022, min(1022, math.frexp(scale_a)[1]))
+        inv_sc_a = math.ldexp(1.0, -e_a)
+        lhs = np.vdot(np.asarray(Au).ravel() * inv_sc_a, np.asarray(vh).ravel())
+        rhs = np.vdot(np.asarray(uh).ravel(), np.asarray(Av).ravel() * inv_sc_a)
+        bound_scale = (nAu * inv_sc_a) * nv + nu * (nAv * inv_sc_a)
     else:
         lhs = np.vdot(np.asarray(Au).ravel(), np.asarray(vh).ravel())
         rhs = np.vdot(np.asarray(uh).ravel(), np.asarray(Av).ravel())
@@ -140,9 +142,73 @@ def _output_dim(A, N):
     return int(np.asarray(A(np.zeros(N))).shape[0])
 
 
+def _polish_smin_host(B_mv, BH_mv, vec_real, d: int, fallback_lam: float) -> float:
+    """Direct unsquared singular value ‖B v‖₂ / ‖v‖₂ from a realified Ritz vector,
+    polished by normalized projected CGLS on min_{δ ⊥ v} ‖B(v + δ)‖₂ so small singular
+    values below √ε_mach ‖B‖ are never lost in the squared operator BᴴB."""
+    import math
+    from .._core._backend import _safe_host_norm
+    vh = np.asarray(vec_real, dtype=float).ravel()
+    v = vh[:d] + 1j * vh[d:]
+    nv = _safe_host_norm(v)
+    if not (nv > 0.0 and math.isfinite(nv)):
+        return float(np.sqrt(max(float(fallback_lam), 0.0)))
+    v = v / nv
+    bv = np.asarray(B_mv(v), dtype=complex).ravel()
+    best_sig = _safe_host_norm(bv)
+    if not math.isfinite(best_sig) or best_sig == 0.0:
+        return best_sig
+    if best_sig <= 0.1:
+        rho0 = best_sig
+        r_hat = -(bv / rho0)
+        s_hat = np.asarray(BH_mv(r_hat), dtype=complex).ravel()
+        s_hat = s_hat - np.vdot(v, s_hat) * v
+        p_hat = s_hat.copy()
+        gamma_s = _safe_host_norm(s_hat)
+        d_hat = np.zeros(d, dtype=complex)
+        best_v = v
+        for _ in range(min(2 * d, 16)):
+            if not (gamma_s > 0.0 and math.isfinite(gamma_s)):
+                break
+            q_hat = np.asarray(B_mv(p_hat), dtype=complex).ravel()
+            nq = _safe_host_norm(q_hat)
+            if not (nq > 1e-140 * gamma_s and nq > 0.0 and math.isfinite(nq)):
+                break
+            ratio_gn = gamma_s / nq
+            alpha = ratio_gn * ratio_gn
+            if not math.isfinite(alpha):
+                break
+            d_hat = d_hat + alpha * p_hat
+            r_hat = r_hat - alpha * q_hat
+            cand_v = v + rho0 * d_hat
+            ncand = _safe_host_norm(cand_v)
+            if ncand > 0.0 and math.isfinite(ncand):
+                cand_est = (rho0 * _safe_host_norm(r_hat)) / ncand
+                if cand_est < best_sig:
+                    best_v = cand_v / ncand
+            s_next = np.asarray(BH_mv(r_hat), dtype=complex).ravel()
+            s_next = s_next - np.vdot(v, s_next) * v
+            gamma_next_s = _safe_host_norm(s_next)
+            if not (gamma_next_s > 0.0 and math.isfinite(gamma_next_s)):
+                break
+            beta_ratio = gamma_next_s / gamma_s
+            beta_cgls = beta_ratio * beta_ratio
+            if not math.isfinite(beta_cgls):
+                break
+            p_hat = s_next + beta_cgls * p_hat
+            p_hat = p_hat - np.vdot(v, p_hat) * v
+            gamma_s = gamma_next_s
+        if best_v is not v:
+            sig_exact = _safe_host_norm(np.asarray(B_mv(best_v), dtype=complex).ravel())
+            if math.isfinite(sig_exact) and sig_exact < best_sig:
+                best_sig = sig_exact
+    return float(best_sig)
+
+
 def _rect_sigma_min(A, z, n, m, rmatvec, k, seed):
     """σ_min(A − z·I_{m×n}) of a host matrix-free A: Cⁿ → Cᵐ, m ≠ n, through the
     smaller Gram operator (BᴴB on Cⁿ for m > n, BBᴴ on Cᵐ for m < n), realified."""
+    import math
     from .._core._krylov import _eigsh_random_start
     rmv = rmatvec
     if rmv is None:
@@ -174,9 +240,9 @@ def _rect_sigma_min(A, z, n, m, rmatvec, k, seed):
     if s0 == 0.0 and float(np.max(np.abs(v0))) > 0.0:
         return 0.0
     if s0 > 0.0 and (s0 < 1e-100 or s0 > 1e100):
-        import math
-        sc = math.ldexp(1.0, math.frexp(s0)[1])
-        inv_sc = 1.0 / sc
+        e_s = max(-1022, min(1022, math.frexp(s0)[1]))
+        sc = math.ldexp(1.0, e_s)
+        inv_sc = math.ldexp(1.0, -e_s)
     else:
         sc = 1.0
         inv_sc = 1.0
@@ -188,8 +254,8 @@ def _rect_sigma_min(A, z, n, m, rmatvec, k, seed):
         y2 = second(y1) * inv_sc
         return np.concatenate([y2.real, y2.imag])
 
-    lam, _ = _eigsh_random_start(op, 2 * d, "SA", v0, tol=1e-12, ncv=min(max(k, 36), 2 * d), maxiter=60)
-    return sc * float(np.sqrt(max(float(lam[0]), 0.0)))
+    lam, vec = _eigsh_random_start(op, 2 * d, "SA", v0, tol=1e-12, ncv=min(max(k, 36), 2 * d), maxiter=60)
+    return sc * _polish_smin_host(lambda w: first(w) * inv_sc, lambda u: second(u) * inv_sc, vec[:, 0], d, float(lam[0]))
 
 
 def sigma_min(A, z, N: int | None = None, rmatvec: Callable | None = None,
@@ -223,8 +289,10 @@ def sigma_min(A, z, N: int | None = None, rmatvec: Callable | None = None,
         mmax = float(np.max(np.abs(mh))) if mh.size else 0.0
         if mmax > 0.0 and (mmax < 1e-100 or mmax > 1e100):
             import math
-            sc = math.ldexp(1.0, math.frexp(mmax)[1])
-            return sc * float(_svdvals(M / sc)[-1])
+            e_m = max(-1022, min(1022, math.frexp(mmax)[1]))
+            sc = math.ldexp(1.0, e_m)
+            inv_sc = math.ldexp(1.0, -e_m)
+            return sc * float(_svdvals(M * inv_sc)[-1])
         return float(_svdvals(M)[-1])
     if N is None:
         raise OperatorAccessError("sigma_min(matvec, ...) needs N")
@@ -257,17 +325,30 @@ def sigma_min(A, z, N: int | None = None, rmatvec: Callable | None = None,
         return 0.0
     if s0 > 0.0 and (s0 < 1e-100 or s0 > 1e100):
         import math
-        sc = math.ldexp(1.0, math.frexp(s0)[1])
-        inv_sc = 1.0 / sc
+        e_s = max(-1022, min(1022, math.frexp(s0)[1]))
+        sc = math.ldexp(1.0, e_s)
+        inv_sc = math.ldexp(1.0, -e_s)
         B_op = lambda w: (A(w) - zc * w) * inv_sc
         BH_op = lambda u: (rmatvec(u) - zc.conjugate() * u) * inv_sc
         AHA = _realified_AHA(B_op, BH_op, N, 0.0)
     else:
         sc = 1.0
+        inv_sc = 1.0
         AHA = _realified_AHA(A, rmatvec, N, z)          # one complex A and one A* call per step (C-linear)
     # v0 is a fresh Gaussian draw: no multiplicity completion is needed for the value
     lam, vec = _eigsh_random_start(AHA, 2 * N, "SA", v0 if xp is None else _put(v0, xp.mod.real(ref)),
                                    tol=1e-12, ncv=min(max(int(k), 36), 2 * N), maxiter=60)   # warns if not converged
+    if xp is None:
+        B_h = lambda w: (np.asarray(A(w), dtype=complex) - zc * w) * inv_sc
+        BH_h = lambda u: (np.asarray(rmatvec(u), dtype=complex) - zc.conjugate() * u) * inv_sc
+        return sc * _polish_smin_host(B_h, BH_h, vec[:, 0], N, float(lam[0]))
+    from .._core._backend import _safe_host_norm
+    v_dev = vec[:N, 0] + 1j * vec[N:, 0]
+    nv_d = _safe_host_norm(_host(v_dev))
+    if nv_d > 0.0 and np.isfinite(nv_d):
+        mv_dev = _complexified(A, xp)
+        bv_dev = (mv_dev(v_dev) - zc * v_dev) * inv_sc
+        return sc * float(_safe_host_norm(_host(bv_dev)) / nv_d)
     return sc * float(np.sqrt(max(float(lam[0]), 0.0)))
 
 
@@ -524,7 +605,9 @@ def _box_unit(A, N, z0, eps) -> float:
         size = float(np.linalg.norm(np.asarray(_host(A(v if xp is None else _put(v, xp.mod.real(ref)))))))
     for cand in (size, abs(complex(z0)), float(eps)):
         if np.isfinite(cand) and cand > 0.0:
-            return float(2.0 ** np.round(np.log2(cand)))
+            import math
+            e_b = max(-1022, min(1022, int(np.round(np.log2(cand)))))
+            return math.ldexp(1.0, e_b)
     return 1.0
 
 
@@ -574,11 +657,12 @@ def pseudospectrum_radius(A, eps: float, z0: complex = 0.0, N: int | None = None
         if M_raw.ndim == 2 and M_raw.shape[0] == M_raw.shape[1] and 0 < M_raw.shape[0] <= 256:
             n_m = int(M_raw.shape[0])
             # Scale by a power of two so extreme scales (1e+-200) never overflow/underflow eigvals
+            import math
             s_unit = _box_unit(M_raw, n_m, z0, eps_f)
             _, e2 = np.frexp(s_unit)
-            e2 = int(e2)
-            sc_inv = 2.0 ** (-e2)
-            sc_fwd = 2.0 ** e2
+            e2 = max(-1022, min(1022, int(e2)))
+            sc_inv = math.ldexp(1.0, -e2)
+            sc_fwd = math.ldexp(1.0, e2)
             eps_s = eps_f * sc_inv
             z0_s = complex(z0) * sc_inv
             rmax_s = (float(r_max) * sc_inv) if r_max is not None else None

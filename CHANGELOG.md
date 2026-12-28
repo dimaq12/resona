@@ -3,6 +3,42 @@
 All notable changes to resona.  The discipline throughout: every number below
 is printed by a test or a gallery stand, not asserted by hand.
 
+## [6.0.5] - 2026-12-28
+Operator-theoretic mathematical upgrades and sixty-eight numerical, certification,
+scale-invariance, and Array-API portability fixes closing all 88 parameterized
+checks from the Round-4 external audit of 6.0.4 (`2f924d2`) across both pure
+NumPy and compiled C99 backends, plus exact algebraic and holomorphic
+Schur-Riesz exceptional-point locators, locked by
+`tests/test_v605_external_audit_round4.py` and
+`tests/test_v605_exceptional_points_exact_and_schur.py` with zero CPU or memory
+regression.
+
+### Added
+- **Exact algebraic exceptional-point atlas and holomorphic Schur-Riesz polisher (`resona.dynamics`).**
+  - `dynamics.exceptional_points_exact(A0, A1)` builds the exact bivariate characteristic polynomial `P(lambda, mu) = det(lambda * I - (A0 + mu * A1))` via denominator-cleared Faddeev-LeVerrier interpolation, extracts its Sylvester discriminant `Delta(mu) = Res_lambda(P, dP/dlambda)` and Yun square-free decomposition, and classifies every rational, quadratic-radical `Q(sqrt(d))`, and higher-degree quotient-field `Q[mu]/(h(mu))` collision (`EP_q`, `DP_q`, `mixed_EP`) with zero bit loss via exact Weyr/Jordan nullity sequences and Arnold jet transversality (`dP/dmu != 0`), returning an `ExactEPAtlasResult`.
+  - `dynamics.exceptional_point(..., refine=True)` upgrades refinement under the hood to damped Newton/Gauss-Newton over single-valued holomorphic Riesz-Schur trace invariants `tau_2, ..., tau_q` in an orthonormal reordered complex Schur subspace (`kappa_2(U_q) == 1.0`, zero external dependencies), converging past the `eps_mach^{1/q}` Puiseux eigenvalue barrier to `1e-14` (`1e-12` on embedded `EP_3`), supporting multi-parameter `k0` and `order >= 2`, distinguishing defective Jordan blocks from semisimple crossings (`DP`), and delegating `engine="exact"` to `exceptional_points_exact`.
+- **Jaynes maximum-entropy spectral closure (`resona.rmt`).**
+  - `rmt.beta_levels(..., family="maxent")` computes true Jaynes algebraic-moment maximum-entropy quantiles `p(x) = exp(lambda_0 + lambda_1 x + lambda_2 x^2)` on `[E_0, E_max]` via convex Newton-Legendre solve alongside the default Pearson Type-I (`family="beta"`) closure and exact Markov-Krein Bernoulli boundary quantiles.
+
+### Fixed
+- **Operator functions, fractional powers, Chebyshev enclosures, and Laplace resolvents (`resona.operator`, `resona._core`).**
+  - `fractional_power` eliminates `sin(pi * beta)` cancellation near `beta -> 1^-` via `sin(pi * (1 - beta))` and closed-form sinc-lattice geometric tails (`< 2e-14` up to `nextafter(1.0, 0.0)`).
+  - Base-2 exponent separation (`(mantissa, 2^k)` via Cody-Waite `ln(2)` and `ldexp`) in `chebyshev_propagate`, `apply(..., exp)`, and `_funm.expm_pade13_scaled` preserves sub-`10^{-240}` and super-`10^{290}` products without premature underflow or overflow, and switches wide-spread non-normal matrices (`[[0, 0], [1, -1600]]`) to `max(Re(diag(T)))`-shifted Schur-Parlett block Sylvester evaluation.
+  - `z_resolvent` dynamically rescales growing semigroup states `(u, 2^{u_exp2})` (`0.76x` faster than 6.0.4) and tests cubic Lagrange consistency at three algebraically independent irrationals to reject dyadic and Fibonacci phase aliasing.
+  - `quadform(..., certified=True)` enforces Hermiticity on explicit matrices in `20 KB` chunked workspaces and rounds rescaled `nv^2` brackets strictly outward via `math.nextafter`; `apply` validates operator/vector shapes before zero-vector shortcuts and tightens Lanczos breakdown to `4 * eps` with conditional DGKS reorthogonalisation; `from_measure`, `from_eigenbasis`, `NonHermitianSpectrum.certify`, and `Spectrum` preserve integer/complex precision and reject non-numeric or complex-weight inputs.
+- **Operator-valued Brown free convolution, caustics, and R-transform (`resona.free`, `resona._core._accel`).**
+  - `free.brown_boxplus` implements true Belinschi-Sniady-Speicher `M_2(C)`-amalgamated Feinberg-Zee subordination in `H_+(M_2(C))` with two-moment subtracted `O(u^{-5})` Gauss-Legendre `eta`-quadrature and full scale covariance, preserving off-diagonal complex operator phases (`4.0e-5` error on `I_2 + I_2` and `9.4e-10` on `diag(-1, 1) + diag(-1, 1)`).
+  - Overflow-free pre-scaled complex division in C99 `hessenberg_logabsdet`, per-query outlier rescaling in `log_potential`, positive cell-area orientation and singular-vertex Laplacian regularisation in `brown_measure`, gap-normalised `ldexp` scaling in `caustic_time`, cancellation-free shifted `delta = lambda_max - R(w)` Newton inversion in `r_transform` accurate down to `w = 1e-300`, and alternating-word validation plus accurate Haar-invariance hypotheses in `freeness_defect`.
+- **Quasidifferential stationarity, exact complex/longdouble roots, and Krylov solvers (`resona.solve`, `resona._core`).**
+  - `quasidiff.dr_inclusion` scales inclusion tolerances directionally along each candidate witness and forbids `stationary=True` whenever `rate < 0`; `nonsmooth_ravine` (`0.94x` faster) and `shift_invert_eigs` use underflow-safe norms down to `1e-200`.
+  - `polynomial_roots_exact` extracts exact `as_integer_ratio()` from `np.longdouble`, unifies `_GaussQ` rational arithmetic for complex polynomials (`x^2 + i`) with a pure-stdlib `Decimal` Aberth-Ehrlich fallback when `mpmath` is absent, isolates deflated `x = 0` factors (`x^3 + x`), uses local subnormal ULP radii in `RootsResult.certifies`, and applies zero float64 ULP slack to exact `int`/`Fraction` root claims.
+  - `spectral_complexity` normalises scales invariantly, honours probed operator dimension `N`, accounts for two-step symmetric indefinite MINRES (`[-1, 1]`) and Kantorovich Euclidean CG residual bounds, and `block_cg` runs `1.8x` faster with `-19.6 KB` lower peak heap.
+- **RMT Beta quantiles, matrix-free `sigma_min`, dynamics immutability, Array-API strictness, and lazy imports (`resona.rmt`, `resona.defect`, `resona.algebra`, `resona.dynamics`, `resona`).**
+  - Both C99 `_accel.beta_ppf` and NumPy `_beta_ppf_np` eliminate `lgamma` cancellation and `O(sqrt(a+b))` continued-fraction stalls via Stirling-Binet-Temme `log1p` deviance and multi-panel Gauss-Legendre integration around the mode (`0.0` C99/NumPy difference at `a = b = 1.25e9`), with median-split reflection preserving skewed tail quantiles down to `1e-300`.
+  - `defect.smallest_singular_value` polishes Ritz singular vectors via projected matrix-free CGLS and evaluates direct unsquared `||(A - z I) v||_2 / ||v||_2` (`< 1 ULP` at `1e-10`); `spectral_mismatch` handles `1e200` weights, `1e308` means, cross-measure CDF collisions, and exact integers above `2^{53}`; `semigroup_certificate` and `duhamel_grad` copy states defensively against in-place `u *= ...` steppers and sample non-dyadic/irrational generator phases.
+  - Clamped `frexp`/`ldexp` scaling avoids `2^{1024}` overflow at `1e308` across `polar`, `streaming_svd`, `smallest_singular_value`, and `birkhoff_probe`; `rmt._precision` excludes zero diagonals before `eta = 1e-200` division; `procrustes` scales `float32` safely; `design_perturbation` preserves 2-D target columns; `birkhoff_probe` enforces resolution ceilings (`"undetermined"`); `koopman` promotes `float16` cleanly.
+  - Full `array-api-strict` compliance across `fractional_power`, `gmres`, `minres`, `block_cg`, `polar` (with on-device Freivalds probe matmuls avoiding 2-D host copies), and `clean_covariance`, namespace-keyed `_realified_AHA` caching under simultaneous `PyTorch + CuPy` sessions, PEP 562 lazy subsystem imports in `resona.__init__`, and strict `gallery-smoke` verification in `.github/workflows/test.yml`.
+
 ## [6.0.4] - 2026-12-28
 Sixty mathematical, certification, scale-invariance, and domain-validation fixes
 closing all 70 parameterized counterexamples from the Round-3 external numerical

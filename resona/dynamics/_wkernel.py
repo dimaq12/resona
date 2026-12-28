@@ -207,14 +207,23 @@ def design(W, target_shift, reg: float = 0.0, rcond: float | None = None) -> np.
     if not (np.isfinite(reg) and reg >= 0.0):
         raise InvalidArgument(f"reg (Tikhonov weight) must be non-negative; got {reg}")
     W = np.asarray(W, float); y = np.asarray(target_shift, float)
+    if W.ndim != 2:
+        raise ShapeError(f"W must be a 2-D matrix, got shape {W.shape}")
+    if y.ndim not in (1, 2) or y.shape[0] != W.shape[0]:
+        raise ShapeError(f"target_shift must have shape ({W.shape[0]},) or ({W.shape[0]}, k), got {y.shape}")
     if reg <= 0:
         return np.linalg.lstsq(W, y, rcond=rcond)[0]
     U, s, Vt = np.linalg.svd(W, full_matrices=False)
     if s.size == 0 or s[0] == 0.0:
-        return np.zeros(W.shape[1], dtype=float)
+        out_shape = (W.shape[1],) if y.ndim == 1 else (W.shape[1], y.shape[1])
+        return np.zeros(out_shape, dtype=float)
     s0 = float(s[0])
     sn = s / s0
-    return Vt.T @ (((sn / (sn ** 2 + reg)) / s0) * (U.T @ y))
+    filt = (sn / (sn ** 2 + reg)) / s0
+    uty = U.T @ y
+    if y.ndim == 2:
+        return Vt.T @ (filt[:, None] * uty)
+    return Vt.T @ (filt * uty)
 
 
 def track(A0, perturbations: Sequence, path, steps: int = 1,

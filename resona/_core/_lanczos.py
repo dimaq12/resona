@@ -32,11 +32,12 @@ def _eigh_tridiag(al, be, vectors: bool = True):
 # homogeneous under A → cA (an absolute cut stops 1e-13·A after one step).
 # s_max = 0 (A q = 0) leaves only the exact breakdown β = 0.
 _BREAKDOWN = 1e-12
+_APPLY_BREAKDOWN = 4.0 * float(np.finfo(float).eps)
 
 
-def _breakdown(b, smax):
+def _breakdown(b, smax, tol: float = _BREAKDOWN):
     """True where β is an invariant-subspace breakdown at operator scale smax."""
-    return b <= _BREAKDOWN * smax
+    return b <= tol * smax
 
 
 def _finite_tridiags(tridiags):
@@ -46,7 +47,8 @@ def _finite_tridiags(tridiags):
     return tridiags
 
 
-def _lanczos_block(matvec, V0, k, basis=False, reorth=True, *, return_residual: bool = False):
+def _lanczos_block(matvec, V0, k, basis=False, reorth=True, *, return_residual: bool = False,
+                   breakdown_tol: float = _BREAKDOWN):
     """`probes` independent Lanczos recurrences advanced together — one BLOCK
     matvec per step (BLAS-3) instead of `probes` single matvecs.  Identical math
     per probe (same probe vectors, full reorthogonalization); returns the list
@@ -86,7 +88,7 @@ def _lanczos_block(matvec, V0, k, basis=False, reorth=True, *, return_residual: 
                 nb = np.linalg.norm(W, axis=0)
                 if np.all((~active) | ((nb > 1e-145) & (nb < 1e145))):
                     smax = np.maximum(smax, np.abs(a_j) + nb)
-                    tiny = _breakdown(nb, smax)
+                    tiny = _breakdown(nb, smax, breakdown_tol)
                     newly_done = active & tiny
                     if return_residual and np.any(newly_done):
                         bd_out[newly_done] = True
@@ -103,7 +105,7 @@ def _lanczos_block(matvec, V0, k, basis=False, reorth=True, *, return_residual: 
                         if active[i]:
                             Qn[:, i], nb[i] = _unit_and_norm(W[:, i])
                     smax = np.maximum(smax, np.abs(a_j) + nb)
-                    tiny = _breakdown(nb, smax)
+                    tiny = _breakdown(nb, smax, breakdown_tol)
                     newly_done = active & tiny
                     if return_residual and np.any(newly_done):
                         bd_out[newly_done] = True
@@ -122,7 +124,7 @@ def _lanczos_block(matvec, V0, k, basis=False, reorth=True, *, return_residual: 
                         nb_i = _safe_host_norm(W[:, i])
                         smax_i = max(smax[i], abs(a_j[i]) + nb_i)
                         bs_out[i] = nb_i
-                        if _breakdown(nb_i, smax_i):
+                        if _breakdown(nb_i, smax_i, breakdown_tol):
                             bd_out[i] = True
     if basis:
         return [(al[i, :m[i]], be[i, :m[i] - 1], V[i, :m[i]].T) for i in range(p)]
@@ -165,7 +167,8 @@ def _gauss_rules(tridiags):
     return out
 
 
-def _lanczos_core(matvec, q, k, cplx, *, return_residual: bool = False):
+def _lanczos_core(matvec, q, k, cplx, *, return_residual: bool = False,
+                  breakdown_tol: float = _BREAKDOWN):
     """THE Lanczos loop (full reorthogonalization), consolidated in 2.0 —
     one implementation behind `_lanczos`, `_lanczos_herm` AND `apply`'s
     Hermitian branches (formerly three inline copies; the gallery ratchet
@@ -180,7 +183,8 @@ def _lanczos_core(matvec, q, k, cplx, *, return_residual: bool = False):
     V[:, 0] = q
     qprev = np.zeros(N, complex if cplx else float); b = 0.0; m = k; smax = 0.0
     broke_down = False
-    with np.errstate(over="ignore"):
+    dgks = breakdown_tol < _BREAKDOWN
+    with np.errstate(over="ignore", under="ignore"):
         for j in range(k):
             if cplx:
                 w = np.asarray(matvec(q), complex) - b * qprev
@@ -189,12 +193,21 @@ def _lanczos_core(matvec, q, k, cplx, *, return_residual: bool = False):
                 w = matvec(q) - b * qprev
                 al[j] = float(q @ w)
             w = w - al[j] * q
-            w -= V[:, :j + 1] @ ((V[:, :j + 1].conj().T if cplx else V[:, :j + 1].T) @ w)
-            b = float(np.linalg.norm(w))
-            if not (1e-145 < b < 1e145):
-                b = _safe_host_norm(w)
+            if dgks:
+                s0 = float(np.vdot(w, w).real) if cplx else float(w.dot(w))
+                nb0 = math.sqrt(s0) if 1e-290 < s0 < 1e290 else _safe_host_norm(w)
+            else:
+                nb0 = 0.0
+            Vj = V[:, :j + 1]
+            w -= Vj @ ((Vj.conj().T if cplx else Vj.T) @ w)
+            sb = float(np.vdot(w, w).real) if cplx else float(w.dot(w))
+            b = math.sqrt(sb) if 1e-290 < sb < 1e290 else _safe_host_norm(w)
+            if dgks and b <= 0.5 * nb0 and b > 0.0:
+                w -= Vj @ ((Vj.conj().T if cplx else Vj.T) @ w)
+                sb = float(np.vdot(w, w).real) if cplx else float(w.dot(w))
+                b = math.sqrt(sb) if 1e-290 < sb < 1e290 else _safe_host_norm(w)
             smax = max(smax, abs(al[j]) + b)
-            if _breakdown(b, smax):
+            if _breakdown(b, smax, breakdown_tol):
                 broke_down = True
                 m = j + 1
                 break
@@ -560,6 +573,49 @@ def _coalesce(theta, w, rtol=1e-10):
     return np.where(W > 0, T / np.where(W > 0, W, 1.0), theta[cuts]), W
 
 
+def _ldexp_vec(arr, exp2: int, xp=None):
+    """Scale host or device vector by 2**exp2 without intermediate float64 overflow."""
+    if exp2 == 0:
+        return arr
+    if xp is None:
+        arr = np.asarray(arr)
+        with np.errstate(over="ignore", under="ignore"):
+            out = (np.ldexp(arr.real, exp2) + 1j * np.ldexp(arr.imag, exp2)
+                   if np.iscomplexobj(arr) else np.ldexp(arr, exp2))
+        return out
+    rem = int(exp2)
+    out = arr
+    while rem != 0:
+        step = max(-1000, min(1000, rem))
+        out = out * math.ldexp(1.0, step)
+        rem -= step
+    return out
+
+
+def _eval_lanczos_func_coeffs(theta, S, f, nv: float, exp_scale=None):
+    """Return ``(coeff_mant, total_exp2)`` for ``nv * S @ (f(theta) * S[0, :])``
+    separating base-2 exponents when ``exp_scale is not None`` so large positive
+    or negative eigenvalues combine cleanly with ``nv`` before float64 clamping."""
+    if exp_scale is None:
+        fth = np.asarray(f(theta))
+        if not np.iscomplexobj(fth):
+            fth = fth.astype(float)
+        nv_mant, exp2_v = math.frexp(float(nv))
+        return nv_mant * (S @ (fth * S[0, :])), exp2_v
+    sc = complex(exp_scale)
+    nv_mant, exp2_v = math.frexp(float(nv))
+    re_vals = sc.real * theta
+    re_max = float(np.max(re_vals))
+    k_exp2 = int(math.floor(re_max / math.log(2.0)))
+    sh_re = (re_vals - k_exp2 * _LN2_HI) - k_exp2 * _LN2_LO
+    with np.errstate(under="ignore"):
+        if sc.imag == 0.0:
+            fth = np.exp(sh_re)
+        else:
+            fth = np.exp(sh_re + 1j * (sc.imag * theta))
+    return nv_mant * (S @ (fth * S[0, :])), k_exp2 + exp2_v
+
+
 def _apply_xp(matvec, f, v, k, hermitian, xp, *, exp_scale=None):
     """`apply` with v on its own device: the Krylov basis and every O(N) op
     stay on the device; only the small projected eigenproblem visits the host.
@@ -568,10 +624,11 @@ def _apply_xp(matvec, f, v, k, hermitian, xp, *, exp_scale=None):
     if len(v.shape) == 2:                        # a block of right-hand sides: column-wise
         return xp.mod.stack([_apply_xp(matvec, f, v[:, j], k, hermitian, xp, exp_scale=exp_scale)
                              for j in range(v.shape[1])], 1)
+    N = int(v.shape[0])
+    k = min(int(k), N)
     nv = xp.norm(v)
     if nv == 0:
         return xp.zeros(v.shape, like=v)
-    N = v.shape[0]
     if hermitian:                                # ── Lanczos (self-adjoint) ──
         q = v / nv
         if xp.iscomplex(v):                      # complex v on a possibly-real
@@ -599,23 +656,22 @@ def _apply_xp(matvec, f, v, k, hermitian, xp, *, exp_scale=None):
             w = w - b * qprev
             a = xp.rdot(q, w); al[j] = a
             w = w - a * q
+            nb0 = xp.norm(w)
             Vj = V[:j + 1, :]
             w = w - Vj.T @ (xp.conj(Vj) @ w)     # full reorth
             if j < k - 1:
                 b = xp.norm(w)
+                if b <= 0.5 * nb0 and b > 0.0:
+                    w = w - Vj.T @ (xp.conj(Vj) @ w)
+                    b = xp.norm(w)
                 smax = max(smax, abs(a) + b)
-                if _breakdown(b, smax):
+                if _breakdown(b, smax, _APPLY_BREAKDOWN):
                     m = j + 1; break
                 be[j] = b; qprev, q = q, w / b; V[j + 1, :] = q
         _check_finite(al[:m], be[:m - 1])
         theta, S = _eigh_tridiag(al[:m], be[:m - 1])
-        # complex f on a real spectrum (e^{-iHt}) is fine when v or A is
-        # complex — exactly the host contract; the real path casts to float
-        fth = np.asarray(f(theta))
-        if not np.iscomplexobj(fth):     # complex f (e^{-iHt}) stays complex;
-            fth = fth.astype(float)      # real f casts to float (bit-for-bit)
-        y = S @ (fth * S[0, :])
-        return nv * (V[:m, :].T @ xp.asarray(y, like=v))
+        y_mant, tot_exp2 = _eval_lanczos_func_coeffs(theta, S, f, float(nv), exp_scale=exp_scale)
+        return _ldexp_vec(V[:m, :].T @ xp.asarray(y_mant, like=v), tot_exp2, xp=xp)
     v = xp.as_complex(v)                         # ── Arnoldi (general) ──
     Q = xp.zeros((k + 1, N), like=v)
     H = np.zeros((k + 1, k), complex); m = k
@@ -632,13 +688,14 @@ def _apply_xp(matvec, f, v, k, hermitian, xp, *, exp_scale=None):
             w = w - dh * Q[i, :]
         h = xp.norm(w); H[j + 1, j] = h
         smax = max(smax, float(np.abs(H[:j + 2, j]).sum()))
-        if _breakdown(h, smax):
+        if _breakdown(h, smax, _APPLY_BREAKDOWN):
             m = j + 1; break
         Q[j + 1, :] = w / h
     _check_finite(H[:m + 1, :m])
     Hm = H[:m, :m]
-    fHe1 = funm_hessenberg_e1(Hm, f, exp_scale=exp_scale)
-    return nv * (Q[:m, :].T @ xp.asarray(fHe1, like=v))
+    fHe1_mant, k_exp2 = funm_hessenberg_e1(Hm, f, exp_scale=exp_scale, return_exp2=True)
+    nv_mant, exp2_v = math.frexp(float(nv))
+    return _ldexp_vec(Q[:m, :].T @ xp.asarray(nv_mant * fHe1_mant, like=v), k_exp2 + exp2_v, xp=xp)
 
 
 # f-families with sign-definite high derivatives on (0, ∞) — the Golub–Meurant
@@ -1048,55 +1105,74 @@ def apply(matvec: Operator, f: Func, v: ArrayLike, k: int = 48,
             s_exp = complex(f[1])
         except (TypeError, ValueError):
             raise InvalidArgument(f"f=('exp', s) needs a number s; got {f[1]!r}")
+        if not (math.isfinite(s_exp.real) and math.isfinite(s_exp.imag)):
+            raise NonFiniteInput("f=('exp', s) exponent s must be finite")
         s_exp = s_exp.real if s_exp.imag == 0.0 else s_exp
         exp_scale = s_exp
         f = lambda x, s_exp=s_exp: np.exp(s_exp * np.asarray(x))   # noqa: E731
     elif isinstance(f, tuple):
         raise InvalidArgument(f"f must be a callable or ('exp', s); got {f!r}")
+    elif f is np.exp or f is math.exp:
+        exp_scale = 1.0
+    elif not callable(f):
+        raise InvalidArgument(f"f must be a callable or ('exp', s); got {f!r}")
     if k < 1:
         raise InvalidArgument("k must be >= 1")
     xp = _xp(v)
-    if hasattr(matvec, "shape"):        # LinearOperator / sparse / ndarray
-        matvec, _ = _as_operator(matvec)
-    if xp is not None:                  # device vector → device Krylov
+    if xp is not None:                  # device vector → validate shape BEFORE _as_operator & nv == 0
+        v_shp = tuple(v.shape)
+        if len(v_shp) not in (1, 2) or v_shp[0] == 0:
+            raise ShapeError(f"v must be 1-D or 2-D, got shape {v_shp}")
+        N = int(v_shp[0])
+        if hasattr(matvec, "shape"):
+            matvec, _ = _as_operator(matvec, N)
+        elif not callable(matvec):
+            raise InvalidArgument("matvec must be an operator matrix, LinearOperator or callable")
         return _apply_xp(matvec, f, v, k, hermitian, xp, exp_scale=exp_scale)
     v = _promote_vec(v, complex_out=not hermitian)
+    if v.ndim not in (1, 2) or v.shape[0] == 0:
+        raise ShapeError(f"v must be 1-D or 2-D, got shape {v.shape}")
+    N = int(v.shape[0])
+    if hasattr(matvec, "shape"):        # LinearOperator / sparse / ndarray: check N before nv == 0
+        matvec, _ = _as_operator(matvec, N)
+    elif not callable(matvec):
+        raise InvalidArgument("matvec must be an operator matrix, LinearOperator or callable")
     if v.ndim == 2:
         return _apply_block(matvec, f, v, k, hermitian, exp_scale=exp_scale)
-    if v.ndim != 1:
-        raise ShapeError(f"v must be 1-D or 2-D, got shape {v.shape}")
-    N = len(v)
+    k_eff = min(int(k), N)
     q0, nv = _unit_and_norm(v)
     if nv == 0.0:
         return np.zeros(N, dtype=complex if (not hermitian or np.iscomplexobj(v)) else float)
 
     if hermitian and (np.iscomplexobj(v) or _is_complex_operator(matvec, N)):
-        # complex HERMITIAN: complex Lanczos, REAL tridiagonal — f(θ) real-
-        # valued on a real spectrum, the result reconstructed in C^N.  (For
-        # complex f on a Hermitian operator — e^{-iHt} — pass hermitian=True
-        # too: θ are real, f(θ) complex is fine.)  One _lanczos_core call —
-        # the 2.0 consolidation; q = v/nv preserved so the merge is
-        # bit-identical to the former inline loop.
-        al, be, Vb = _lanczos_core(matvec, np.asarray(q0, complex), k, True)
+        al, be, Vb = _lanczos_core(matvec, np.asarray(q0, complex), k_eff, True,
+                                   breakdown_tol=_APPLY_BREAKDOWN)
         _check_finite(al, be)
         m = len(al)
         theta, S = _eigh_tridiag(al, be[:m - 1])
-        return nv * (Vb @ (S @ (np.asarray(f(theta)) * S[0, :])))
+        if exp_scale is None:
+            return nv * (Vb @ (S @ (np.asarray(f(theta)) * S[0, :])))
+        y_mant, tot_exp2 = _eval_lanczos_func_coeffs(theta, S, f, float(nv), exp_scale=exp_scale)
+        return _ldexp_vec(Vb @ y_mant, tot_exp2)
 
     if hermitian:                                       # ── Lanczos (symmetric) ──
-        al, be, V = _lanczos_core(matvec, np.asarray(q0, float), k, False)
+        al, be, V = _lanczos_core(matvec, np.asarray(q0, float), k_eff, False,
+                                  breakdown_tol=_APPLY_BREAKDOWN)
         _check_finite(al, be)
         m = len(al)
         theta, S = _eigh_tridiag(al, be[:m - 1])
-        fth = np.asarray(f(theta))       # a complex f (e^{-iHt}) on a real
-        if not np.iscomplexobj(fth):     # symmetric A must keep its imaginary
-            fth = fth.astype(float)      # part; a real f casts to float as before
-        return nv * (V @ (S @ (fth * S[0, :])))
+        if exp_scale is None:
+            fth = np.asarray(f(theta))   # a complex f (e^{-iHt}) on a real
+            if not np.iscomplexobj(fth): # symmetric A must keep its imaginary
+                fth = fth.astype(float)  # part; a real f casts to float as before
+            return nv * (V @ (S @ (fth * S[0, :])))
+        y_mant, tot_exp2 = _eval_lanczos_func_coeffs(theta, S, f, float(nv), exp_scale=exp_scale)
+        return _ldexp_vec(V @ y_mant, tot_exp2)
 
     # ── Arnoldi (general / non-symmetric, possibly complex) ──
-    Q = np.zeros((N, k + 1), complex); H = np.zeros((k + 1, k), complex)
-    Q[:, 0] = q0; m = k; smax = 0.0
-    for j in range(k):
+    Q = np.zeros((N, k_eff + 1), complex); H = np.zeros((k_eff + 1, k_eff), complex)
+    Q[:, 0] = q0; m = k_eff; smax = 0.0
+    for j in range(k_eff):
         w = np.array(matvec(Q[:, j]), dtype=complex, copy=True)
         Qj = Q[:, :j + 1]
         h1 = Qj.conj().T @ w; w -= Qj @ h1              # BLAS-2 two-pass classical Gram-Schmidt
@@ -1104,14 +1180,15 @@ def apply(matvec: Operator, f: Func, v: ArrayLike, k: int = 48,
         H[:j + 1, j] = h1 + h2
         q_next, h = _unit_and_norm(w); H[j + 1, j] = h
         smax = max(smax, float(np.abs(H[:j + 2, j]).sum()))
-        if _breakdown(h, smax):
+        if _breakdown(h, smax, _APPLY_BREAKDOWN):
             m = j + 1; break
-        Q[:, j + 1] = q_next
+        if j < k_eff - 1:
+            Q[:, j + 1] = q_next
     _check_finite(H[:m + 1, :m])
     Hm = H[:m, :m]
-    fHe1 = funm_hessenberg_e1(Hm, f, exp_scale=exp_scale)
-    out = nv * (Q[:, :m] @ fHe1)
-    return out
+    fHe1_mant, k_exp2 = funm_hessenberg_e1(Hm, f, exp_scale=exp_scale, return_exp2=True)
+    nv_mant, exp2_v = math.frexp(float(nv))
+    return _ldexp_vec(Q[:, :m] @ (nv_mant * fHe1_mant), k_exp2 + exp2_v)
 
 
 def _apply_block(matvec, f, V, k, hermitian, *, exp_scale=None):
@@ -1136,7 +1213,8 @@ def _apply_block(matvec, f, V, k, hermitian, *, exp_scale=None):
             for j in range(p)
         ]
         return np.column_stack(cols)
-    trid = _lanczos_block(matvec, np.asarray(V[:, nz_idx], float), k, basis=True)
+    trid = _lanczos_block(matvec, np.asarray(V[:, nz_idx], float), min(int(k), N), basis=True,
+                          breakdown_tol=_APPLY_BREAKDOWN)
     for al, be, _ in trid:
         _check_finite(al, be)
     out = None
@@ -1144,10 +1222,14 @@ def _apply_block(matvec, f, V, k, hermitian, *, exp_scale=None):
         j = int(nz_idx[pos])
         m = len(al)
         theta, S = _eigh_tridiag(al, be[:m - 1])
-        fth = np.asarray(f(theta))
-        if not np.iscomplexobj(fth):
-            fth = fth.astype(float)
-        col = norms[j] * (Vb @ (S @ (fth * S[0, :])))
+        if exp_scale is None:
+            fth = np.asarray(f(theta))
+            if not np.iscomplexobj(fth):
+                fth = fth.astype(float)
+            col = norms[j] * (Vb @ (S @ (fth * S[0, :])))
+        else:
+            y_mant, tot_exp2 = _eval_lanczos_func_coeffs(theta, S, f, float(norms[j]), exp_scale=exp_scale)
+            col = _ldexp_vec(Vb @ y_mant, tot_exp2)
         if out is None:
             out = np.zeros((N, p), col.dtype)
         elif np.iscomplexobj(col) and not np.iscomplexobj(out):

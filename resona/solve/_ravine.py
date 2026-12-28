@@ -34,6 +34,25 @@ _EPS = float(np.finfo(float).eps)
 _TINY = float(np.finfo(float).tiny)
 
 
+def _safe_norm(v) -> float:
+    if isinstance(v, np.ndarray) and v.ndim == 1 and v.dtype == np.float64:
+        s2 = float(v.dot(v))
+        if 1e-280 < s2 < 1e280:
+            return math.sqrt(s2)
+    v = np.asarray(v, dtype=float)
+    if v.size == 0:
+        return 0.0
+    if v.ndim == 1:
+        s2 = float(v.dot(v))
+        if 1e-280 < s2 < 1e280:
+            return math.sqrt(s2)
+    m = float(np.max(np.abs(v)))
+    if m == 0.0 or not math.isfinite(m):
+        return m
+    u = v / m
+    return m * math.sqrt(float(u.ravel().dot(u.ravel())))
+
+
 class SpectralAmbientMetric:
     """Polar-gauge limited-memory metric B = I + Q(diag(s) − I)Qᵀ (O(m·d) floats)."""
 
@@ -65,9 +84,9 @@ class SpectralAmbientMetric:
     def update(self, xi):
         p = self.p
         buf = self._bufs[self._cur]
-        nxi = float(np.linalg.norm(xi))
+        nxi = _safe_norm(xi)
         r, c = cgs2(buf[:, :p], xi)
-        rho = float(np.linalg.norm(r))
+        rho = _safe_norm(r)
         if rho > self.rho_tol * max(1.0, nxi) and p < self.m + 1:
             buf[:, p] = r / rho
             u = np.append(c, rho)
@@ -77,7 +96,7 @@ class SpectralAmbientMetric:
             u = np.asarray(c, dtype=float)
             dext = self.s.copy()
             pe = p
-        nu = float(np.linalg.norm(u))
+        nu = _safe_norm(u)
         if pe == 0 or nu == 0.0:
             self.n_updates += 1
             return
@@ -139,7 +158,7 @@ def shiryaev_roberts_alarm(F, A=1000.0, rho=0.1, floor=1e-12):
     Ft = F[-1]
     if abs(Ft) <= floor * abs(F[0]):
         return False
-    tau = 4.0 * _EPS * max(abs(F[0]), abs(Ft)) + 1e-300
+    tau = max(4.0 * _EPS * max(abs(F[0]), abs(Ft)), _TINY * _EPS)
     r = np.maximum(F - Ft, 0.0) + tau
     x = np.clip(np.diff(np.log(r)), -50.0, 50.0)
     h = int(max(3, min(10, n // 5)))
@@ -204,10 +223,13 @@ class _Budget:
 
 def _initial_step(f0, g0, x0):
     """Scale-covariant first step (units of x): |f₀|/‖g₀‖, else ‖x₀‖, else 1."""
-    ng = float(np.linalg.norm(g0))
-    if f0 != 0.0 and ng > 0.0 and math.isfinite(abs(f0) / ng) and abs(f0) / ng > 0.0:
-        return abs(f0) / ng
-    nx = float(np.linalg.norm(x0))
+    ng = _safe_norm(g0)
+    if f0 != 0.0 and ng > 0.0:
+        with np.errstate(over="ignore", under="ignore"):
+            ratio = abs(f0) / ng
+        if math.isfinite(ratio) and ratio > 0.0:
+            return ratio
+    nx = _safe_norm(x0)
     return nx if nx > 0.0 else 1.0
 
 
@@ -236,10 +258,11 @@ def _phase(func, d, x, f, g, h, metric, rule, budget, state, stag_tol, window, b
     q1, q2, nh, max_ls = 1.0, 1.1, 3, 500
     q_up, q_down, cos_hi = 1.2, 0.5, 0.1
     gt = metric.BT(g)
-    ngt = float(np.linalg.norm(gt))
+    ngt = _safe_norm(gt)
     if ngt == 0.0:
         return x, f, g, h, "zero_subgradient"
-    dx = metric.Bv(gt) / ngt
+    gt_u = gt / ngt
+    dx = metric.Bv(gt_u)
     hist = [state["f_best"]]           # f_best per iteration (stagnation window)
     blocks = [state["f_best"]]         # f_best per `block` oracle calls (SR series)
     next_block = budget.calls + block
@@ -263,7 +286,11 @@ def _phase(func, d, x, f, g, h, metric, rule, budget, state, stag_tol, window, b
                 if not math.isfinite(f1):
                     raise NonFiniteInput("nonsmooth_ravine: func returned a non-finite value")
                 record(f1, x)
-                if g1 @ dx <= 0.0 or not budget.calls_left() or ls >= max_ls:
+                dir_dot = float(g1.dot(dx))
+                if dir_dot == 0.0 or not math.isfinite(dir_dot):
+                    ng1 = _safe_norm(g1)
+                    dir_dot = float((g1 / ng1).dot(dx)) if ng1 > 0.0 else 0.0
+                if dir_dot <= 0.0 or not budget.calls_left() or ls >= max_ls:
                     break
             if ls == 1:
                 h *= q1
@@ -278,28 +305,30 @@ def _phase(func, d, x, f, g, h, metric, rule, budget, state, stag_tol, window, b
                 raise NonFiniteInput("nonsmooth_ravine: func returned a non-finite value")
             record(f1, x)
             gt1 = metric.BT(g1)
-            cs = float(gt1 @ gt) / max(float(np.linalg.norm(gt1)) * ngt, 1e-300)
+            ngt1_c = _safe_norm(gt1)
+            cs = float((gt1 / ngt1_c) @ gt_u) if (ngt1_c > 0.0 and ngt > 0.0) else 0.0
             if cs > cos_hi:
                 h *= q_up
             elif cs <= 0.0:
                 h *= q_down
         budget.iters += 1
-        step = h * float(np.linalg.norm(dx))
+        step = h * _safe_norm(dx)
         rvec = gt1 - gt                          # Bᵀ(g⁺ − g) in the current metric
-        nr = float(np.linalg.norm(rvec))
+        nr = _safe_norm(rvec)
         if nr > 0.0:
             metric.update(rvec / nr)
         f, g = f1, g1
         gt = metric.BT(g)
-        ngt = float(np.linalg.norm(gt))
+        ngt = _safe_norm(gt)
         if ngt == 0.0:
             # a zero subgradient at a point worse than the best one seen is a Clarke point of a
             # nonconvex f (a saddle or a maximum), not the answer
             state["zero_at_best"] = not (f > state["f_best"])
             return x, f, g, h, "zero_subgradient"
-        dx = metric.Bv(gt) / ngt
+        gt_u = gt / ngt
+        dx = metric.Bv(gt_u)
         # step collapsed below the resolution of x: a fixed point to working precision
-        if step <= _EPS * max(float(np.linalg.norm(x)), 1e-300):
+        if step <= _EPS * max(_safe_norm(x), 1e-300):
             return x, f, g, h, "ftol"
         hist.append(state["f_best"])
         while budget.calls >= next_block:
@@ -342,39 +371,40 @@ def run_ravine(func, x0, *, memory_rank, alpha, step_rule, stagnation_tol, max_i
     if not budget.calls_left():
         return dict(x_best=x, f_best=math.inf, stop_reason="max_calls", stalled=False,
                     zero_at_best=False, budget=budget, h_scale=h0 or 1.0, metric=metric, rule=step_rule)
-    f, g, _ = _call(func, x, d)
-    budget.calls += 1
-    if not math.isfinite(f) or not np.all(np.isfinite(g)):
-        raise NonFiniteInput("nonsmooth_ravine: func(x0) is not finite")
-    if h0 is None:
-        h0 = _initial_step(f, g, x)
-    state = dict(f0=f, f_best=f, x_best=x.copy(), stalled=False, stalled_now=False,
-                 f_lower=lower_bound_of(func))
-    window = max(20, 2 * int(memory_rank))
-    block = 25
-    rule = step_rule
-    restart_left = step_rule == "ralgb5"
-    h = h0
-    while True:
-        x, f, g, h, reason = _phase(func, d, x, f, g, h, metric, rule, budget, state, stagnation_tol,
-                                    window, block, restart_left)
-        if reason != "restart":
-            break
-        if not budget.calls_left():
-            reason = "max_calls"
-            break
-        if not budget.iters_left():
-            reason = "max_iter"
-            break
-        # one automatic restart of the step control: 'cos' rule from the best point so far.
-        # The learned metric and the current step are kept (a fresh metric would have to
-        # relearn the ravine and, measured on exact-penalty ravines, never does in budget).
-        restart_left = False
-        rule = "cos"
-        state["stalled_now"] = False
-        x = state["x_best"].copy()
+    with np.errstate(over="ignore", under="ignore"):
         f, g, _ = _call(func, x, d)
         budget.calls += 1
+        if not math.isfinite(f) or not np.all(np.isfinite(g)):
+            raise NonFiniteInput("nonsmooth_ravine: func(x0) is not finite")
+        if h0 is None:
+            h0 = _initial_step(f, g, x)
+        state = dict(f0=f, f_best=f, x_best=x.copy(), stalled=False, stalled_now=False,
+                     f_lower=lower_bound_of(func))
+        window = max(20, 2 * int(memory_rank))
+        block = 25
+        rule = step_rule
+        restart_left = step_rule == "ralgb5"
+        h = h0
+        while True:
+            x, f, g, h, reason = _phase(func, d, x, f, g, h, metric, rule, budget, state, stagnation_tol,
+                                        window, block, restart_left)
+            if reason != "restart":
+                break
+            if not budget.calls_left():
+                reason = "max_calls"
+                break
+            if not budget.iters_left():
+                reason = "max_iter"
+                break
+            # one automatic restart of the step control: 'cos' rule from the best point so far.
+            # The learned metric and the current step are kept (a fresh metric would have to
+            # relearn the ravine and, measured on exact-penalty ravines, never does in budget).
+            restart_left = False
+            rule = "cos"
+            state["stalled_now"] = False
+            x = state["x_best"].copy()
+            f, g, _ = _call(func, x, d)
+            budget.calls += 1
     return dict(x_best=state["x_best"], f_best=state["f_best"], stop_reason=reason, stalled=state["stalled"],
                 zero_at_best=state.get("zero_at_best", True),
                 budget=budget, h_scale=h0, metric=metric, rule=rule)

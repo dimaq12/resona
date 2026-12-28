@@ -21,7 +21,7 @@ import math
 
 import numpy as np
 
-from .._core._backend import _host, _norm, _put, _rvdot
+from .._core._backend import _host, _norm, _put, _rvdot, _xp
 from .._core._richardson import expansion_orders, observed_orders, orders_consistent, richardson_tableau
 from .._core.errors import DemandViolated, InvalidArgument, NonFiniteInput, ShapeError
 from ._records import DuhamelCertificate, DuhamelGradResult
@@ -73,42 +73,54 @@ def _richardson_weights(exp_orders, levels: int) -> tuple:
     return w
 
 
+def _copy_state(u):
+    if isinstance(u, np.ndarray):
+        return u.copy()
+    if hasattr(u, "clone"):
+        return u.clone()
+    if hasattr(u, "copy"):
+        return u.copy()
+    xp = _xp(u)
+    if xp is not None:
+        return xp.mod.asarray(u, copy=True)
+    return np.array(u, copy=True)
+
+
 def _sweep(step, vjp, u0, cot, n, theta, t, memory):
     """Gradient of Re⟨cot, u_n⟩ for the n-step map; returns (g, u_n, peak, replay_ok)."""
     dt = t / n
     g = None
     if memory == "full":
         us = [None] * (n + 1)
-        us[0] = u0
-        u_cur = u0
+        us[0] = _copy_state(u0)
         for k in range(n):
-            u_cur = step(u_cur, dt, theta)
-            us[k + 1] = u_cur
-        w = cot
+            us[k + 1] = step(_copy_state(us[k]), dt, theta)
+        u_cur = _copy_state(us[n])
+        w = _copy_state(cot)
         for k in range(n - 1, -1, -1):
             w, gk = vjp(us[k], dt, theta, w)
             g = _accumulate(g, gk)
         return g, u_cur, n + 1, None
     st = _Store()
     s = max(1, int(math.ceil(math.sqrt(n))))
-    cps = {0: u0}
+    cps = {0: _copy_state(u0)}
     st.add()
-    u = u0
+    u = _copy_state(u0)
     for k in range(n):
         u = step(u, dt, theta)
         if (k + 1) % s == 0 and k + 1 < n:
-            cps[k + 1] = u
+            cps[k + 1] = _copy_state(u)
             st.add()
-    u_n = u
+    u_n = _copy_state(u)
     st.add()
-    w = cot
+    w = _copy_state(cot)
     starts = sorted(cps)
     for j in range(len(starts) - 1, -1, -1):
         a = starts[j]
         b = starts[j + 1] if j + 1 < len(starts) else n
         seg = [cps[a]]
         for _ in range(a, b):
-            seg.append(step(seg[-1], dt, theta))
+            seg.append(step(_copy_state(seg[-1]), dt, theta))
             st.add()
         if not _same_bits(seg[-1], cps.get(b, u_n)):
             raise DemandViolated("duhamel_grad: checkpoint replay differs from the forward run; "
@@ -121,7 +133,7 @@ def _sweep(step, vjp, u0, cot, n, theta, t, memory):
 
 
 def _loss(step, u0, cot, n, theta, t):
-    u = u0
+    u = _copy_state(u0)
     for _ in range(n):
         u = step(u, t / n, theta)
     return _rvdot(cot, u)
@@ -190,8 +202,9 @@ def duhamel_grad(step, vjp_step, u0, cotangent, t, n_steps, *, theta, richardson
         raise InvalidArgument("duhamel_grad: vjp_step must accept (u, dt, theta, w)")
     if memory not in ("full", "checkpoint"):
         raise InvalidArgument(f"duhamel_grad: memory must be 'full' or 'checkpoint', got {memory!r}")
-    if certify not in (True, False):
+    if not isinstance(certify, (bool, np.bool_)):
         raise InvalidArgument(f"duhamel_grad: certify must be a bool, got {certify!r}")
+    certify = bool(certify)
     for name, v, lo in (("n_steps", n_steps, 1), ("richardson_levels", richardson_levels, 0),
                         ("nominal_order", nominal_order, 1)):
         if isinstance(v, bool) or not isinstance(v, (int, np.integer)) or int(v) < lo:
