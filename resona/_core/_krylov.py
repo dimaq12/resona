@@ -28,45 +28,61 @@ __all__ = ["brentq", "linear_sum_assignment", "minres", "gmres", "block_cg",
 def brentq(f, a: float, b: float, xtol: float = 2e-12, rtol: float = 4 * np.finfo(float).eps,
            maxiter: int = 200) -> float:
     """Root of f in [a, b] (f(a)·f(b) ≤ 0): inverse quadratic interpolation, secant,
-    bisection fallback — Brent's method."""
-    fa, fb = f(a), f(b)
-    if fa == 0:
+    bisection fallback — Brent's method, scale-invariant across subnormal and near-realmax ranges."""
+    a, b = float(a), float(b)
+    fa, fb = float(f(a)), float(f(b))
+    if math.isnan(fa) or math.isnan(fb):
+        raise NonFiniteInput("brentq: f(a) and f(b) must not be NaN")
+    if fa == 0.0:
         return a
-    if fb == 0:
+    if fb == 0.0:
         return b
-    if fa * fb > 0:
+    if (fa > 0.0) == (fb > 0.0):
         raise DomainError("brentq: f(a) and f(b) must have different signs")
     c, fc = a, fa
     d = e = b - a
     for _ in range(maxiter):
-        if fb * fc > 0:
-            c, fc = a, fa; d = e = b - a
+        if fb == 0.0:
+            return b
+        if (fb > 0.0) == (fc > 0.0):
+            c, fc = a, fa
+            d = e = b - a
         if abs(fc) < abs(fb):
             a, fa, b, fb, c, fc = b, fb, c, fc, b, fb
-        tol = 2 * rtol * abs(b) + 0.5 * xtol
-        m = 0.5 * (c - b)
-        if abs(m) <= tol or fb == 0:
+        tol = 2.0 * rtol * abs(b) + 0.5 * xtol
+        m = (0.5 * c - 0.5 * b) if (abs(c) > 1e300 or abs(b) > 1e300) else 0.5 * (c - b)
+        if abs(m) <= tol or fb == 0.0:
             return b
-        if abs(e) >= tol and abs(fa) > abs(fb):
-            s = fb / fa
+        if abs(e) >= tol and abs(fa) > abs(fb) and math.isfinite(fa) and math.isfinite(fc):
+            f_max = max(abs(fa), abs(fc))
+            if 1e-140 < f_max < 1e140:
+                fa_s, fb_s, fc_s = fa, fb, fc
+            else:
+                _, ef = math.frexp(f_max)
+                fa_s = math.ldexp(fa, -ef)
+                fb_s = math.ldexp(fb, -ef)
+                fc_s = math.ldexp(fc, -ef)
+            s = fb_s / fa_s
             if a == c:                                  # secant
-                p, q = 2 * m * s, 1 - s
+                p, q = 2.0 * m * s, 1.0 - s
             else:                                       # inverse quadratic
-                q_, r = fa / fc, fb / fc
-                p = s * (2 * m * q_ * (q_ - r) - (b - a) * (r - 1))
-                q = (q_ - 1) * (r - 1) * (s - 1)
-            if p > 0:
+                q_, r = fa_s / fc_s, fb_s / fc_s
+                p = s * (2.0 * m * q_ * (q_ - r) - (b - a) * (r - 1.0))
+                q = (q_ - 1.0) * (r - 1.0) * (s - 1.0)
+            if p > 0.0:
                 q = -q
             p = abs(p)
-            if 2 * p < min(3 * m * q - abs(tol * q), abs(e * q)):
+            if math.isfinite(p) and math.isfinite(q) and q != 0.0 and 2.0 * p < min(3.0 * m * q - abs(tol * q), abs(e * q)):
                 e, d = d, p / q
             else:
                 d = e = m
         else:
             d = e = m
         a, fa = b, fb
-        b += d if abs(d) > tol else (tol if m > 0 else -tol)
-        fb = f(b)
+        b += d if abs(d) > tol else (tol if m > 0.0 else -tol)
+        fb = float(f(b))
+        if math.isnan(fb):
+            raise NonFiniteInput("brentq: f returned NaN")
     return b
 
 
@@ -183,25 +199,28 @@ def minres(op, b, rtol: float = 1e-12, maxiter: int | None = None, atol: float =
     dt = (complex if np.iscomplexobj(np.zeros(0, _dtype_of(b))) else float) if xp is None \
         else np.result_type(_dtype_of(b), np.float32)            # a device b keeps its precision
     rdot = (lambda a, c: float(np.real(np.vdot(a, c)))) if xp is None else xp.rdot
-    rtol = max(rtol, _tol_floor(dt))
+    rtol_user = float(rtol)
+    rtol_work = max(rtol_user, _tol_floor(dt))
     beta1 = _norm(b)
     if not math.isfinite(beta1):
         raise NonFiniteInput("minres: right-hand side b contains non-finite values")
     if beta1 == 0:
         return _zeros(b.shape, dt, b), 0
-    target = max(rtol * beta1, float(atol))
+    user_target = max(rtol_user * beta1, float(atol))
+    target = max(rtol_work * beta1, float(atol))
     eps = float(np.finfo(np.result_type(dt, np.float32)).eps)
     x, info, used, anorm = _minres_run(op, b, beta1, target, maxiter, dt, rdot, eps)
     if info == 1:
         return x, 1
     # whatever the recurrence's own estimate said — tolerance met (info = 0) or
-    # backward-error floor reached (info = 2) — the TRUE residual decides: the
-    # three-term estimate can run ahead of it on a stiff operator, and the floor
-    # must be a fact about ‖b − M x‖, not about eta.
+    # backward-error floor reached (info = 2) — the TRUE residual decides against
+    # the user's UNCLAMPED tolerance user_target: info = 0 is returned ONLY when
+    # ‖b − M x‖ ≤ max(rtol·‖b‖, atol) actually holds; hitting the rounding floor
+    # above an unattainable sub-epsilon rtol returns info = 2.
     prev = np.inf
     for _ in range(3):
         r = b - _asarray(op(x)); rn = _norm(r)
-        if rn <= target:
+        if rn <= user_target:
             return x, 0
         floor = 10.0 * eps * (anorm * _norm(x) + beta1)            # backward-stable limit
         left = maxiter - used
@@ -212,7 +231,7 @@ def minres(op, b, rtol: float = 1e-12, maxiter: int | None = None, atol: float =
         used += k; anorm = max(anorm, an)
         x = x + dx
     r = b - _asarray(op(x))
-    return x, (0 if _norm(r) <= target else 2)
+    return x, (0 if _norm(r) <= user_target else 2)
 
 
 def _minres_run(op, b, beta1, target, maxiter, dt, rdot, eps):
@@ -300,7 +319,9 @@ def _gmres_xp(op, b_in, xp, restart: int, rtol: float, maxiter: int | None):
     if bnorm == 0.0:
         return _zeros((n,), dt, b_w), 0
     eps = float(np.finfo(np.result_type(dt, np.float32)).eps)
-    rtol_eff = max(float(rtol), _tol_floor(dt))
+    rtol_user = float(rtol)
+    user_target = rtol_user * bnorm
+    rtol_eff = max(rtol_user, _tol_floor(dt))
     target = rtol_eff * bnorm
     x = _zeros((n,), dt, b_w)
     best_x = x
@@ -323,7 +344,7 @@ def _gmres_xp(op, b_in, xp, restart: int, rtol: float, maxiter: int | None):
             best_rn = beta
             best_x = _copy(x)
         if beta <= target:
-            return x, 0
+            return x, (0 if beta <= user_target else 2)
         m = min(restart, n)
         H = np.zeros((m + 1, m), host_dt)
         cs = np.zeros(m, host_dt)
@@ -388,7 +409,7 @@ def _gmres_xp(op, b_in, xp, restart: int, rtol: float, maxiter: int | None):
                         best_rn = beta
                         best_x = _copy(x)
         if broke_down:
-            return best_x, (0 if best_rn <= target else -1)
+            return best_x, (0 if best_rn <= user_target else (2 if best_rn <= target else -1))
         if not have_r:
             r = b_w - _astype(_asarray(op(x)), dt, copy=False)
             beta = float(xp.norm(r))
@@ -396,13 +417,13 @@ def _gmres_xp(op, b_in, xp, restart: int, rtol: float, maxiter: int | None):
                 raise NonFiniteInput("operator produced non-finite values")
             have_r = True
         if beta <= target:
-            return x, 0
+            return x, (0 if beta <= user_target else 2)
         if abs(g[j_done]) <= target:
             floor = 10.0 * eps * (anorm * float(xp.norm(x)) + bnorm)
             if beta <= floor or not (beta < 0.8 * prev_true_rn) or it >= maxiter:
                 return best_x, 2
             prev_true_rn = beta
-    return best_x, (0 if best_rn <= target else 1)
+    return best_x, (0 if best_rn <= user_target else (2 if best_rn <= target else 1))
 
 
 def gmres(op, b, restart: int = 32, rtol: float = 1e-12, maxiter: int | None = None):
@@ -439,7 +460,9 @@ def gmres(op, b, restart: int = 32, rtol: float = 1e-12, maxiter: int | None = N
         b_s = _ldexp_arr(b_in, -e2)
         bnorm = math.ldexp(bnorm_raw, -e2)
     eps = float(np.finfo(np.result_type(dt, np.float32)).eps)
-    rtol_eff = max(float(rtol), _tol_floor(dt))
+    rtol_user = float(rtol)
+    user_target = rtol_user * bnorm
+    rtol_eff = max(rtol_user, _tol_floor(dt))
     target = rtol_eff * bnorm
     x = np.zeros(n, dt)
     best_x = x
@@ -451,11 +474,17 @@ def gmres(op, b, restart: int = 32, rtol: float = 1e-12, maxiter: int | None = N
     have_r = True
     it = 0
 
-    def _finish(x_s, code: int):
+    def _finish(x_s, code: int, rn_s: float | None = None):
         if e2 == 0:
             if not np.all(np.isfinite(x_s)):
                 x_safe = best_x if np.all(np.isfinite(best_x)) else np.zeros(n, dt)
                 return x_safe, (2 if code == 0 else code)
+            if code == 0:
+                rn_chk = _safe_host_norm(b_in - np.asarray(op(x_s), dt)) if rn_s is None else rn_s
+                if not math.isfinite(rn_chk):
+                    raise NonFiniteInput("operator produced non-finite values")
+                if rn_chk > rtol_user * bnorm_raw:
+                    return x_s, 2
             return x_s, code
         with np.errstate(over="ignore", under="ignore"):
             x_out = _ldexp_arr(x_s, e2)
@@ -469,7 +498,7 @@ def gmres(op, b, restart: int = 32, rtol: float = 1e-12, maxiter: int | None = N
             rn_true = _safe_host_norm(r_true)
             if not math.isfinite(rn_true):
                 raise NonFiniteInput("operator produced non-finite values")
-            if rn_true > rtol_eff * bnorm_raw:
+            if rn_true > rtol_user * bnorm_raw:
                 return x_out, 2
         return x_out, code
 
@@ -484,7 +513,7 @@ def gmres(op, b, restart: int = 32, rtol: float = 1e-12, maxiter: int | None = N
             best_rn = beta
             best_x = x.copy()
         if beta <= target:
-            return _finish(x, 0)
+            return _finish(x, 0 if beta <= user_target else 2, beta)
         m = min(restart, n)
         V = np.zeros((n, m + 1), dt); H = np.zeros((m + 1, m), dt)
         cs = np.zeros(m, dt); sn = np.zeros(m, dt); g = np.zeros(m + 1, dt); g[0] = beta
@@ -542,7 +571,7 @@ def gmres(op, b, restart: int = 32, rtol: float = 1e-12, maxiter: int | None = N
             if not have_r:
                 r = b_s - np.asarray(op(x), dt)
                 beta = _safe_host_norm(r)
-            return _finish(best_x, 0 if best_rn <= target else -1)
+            return _finish(best_x, 0 if best_rn <= user_target else (2 if best_rn <= target else -1), best_rn)
         if not have_r:
             r = b_s - np.asarray(op(x), dt)
             beta = _safe_host_norm(r)
@@ -550,13 +579,13 @@ def gmres(op, b, restart: int = 32, rtol: float = 1e-12, maxiter: int | None = N
                 raise NonFiniteInput("operator produced non-finite values")
             have_r = True
         if beta <= target:
-            return _finish(x, 0)
+            return _finish(x, 0 if beta <= user_target else 2, beta)
         if abs(g[j_done]) <= target:
             floor = 10.0 * eps * (anorm * _safe_host_norm(x) + bnorm)
             if beta <= floor or not (beta < 0.8 * prev_true_rn) or it >= maxiter:
-                return _finish(best_x, 2)
+                return _finish(best_x, 2, best_rn)
             prev_true_rn = beta
-    return _finish(best_x, 0 if best_rn <= target else 1)
+    return _finish(best_x, 0 if best_rn <= user_target else (2 if best_rn <= target else 1), best_rn)
 
 
 def block_cg(op, B, X0=None, rtol: float = 1e-7, maxiter: int = 2000):
@@ -822,7 +851,7 @@ def eigsh(op, N: int, k: int = 1, which: str = "SA", v0=None, tol: float = 1e-10
     found so far — until the deflated operator holds nothing beyond the k-th
     returned eigenvalue; each round that finds a further copy merges it by an
     exact Rayleigh–Ritz (no extra matvecs) and at most k rounds run."""
-    from ._backend import _xp
+    from ._backend import _dtype_of, _norm, _promote_vec, _xp
     N = _check_pos_int(N, "eigsh: N")
     k = _check_pos_int(k, "eigsh: k")
     if k >= N:
@@ -833,10 +862,15 @@ def eigsh(op, N: int, k: int = 1, which: str = "SA", v0=None, tol: float = 1e-10
     maxiter = _check_pos_int(maxiter, "eigsh: maxiter")
     if ncv is not None:
         ncv = _check_pos_int(ncv, "eigsh: ncv")
-    if v0 is not None and _xp(v0) is None:
-        v0_arr = np.asarray(v0)
-        if not np.all(np.isfinite(v0_arr)):
-            raise NonFiniteInput("eigsh: v0 contains non-finite values")
+    v0_narrow = False
+    if v0 is not None:
+        raw_v0_dt = _dtype_of(v0)
+        v0_narrow = (not np.issubdtype(raw_v0_dt, np.inexact)) or raw_v0_dt in (np.float16, np.float32, np.complex64)
+        v0 = _promote_vec(v0)
+        if tuple(v0.shape) != (N,):
+            raise ShapeError(f"eigsh: v0 has shape {tuple(v0.shape)}, expected ({N},)")
+        if _norm(v0) == 0.0:
+            raise InvalidArgument("eigsh: v0 must be non-zero")
     m = min(N, int(ncv)) if ncv is not None else min(N, max(2 * k + 16, 36))
     m = max(m, min(N, k + 2))
     info = {}
@@ -848,6 +882,23 @@ def eigsh(op, N: int, k: int = 1, which: str = "SA", v0=None, tol: float = 1e-10
     elif (k > 1 or v0 is not None) and m < N:
         th, X, AX = _complete_multiplicity(op, N, k, which, th, X, AX, tol, scale, maxiter,
                                            T0=info.get("T0"))
+    if (v0_narrow or info.get("narrow_op", False)) and _xp(X) is None and X.shape[1] > 0:
+        kc = min(k, X.shape[1])
+        Xk = X[:, :kc].astype(np.complex128 if np.iscomplexobj(X) else np.float64, copy=False)
+        AX_chk = np.column_stack([np.asarray(op(Xk[:, i])) for i in range(kc)])
+        w_dt = np.result_type(Xk.dtype, AX_chk.dtype, np.float64)
+        Xk = Xk.astype(w_dt, copy=False)
+        AX_chk = AX_chk.astype(w_dt, copy=False)
+        if not np.all(np.isfinite(AX_chk)):
+            raise NonFiniteInput("operator produced non-finite values")
+        if not np.allclose(AX_chk, AX[:, :kc], rtol=1e-12, atol=1e-12 * max(scale, 1.0)):
+            T_chk = Xk.conj().T @ AX_chk
+            T_chk = 0.5 * (T_chk + T_chk.conj().T)
+            w_c, Y_c = np.linalg.eigh(T_chk)
+            sign_c = 1.0 if which == "SA" else -1.0
+            oc = np.argsort(sign_c * w_c)[:kc]
+            th = w_c[oc]
+            X = Xk @ Y_c[:, oc]
     o2 = np.argsort(th[:k])
     return th[:k][o2], X[:, o2]
 
@@ -893,13 +944,19 @@ def _eigsh_run(op, N, k, which, v0, tol, maxiter, m, ceiling=None, margin=0.0, s
     Krylov window (its leading j×j blocks are the j-step Lanczos matrices).
     With ``s_op`` given, v0 is a ready start vector (the basis' device and
     dtype) and s_op the known operator scale: no probe matvec is spent."""
-    from ._backend import _asarray, _astype, _device_ref, _dtype_of, _host, _norm, _put, _to, _xp, _zeros
+    from ._backend import _asarray, _astype, _device_ref, _dtype_of, _host, _norm, _promote_vec, _put, _to, _xp, _zeros
     if not (isinstance(which, str) and which in ("SA", "LA")):
         raise InvalidArgument(f"eigsh: which must be 'SA' or 'LA', got {which!r}")
     maxiter = _check_pos_int(maxiter, "eigsh: maxiter")
     tol = _check_tol(tol, "eigsh: tol")
     rng = np.random.default_rng(seed)
     if s_op is None:
+        if v0 is not None:
+            v0 = _promote_vec(v0)
+            if tuple(v0.shape) != (N,):
+                raise ShapeError(f"eigsh: v0 has shape {tuple(v0.shape)}, expected ({N},)")
+            if _norm(v0) == 0.0:
+                raise InvalidArgument("eigsh: v0 must be non-zero")
         q = probe = None
         if v0 is None or _xp(v0) is None:            # host start: a host image settles the path
             q = np.asarray(rng.standard_normal(N) if v0 is None else _host(v0))
@@ -916,6 +973,8 @@ def _eigsh_run(op, N, k, which, v0, tol, maxiter, m, ceiling=None, margin=0.0, s
             ref = _device_ref(op, N, v0)
             q = _put(np.asarray(rng.standard_normal(N) if v0 is None else _host(v0)), ref)
             probe = _asarray(op(q))
+        if info is not None and not np.issubdtype(_dtype_of(probe), np.inexact):
+            info["narrow_op"] = True
         dt = np.result_type(_dtype_of(q), _dtype_of(probe), float if _xp(q) is None else np.float32)
         nq0 = _norm(q)
         s_op = _norm(probe) / nq0 if nq0 > 0 else 0.0           # ‖A q0‖: the first operator scale

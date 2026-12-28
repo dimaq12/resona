@@ -21,6 +21,7 @@ from __future__ import annotations
 
 from .._core.errors import DomainError, InvalidArgument, NonFiniteInput, ShapeError
 
+import math
 from typing import Callable, Sequence, Union
 
 import numpy as np
@@ -69,28 +70,226 @@ def _clean_measure(s, caller: str):
     return nodes, w
 
 
+def _compensated_mean(nodes: np.ndarray, wt: np.ndarray) -> float:
+    """Cancellation-safe first moment Σ wt_i λ_i across [-1e308, 1e308]."""
+    m0 = float(np.sum(wt * nodes))
+    with np.errstate(over="ignore", invalid="ignore"):
+        d0 = nodes - m0
+    if np.all(np.isfinite(d0)):
+        return m0 + float(np.sum(wt * d0))
+    return m0
+
+
 def cauchy(s: Spectrum, z) -> Union[complex, np.ndarray]:
     """Stieltjes/Cauchy transform G(z) = Σ w_i/(z − λ_i) of a spectrum;
     z scalar or array (the result has z's shape)."""
     nodes, w = _clean_measure(s, "cauchy")
     zz = np.asarray(z)
+    nodes_max = float(np.max(np.abs(nodes)))
     if zz.ndim == 0:
+        is_c = np.iscomplexobj(zz)
+        z_abs = abs(complex(zz)) if is_c else abs(float(zz))
+        if math.isfinite(z_abs) and max(z_abs, nodes_max) <= 1e150:
+            return np.sum(w / (z - nodes))
+        if math.isfinite(z_abs):
+            _, exp_max = math.frexp(max(z_abs, nodes_max))
+            nodes_s = np.ldexp(nodes, -exp_max)
+            if is_c:
+                zc = complex(zz)
+                z_s = complex(math.ldexp(zc.real, -exp_max), math.ldexp(zc.imag, -exp_max))
+                res_s = complex(np.sum(w / (z_s - nodes_s)))
+                return np.complex128(complex(math.ldexp(res_s.real, -exp_max), math.ldexp(res_s.imag, -exp_max)))
+            z_s = math.ldexp(float(zz), -exp_max)
+            res_s = float(np.sum(w / (z_s - nodes_s)))
+            return np.float64(math.ldexp(res_s, -exp_max))
         return np.sum(w / (z - nodes))
-    return np.sum(w / (zz[..., None] - nodes), axis=-1)
+    if zz.size == 0:
+        return np.empty(zz.shape, dtype=np.result_type(zz.dtype, float))
+    z_max = float(np.max(np.abs(zz)))
+    if math.isfinite(z_max) and max(z_max, nodes_max) <= 1e150:
+        return np.sum(w / (zz[..., None] - nodes), axis=-1)
+    is_c = np.iscomplexobj(zz)
+    zf = zz.reshape(-1)
+    out = np.empty(zf.size, dtype=np.complex128 if is_c else np.float64)
+    for idx in range(zf.size):
+        zv = zf[idx]
+        z_abs = abs(complex(zv)) if is_c else abs(float(zv))
+        if math.isfinite(z_abs) and max(z_abs, nodes_max) > 1e150:
+            _, exp_max = math.frexp(max(z_abs, nodes_max))
+            nodes_s = np.ldexp(nodes, -exp_max)
+            if is_c:
+                zc = complex(zv)
+                z_s = complex(math.ldexp(zc.real, -exp_max), math.ldexp(zc.imag, -exp_max))
+                res_s = complex(np.sum(w / (z_s - nodes_s)))
+                out[idx] = complex(math.ldexp(res_s.real, -exp_max), math.ldexp(res_s.imag, -exp_max))
+            else:
+                z_s = math.ldexp(float(zv), -exp_max)
+                res_s = float(np.sum(w / (z_s - nodes_s)))
+                out[idx] = math.ldexp(res_s, -exp_max)
+        else:
+            out[idx] = np.sum(w / (zv - nodes))
+    return out.reshape(zz.shape)
+
+
+def _r_transform_positive(nodes: np.ndarray, wt: np.ndarray, wp: np.ndarray, tol: float) -> np.ndarray:
+    """R(w) on strictly positive w > 0 with max(|nodes|) <= 1.2e307."""
+    lam_max = float(nodes.max())
+    lam_min = float(nodes.min())
+    m1 = _compensated_mean(nodes, wt)
+    s = nodes - m1
+    s_max = float(s.max())
+    if lam_max == lam_min or s_max <= 0.0:
+        return np.full(wp.size, lam_max, dtype=float)
+
+    out = np.empty(wp.size, dtype=float)
+    with np.errstate(over="ignore"):
+        ws_max = wp * s_max
+    small = ws_max <= 0.5
+
+    # Regime 1 (w · (λ_max − m_1) <= 0.5): exact subtracted Voiculescu identity
+    #   r − m_1 = Σ_i p_i · [w(s_i − Δr)] · (s_i − Δr) / (1 − w(s_i − Δr)),  Δr = r − m_1 >= 0.
+    # Here 1 − w(s_i − Δr) >= 0.5 everywhere on Δr >= 0: zero λ_max − δ cancellation
+    # and zero (s_i − Δr)² overflow across the entire IEEE-754 range.
+    if np.any(small):
+        ws = wp[small]
+        lo = np.zeros(ws.size, dtype=float)
+        hi = np.full(ws.size, s_max, dtype=float)
+        # Tight upper bracket from Δr = 0 evaluation (since 1 − w(s_i − Δr) increases with Δr):
+        u0 = ws[:, None] * s[None, :]
+        dr0 = ((u0 * s[None, :]) / (1.0 - u0)) @ wt
+        hi = np.minimum(hi, np.maximum(2.0 * np.maximum(dr0, 0.0), np.finfo(float).tiny))
+        dr = np.clip(dr0, lo, hi)
+        conv_s = False
+        for _ in range(24):
+            diff = s[None, :] - dr[:, None]
+            u = ws[:, None] * diff
+            inv_den = 1.0 / (1.0 - u)
+            fv = dr - ((u * diff * inv_den) @ wt)
+            fpv = (inv_den * inv_den) @ wt
+            lo = np.where(fv < 0.0, np.maximum(lo, dr), lo)
+            hi = np.where(fv > 0.0, np.minimum(hi, dr), hi)
+            exact = fv == 0.0
+            if np.any(exact):
+                lo = np.where(exact, dr, lo)
+                hi = np.where(exact, dr, hi)
+            scale_dr = np.maximum(np.abs(dr), np.finfo(float).tiny)
+            if np.all((np.abs(fv) <= 4.0 * np.finfo(float).eps * scale_dr)
+                      | ((hi - lo) <= 4.0 * np.finfo(float).eps * scale_dr)):
+                conv_s = True
+                break
+            cand = np.where(fpv > 0.0, dr - fv / np.where(fpv > 0.0, fpv, 1.0), 0.5 * (lo + hi))
+            inside = (cand > lo) & (cand < hi)
+            dr = np.where(inside, cand, 0.5 * (lo + hi))
+        if not conv_s:
+            for _ in range(60):
+                mid = 0.5 * (lo + hi)
+                diff = s[None, :] - mid[:, None]
+                u = ws[:, None] * diff
+                fm = mid - ((u * diff / (1.0 - u)) @ wt)
+                neg = fm < 0.0
+                lo = np.where(neg, mid, lo)
+                hi = np.where(neg, hi, mid)
+            dr = 0.5 * (lo + hi)
+        out[small] = m1 + dr
+
+    # Regime 2 (w · (λ_max − m_1) > 0.5): solve directly in inverse pole-distance
+    # coordinate t = 1 / (w · (z − λ_max)) ∈ [1, 1 / p_max] (so z − λ_max = 1 / (w t) > 0):
+    #   K̂(t) = p_max · t + Σ_{g_i > 0} p_i / (1/t + w g_i) − 1 = 0,
+    # which is pole-free, subtraction-free in g_i + 1/(w t), strictly increasing and
+    # strictly concave on [1, ∞) for every discrete measure and every w > 0.
+    if np.any(~small):
+        wl = wp[~small]
+        g = np.maximum(lam_max - nodes, 0.0)
+        top_mask = g == 0.0
+        p_max = float(wt[top_mask].sum())
+        g_pos = g[~top_mask]
+        p_pos = wt[~top_mask]
+        with np.errstate(over="ignore"):
+            wg = wl[:, None] * g_pos[None, :]
+
+        if p_max >= 1e-300:
+            lo = np.ones(wl.size, dtype=float)
+            hi = np.full(wl.size, (1.0 / p_max) * (1.0 + 1e-12), dtype=float)
+            t = lo.copy()
+            for _ in range(40):
+                inv_t = 1.0 / t
+                den = inv_t[:, None] + wg
+                inv_den = 1.0 / den
+                fv = p_max * t + (inv_den @ p_pos) - 1.0
+                q = inv_t[:, None] * inv_den
+                fpv = p_max + ((q * q) @ p_pos)
+                lo = np.where(fv < 0.0, np.maximum(lo, t), lo)
+                hi = np.where(fv > 0.0, np.minimum(hi, t), hi)
+                exact = fv == 0.0
+                if np.any(exact):
+                    lo = np.where(exact, t, lo)
+                    hi = np.where(exact, t, hi)
+                if np.all((np.abs(fv) <= 1e-14) | ((hi - lo) <= 4.0 * np.finfo(float).eps * t)):
+                    break
+                cand = t - fv / fpv
+                mid = np.where(hi > 16.0 * lo, np.sqrt(lo * hi), 0.5 * (lo + hi))
+                inside = (cand > lo) & (cand < hi)
+                t = np.where(inside, cand, mid)
+            else:
+                for _ in range(64):
+                    mid = np.where(hi > 16.0 * lo, np.sqrt(lo * hi), 0.5 * (lo + hi))
+                    fm = p_max * mid + ((1.0 / ((1.0 / mid)[:, None] + wg)) @ p_pos) - 1.0
+                    neg = fm < 0.0
+                    lo = np.where(neg, mid, lo)
+                    hi = np.where(neg, hi, mid)
+                t = 0.5 * (lo + hi)
+            fv_end = p_max * t + ((1.0 / ((1.0 / t)[:, None] + wg)) @ p_pos) - 1.0
+            if np.any(np.abs(fv_end) > tol):
+                raise DomainError("r_transform: target out of achievable range "
+                                  "(no z > λmax realizes this w)")
+            u_pole = 1.0 / t                                    # u = w · (z − λ_max) ∈ [p_max, 1]
+        else:
+            # Sub-1e-300 top weight: solve directly in u = w · (z − λ_max) ∈ [p_max, 1].
+            lo_u = np.full(wl.size, p_max, dtype=float)
+            hi_u = np.ones(wl.size, dtype=float)
+            for _ in range(80):
+                mid_u = np.where((lo_u > 0.0) & (hi_u > 16.0 * lo_u), np.sqrt(lo_u * hi_u), 0.5 * (lo_u + hi_u))
+                fm_u = p_max + ((mid_u[:, None] / (mid_u[:, None] + wg)) @ p_pos) - mid_u
+                pos_u = fm_u > 0.0
+                lo_u = np.where(pos_u, mid_u, lo_u)
+                hi_u = np.where(pos_u, hi_u, mid_u)
+            u_pole = 0.5 * (lo_u + hi_u)
+
+        with np.errstate(divide="ignore", over="ignore"):
+            inv_w = 1.0 / wl
+            eta = u_pole * inv_w
+        r_val = np.where(
+            inv_w == 0.0,
+            lam_max,
+            np.where(u_pole < 0.5, (lam_max - inv_w) + eta, lam_max - ((1.0 - u_pole) * inv_w)),
+        )
+        # Polish via subtracted identity if |r − m_1| << s_max (eliminates residual cancellation):
+        dr_cand = np.maximum(r_val - m1, 0.0)
+        polish = (dr_cand < 0.1 * s_max) & ((1.0 - wl * (s_max - dr_cand)) > 0.01)
+        if np.any(polish):
+            wp_p = wl[polish]
+            dr_p = dr_cand[polish]
+            for _ in range(4):
+                diff_p = s[None, :] - dr_p[:, None]
+                u_p = wp_p[:, None] * diff_p
+                inv_d = 1.0 / (1.0 - u_p)
+                fv_p = dr_p - ((u_p * diff_p * inv_d) @ wt)
+                fpv_p = (inv_d * inv_d) @ wt
+                dr_p = np.maximum(dr_p - fv_p / fpv_p, 0.0)
+            r_val[polish] = m1 + dr_p
+        out[~small] = r_val
+    return out
 
 
 def r_transform(s: Spectrum, w: ArrayLike, tol: float = 1e-7) -> Union[float, np.ndarray]:
     """R-transform R(w) = G⁻¹(w) − 1/w (scalar or array w>0). R_{A⊞B}=R_A+R_B.
 
-    Substitutes z = 1/w + λ_max − δ (so R(w) = λ_max − δ directly), turning
-    G(z) = w into the cancellation-free, pole-free monotone equation
-
-        Φ̃(δ) = Σ_i wt_i · (δ − g_i) / (1 + w · (g_i − δ)) = 0
-
-    with g_i = λ_max − λ_i ≥ 0, bracketed analytically on the compact interval
-    δ ∈ [0, min(λ_max − μ_1, (1 − p_max)/w)] where every denominator is ≥ p_max > 0.
-    This eliminates 1/w subtraction cancellation completely, giving full machine
-    precision across all w ∈ (0, ∞) (down to w = 1e-300 and up to w = 1e300).
+    Combines the exact subtracted Voiculescu fixed-point equation
+        r − m_1 = w · Σ_i wt_i (λ_i − r)² / (1 − w(λ_i − r))
+    for w(λ_max − m_1) ≤ 0.5 (zero λ_max − δ cancellation on symmetric / small-w
+    queries) with the pole-free inverse-distance equation
+        p_max · t + Σ_{g_i > 0} wt_i / (1/t + w g_i) = 1,   t = 1 / (w(z − λ_max))
+    for w(λ_max − m_1) > 0.5 (full precision arbitrarily close to tiny top-atom poles).
     w ≤ 0 returns R(0) = mean (the analytic limit at 0⁺).
 
     Scale & shift laws: R_{cA}(w) = c·R_A(c·w) for c > 0 and R_{A+b}(w) = R_A(w) + b."""
@@ -106,11 +305,9 @@ def r_transform(s: Spectrum, w: ArrayLike, tol: float = 1e-7) -> Union[float, np
 
     lam_max = float(nodes.max())
     lam_min = float(nodes.min())
-    g = np.maximum(lam_max - nodes, 0.0)                    # g_i = λ_max − λ_i >= 0
-    mean_gap = float(np.sum(wt * g))                        # λ_max − μ_1 >= 0
-    mean_val = lam_max - mean_gap
+    mean_val = _compensated_mean(nodes, wt)
 
-    if lam_max == lam_min or mean_gap == 0.0:
+    if lam_max == lam_min:
         out = np.full(wq.size, lam_max, dtype=float)
         return float(out[0]) if scalar else out.reshape(orig_shape)
 
@@ -119,60 +316,17 @@ def r_transform(s: Spectrum, w: ArrayLike, tol: float = 1e-7) -> Union[float, np
     out[~pos] = mean_val
     if pos.any():
         wp = wq[pos]
-        p_max = float(wt[g == 0.0].sum())
-        one_minus_p = max(1.0 - p_max, 0.0)
-        lo = np.zeros(wp.size, dtype=float)
-        with np.errstate(divide="ignore", over="ignore"):
-            bound_w = np.where(wp > 0.0, one_minus_p / wp, mean_gap)
-        hi = np.minimum(mean_gap, bound_w)
-
-        def phi_and_dphi(delta):
-            diff = g[None, :] - delta[:, None]              # g_i − δ
-            den = 1.0 + wp[:, None] * diff                  # >= p_max > 0 on [0, hi]
-            inv_den = 1.0 / den
-            f_val = ((-diff) * inv_den) @ wt                # Σ wt_i (δ − g_i) / (1 + w(g_i − δ))
-            fp_val = (inv_den * inv_den) @ wt               # Φ̃'(δ) > 0
-            return f_val, fp_val
-
-        def phi_only(delta):
-            diff = g[None, :] - delta[:, None]
-            inv_den = 1.0 / (1.0 + wp[:, None] * diff)
-            return ((-diff) * inv_den) @ wt
-
-        # Φ̃ is strictly increasing and strictly convex (Φ̃' > 0, Φ̃'' > 0) on [0, hi]:
-        # starting at delta = hi (where Φ̃(hi) >= 0) gives monotone quadratic
-        # Newton convergence from above without overshooting the root.
-        delta = hi.copy()
-        conv = False
-        for _ in range(16):
-            fv, fpv = phi_and_dphi(delta)
-            lo = np.where(fv < 0.0, np.maximum(lo, delta), lo)
-            hi = np.where(fv > 0.0, np.minimum(hi, delta), hi)
-            exact_hit = fv == 0.0
-            if np.any(exact_hit):
-                lo = np.where(exact_hit, delta, lo)
-                hi = np.where(exact_hit, delta, hi)
-            if np.all((np.abs(fv) <= 1e-14 * np.maximum(hi, mean_gap * 1e-16))
-                      | ((hi - lo) <= 4.0 * np.finfo(float).eps * np.maximum(hi, 1e-300))):
-                conv = True
-                break
-            cand = np.where(fpv > 0.0, delta - fv / np.where(fpv > 0.0, fpv, 1.0), 0.5 * (lo + hi))
-            inside = (cand > lo) & (cand < hi)
-            delta = np.where(inside, cand, 0.5 * (lo + hi))
-        if not conv:
-            for _ in range(55):
-                mid = 0.5 * (lo + hi)
-                fm = phi_only(mid)
-                neg = fm < 0.0
-                lo = np.where(neg, mid, lo)
-                hi = np.where(neg, hi, mid)
-            delta = 0.5 * (lo + hi)
-        fv_final = phi_only(delta)
-        scale = float(lam_max - lam_min) or float(np.abs(nodes).max()) or 1.0
-        if np.any(np.abs(fv_final) > tol * scale):
-            raise DomainError("r_transform: target out of achievable range "
-                              "(no z > λmax realizes this w)")
-        out[pos] = lam_max - delta
+        nodes_max = max(abs(lam_max), abs(lam_min))
+        if nodes_max > 1e300:
+            res_pos = np.empty(wp.size, dtype=float)
+            huge_w = wp > 1e300
+            res_pos[huge_w] = lam_max
+            if np.any(~huge_w):
+                res_s = _r_transform_positive(np.ldexp(nodes, -4), wt, np.ldexp(wp[~huge_w], 4), tol)
+                res_pos[~huge_w] = np.ldexp(res_s, 4)
+            out[pos] = res_pos
+        else:
+            out[pos] = _r_transform_positive(nodes, wt, wp, tol)
     return float(out[0]) if scalar else out.reshape(orig_shape)
 
 
@@ -318,52 +472,101 @@ def s_transform(s: Spectrum, w: ArrayLike, tol: float = 1e-7) -> Union[float, np
     return float(out[0]) if np.ndim(w) == 0 else out.reshape(w_arr.shape)
 
 
+def _inverse_grid(w_max: float, n: int):
+    if not (math.isfinite(w_max) and w_max > 0.0):
+        raise InvalidArgument(f"w_max must be a finite positive number, got {w_max!r}")
+    n = int(n)
+    if n < 2:
+        raise InvalidArgument(f"n must be an integer >= 2, got {n!r}")
+    w_lin = np.linspace(w_max / n, w_max, n)
+    lo_exp = min(1e-15, 0.25 / n)
+    hi_exp = max(lo_exp * 2.0, 0.5 / n)
+    w_log = w_max * np.geomspace(lo_exp, hi_exp, 32)
+    w_log = w_log[w_log < w_lin[0]]
+    return w_log, w_lin
+
+
 def r_inverse(s: Spectrum, value: ArrayLike, w_max: float = 1.0,
               n: int = 2001) -> Union[float, np.ndarray]:
     """w such that R(w) = value — the dual of `r_transform`, for spectral
     DESIGN (choose the coordinate w that realizes a target R).  Scalar or
     array `value`.
 
-    Samples R on (0, w_max], requires monotonicity there (raises otherwise —
-    the inverse is ill-posed; shrink `w_max`), then bisects to machine
-    tightness.  R is analytic with R'(0) = κ₂ > 0, so a monotone window
-    always exists near 0."""
-    ws = np.linspace(w_max / n, w_max, n)
-    rs = r_transform(s, ws)
-    return _monotone_invert(lambda w: r_transform(s, w), ws, rs, value,
-                            "R", w_max)
+    Samples R on (0, w_max] anchored at the exact analytic limit R(0⁺) = m₁,
+    requires monotonicity there (raises otherwise — the inverse is ill-posed;
+    shrink `w_max`), then bisects to machine tightness.  R is analytic with
+    R'(0) = κ₂ > 0, so a monotone window always exists near 0."""
+    nodes, wt = _clean_measure(s, "r_inverse")
+    m1 = _compensated_mean(nodes, wt)
+    w_log, w_lin = _inverse_grid(float(w_max), n)
+    w_pos = np.concatenate([w_log, w_lin])
+    r_pos = r_transform((nodes, wt), w_pos)
+    ws = np.concatenate([[0.0], w_pos])
+    rs = np.concatenate([[m1], r_pos])
+    return _monotone_invert(lambda w: r_transform((nodes, wt), w), ws, rs, len(w_log) + 1,
+                            value, "R", w_max)
 
 
 def s_inverse(s: Spectrum, value: ArrayLike, w_max: float = 1.0,
               n: int = 2001) -> Union[float, np.ndarray]:
     """w such that S(w) = value — the dual of `s_transform` (positive
-    spectra), same contract as `r_inverse`."""
-    ws = np.linspace(w_max / n, w_max, n)
-    rs = s_transform(s, ws)
-    return _monotone_invert(lambda w: s_transform(s, w), ws, rs, value,
-                            "S", w_max)
+    spectra), same contract as `r_inverse` (anchored at S(0⁺) = 1/m₁)."""
+    nodes, wt = _clean_measure(s, "s_inverse")
+    if float(nodes.min()) < 0.0:
+        raise DomainError("s_inverse requires a non-negative spectrum (found negative atom)")
+    m1 = _compensated_mean(nodes, wt)
+    if not (m1 > 0.0):
+        raise DomainError("s_inverse requires a strictly positive first moment (m_1 > 0)")
+    w_log, w_lin = _inverse_grid(float(w_max), n)
+    w_pos = np.concatenate([w_log, w_lin])
+    r_pos = s_transform((nodes, wt), w_pos)
+    ws = np.concatenate([[0.0], w_pos])
+    rs = np.concatenate([[1.0 / m1], r_pos])
+    return _monotone_invert(lambda w: s_transform((nodes, wt), w), ws, rs, len(w_log) + 1,
+                            value, "S", w_max)
 
 
-def _monotone_invert(fn, ws, rs, value, name, w_max):
-    d = np.diff(rs)
-    if not (np.all(d > 0) or np.all(d < 0)):
+def _monotone_invert(fn, ws, rs, lin_start, value, name, w_max):
+    d_lin = np.diff(rs[lin_start:])
+    if not (np.all(d_lin > 0) or np.all(d_lin < 0)):
         raise DomainError(f"{name} is not monotone on (0, {w_max}]: the "
                          "inverse is ill-posed there — shrink w_max")
-    sign = 1.0 if d[0] > 0 else -1.0
-    v = np.atleast_1d(np.asarray(value, float))
-    lo_r, hi_r = min(rs[0], rs[-1]), max(rs[0], rs[-1])
-    if v.min() < lo_r or v.max() > hi_r:
+    sign = 1.0 if d_lin[0] > 0 else -1.0
+    d_all = sign * np.diff(rs)
+    if np.any(d_all < -4.0 * np.finfo(float).eps * np.maximum(np.abs(rs[:-1]), 1.0)):
+        raise DomainError(f"{name} is not monotone on (0, {w_max}]: the "
+                         "inverse is ill-posed there — shrink w_max")
+    rs_mono = sign * np.maximum.accumulate(sign * rs)
+    v_arr = np.asarray(value, float)
+    if not np.all(np.isfinite(v_arr)):
+        raise NonFiniteInput(f"{name}_inverse: target value must be finite")
+    scalar = v_arr.ndim == 0
+    v = v_arr.ravel()
+    lo_r, hi_r = float(min(rs_mono[0], rs_mono[-1])), float(max(rs_mono[0], rs_mono[-1]))
+    if v.size and (float(v.min()) < lo_r or float(v.max()) > hi_r):
         raise DomainError(f"value outside {name}'s range [{lo_r:.6g}, "
                          f"{hi_r:.6g}] on (0, {w_max}]")
-    idx = np.searchsorted(sign * rs, sign * v).clip(1, len(ws) - 1)
-    lo, hi = ws[idx - 1].astype(float), ws[idx].astype(float)
-    for _ in range(60):                                     # machine-tight
-        mid = 0.5 * (lo + hi)
-        below = sign * np.atleast_1d(fn(mid)) < sign * v
-        lo = np.where(below, mid, lo)
-        hi = np.where(below, hi, mid)
+    sv = sign * v
+    sr = sign * rs_mono
+    idx_hi = np.searchsorted(sr, sv, side="left").clip(0, len(ws) - 1)
+    idx_lo = (np.searchsorted(sr, sv, side="right") - 1).clip(0, len(ws) - 1)
+    # Ensure strict enclosure when sv falls strictly between grid levels:
+    idx_lo = np.where(sr[idx_lo] >= sv, np.maximum(idx_lo - 1, 0), idx_lo)
+    idx_hi = np.where(sr[idx_hi] < sv, np.minimum(idx_hi + 1, len(ws) - 1), idx_hi)
+    exact_zero = sv == sr[0]
+    lo = np.where(exact_zero, 0.0, ws[idx_lo].astype(float))
+    hi = np.where(exact_zero, 0.0, np.maximum(ws[idx_hi].astype(float), ws[1]))
+    act = hi > lo
+    if np.any(act):
+        lo_a, hi_a, sv_a = lo[act], hi[act], sv[act]
+        for _ in range(64):
+            mid = np.where((lo_a > 0.0) & (hi_a > 8.0 * lo_a), np.sqrt(lo_a * hi_a), 0.5 * (lo_a + hi_a))
+            below = sign * np.atleast_1d(fn(mid)) < sv_a
+            lo_a = np.where(below, mid, lo_a)
+            hi_a = np.where(below, hi_a, mid)
+        lo[act], hi[act] = lo_a, hi_a
     out = 0.5 * (lo + hi)
-    return float(out[0]) if np.isscalar(value) else out
+    return float(out[0]) if scalar else out.reshape(v_arr.shape)
 
 
 def free_convolution(sA: Spectrum, sB: Spectrum, order: int = 6) -> np.ndarray:

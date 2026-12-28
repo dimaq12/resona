@@ -11,9 +11,18 @@ import numpy as np
 __all__ = ["RavineResult", "RootsResult", "RayleighResult"]
 
 
+def _clean_fr(x) -> _Fr:
+    """Rebuild any Fraction / integer / float with pure Python ``int`` numerator & denominator."""
+    if isinstance(x, _Fr):
+        return _Fr(int(x.numerator), int(x.denominator))
+    if isinstance(x, (int, np.integer)) and not isinstance(x, (bool, np.bool_)):
+        return _Fr(int(x), 1)
+    return _Fr(x)
+
+
 def _isqrt_ceil_frac(r2: _Fr) -> _Fr:
     """Exact rational upper bound R >= sqrt(r2) for non-negative Fraction r2 (never overflows float)."""
-    r2 = _Fr(r2)
+    r2 = _clean_fr(r2)
     if r2 <= 0:
         return _Fr(0)
     num, den = r2.numerator, r2.denominator
@@ -50,8 +59,8 @@ class _ExactComplex:
     __slots__ = ("real", "imag")
 
     def __init__(self, real, imag=0):
-        self.real = _Fr(real)
-        self.imag = _Fr(imag)
+        self.real = _clean_fr(real)
+        self.imag = _clean_fr(imag)
 
     @property
     def re(self) -> _Fr:
@@ -76,7 +85,7 @@ class _ExactComplex:
         if isinstance(other, (bool, np.bool_)):
             return None
         if isinstance(other, (int, np.integer, _Fr)):
-            return _Fr(other), _Fr(0)
+            return _clean_fr(other), _Fr(0, 1)
         if isinstance(other, (float, np.floating)):
             fv = float(other)
             return (_Fr(fv), _Fr(0)) if math.isfinite(fv) else None
@@ -193,6 +202,21 @@ class RootsResult:
     isolating_intervals: Any = None
     engine: str = ""
 
+    def __post_init__(self):
+        if isinstance(self.roots, np.ndarray):
+            r_arr = self.roots.copy()
+            r_arr.setflags(write=False)
+            object.__setattr__(self, "roots", r_arr)
+        if self.multiplicity is not None:
+            m_arr = np.array(self.multiplicity, dtype=int, copy=True)
+            m_arr.setflags(write=False)
+            object.__setattr__(self, "multiplicity", m_arr)
+            object.__setattr__(self, "_cert_multiplicity", tuple(int(v) for v in m_arr))
+        if self.isolating_intervals is not None:
+            iv_tup = tuple(tuple(iv) for iv in self.isolating_intervals)
+            object.__setattr__(self, "isolating_intervals", iv_tup)
+            object.__setattr__(self, "_cert_intervals", iv_tup)
+
     def certifies(self, claimed, multiplicity=None) -> bool:
         """True iff the claimed roots are exactly the certified ones.
 
@@ -223,8 +247,10 @@ class RootsResult:
                 claimed_list = list(claimed)
         else:
             claimed_list = [claimed]
-        mult = list(np.asarray(self.multiplicity, dtype=int))
-        ivs = list(self.isolating_intervals)
+        snap_mult = getattr(self, "_cert_multiplicity", None)
+        mult = list(snap_mult) if snap_mult is not None else list(np.asarray(self.multiplicity, dtype=int))
+        snap_ivs = getattr(self, "_cert_intervals", None)
+        ivs = list(snap_ivs) if snap_ivs is not None else list(self.isolating_intervals)
         exact_ivs = getattr(self, "_exact_intervals", None)
         f64_sep = getattr(self, "_float64_separable", True)
 
@@ -265,18 +291,31 @@ class RootsResult:
             if isinstance(v, _ExactComplex):
                 return v.real if v.imag == 0 else None
             if isinstance(v, Fr):
-                return v
+                return Fr(int(v.numerator), int(v.denominator))
             if isinstance(v, (int, np.integer)):
-                return Fr(int(v))
+                return Fr(int(v), 1)
             if isinstance(v, Decimal):
-                return Fr(v) if v.is_finite() else None
+                if not v.is_finite():
+                    return None
+                num, den = v.as_integer_ratio()
+                return Fr(int(num), int(den))
+            if isinstance(v, np.longdouble):
+                if not np.isfinite(v):
+                    return None
+                if v == 0:
+                    return Fr(0, 1)
+                m_ld, e_ld = np.frexp(v)
+                nm_ld = int(np.finfo(np.longdouble).nmant) + 1
+                man_ld = int(np.ldexp(m_ld, nm_ld))
+                sh_ld = int(e_ld) - nm_ld
+                return Fr(man_ld << sh_ld, 1) if sh_ld >= 0 else Fr(man_ld, 1 << (-sh_ld))
             if isinstance(v, (float, np.floating)):
                 fv = float(v)
                 return Fr(fv) if math.isfinite(fv) else None
             if isinstance(v, (complex, np.complexfloating)):
-                if v.imag != 0.0 or not math.isfinite(v.real):
+                if v.imag != 0 or not np.isfinite(v.real):
                     return None
-                return Fr(float(v.real))
+                return _to_exact_real(v.real)
             return None
 
         def _to_exact_complex(v):
@@ -285,25 +324,16 @@ class RootsResult:
             if isinstance(v, _ExactComplex):
                 return (v.real, v.imag)
             if hasattr(v, "re") and hasattr(v, "im") and not isinstance(v, (int, float, complex, Fr)):
-                return (Fr(v.re), Fr(v.im))
+                r_ex, i_ex = _to_exact_real(v.re), _to_exact_real(v.im)
+                return (r_ex, i_ex) if (r_ex is not None and i_ex is not None) else None
             if isinstance(v, tuple) and len(v) == 2:
-                try:
-                    return (Fr(v[0]), Fr(v[1]))
-                except (TypeError, ValueError):
-                    return None
-            if isinstance(v, Fr):
-                return (v, Fr(0))
-            if isinstance(v, (int, np.integer)):
-                return (Fr(int(v)), Fr(0))
-            if isinstance(v, Decimal):
-                return (Fr(v), Fr(0)) if v.is_finite() else None
-            if isinstance(v, (float, np.floating)):
-                fv = float(v)
-                return (Fr(fv), Fr(0)) if math.isfinite(fv) else None
+                r_ex, i_ex = _to_exact_real(v[0]), _to_exact_real(v[1])
+                return (r_ex, i_ex) if (r_ex is not None and i_ex is not None) else None
             if isinstance(v, (complex, np.complexfloating)):
-                zr, zi = float(v.real), float(v.imag)
-                return (Fr(zr), Fr(zi)) if (math.isfinite(zr) and math.isfinite(zi)) else None
-            return None
+                r_ex, i_ex = _to_exact_real(v.real), _to_exact_real(v.imag)
+                return (r_ex, i_ex) if (r_ex is not None and i_ex is not None) else None
+            r_ex = _to_exact_real(v)
+            return (r_ex, Fr(0, 1)) if r_ex is not None else None
 
         hits = [0] * len(ivs)
         for k, z in enumerate(claimed_list):

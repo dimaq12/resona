@@ -13,7 +13,7 @@ from typing import NamedTuple, Sequence
 
 import numpy as np
 
-from .errors import InvalidArgument, NonFiniteInput
+from .errors import InvalidArgument, NonFiniteInput, PrecisionLoss
 
 _LEGGAUSS_64 = np.polynomial.legendre.leggauss(64)
 
@@ -117,37 +117,60 @@ def _d_transform(z: np.ndarray, bulk: np.ndarray, rows: int, cols: int):
 
 def _shrink_values(s: np.ndarray, m: int, n: int, mode: str, sigma, eps: float) -> np.ndarray:
     """Shrunk singular values η(s) of one m×n matrix (s descending, host float64)."""
+    if s.size == 0:
+        return s.copy()
+    s_scale = float(s[0])
+    if s_scale <= 0.0:
+        return np.zeros_like(s)
+    if sigma is not None:
+        sig_f = float(sigma)
+        if sig_f >= s_scale:
+            return np.zeros_like(s)
+        sigma_u = sig_f / s_scale
+    else:
+        sigma_u = None
+    s_u = s / s_scale
     d, D = min(m, n), max(m, n)
     beta = d / D
-    lam = s ** 2 / D
-    if sigma is None:
+    lam = s_u ** 2 / D
+    if sigma_u is None:
         fit = _mp_fit(lam, d, D, (32.0 * eps) ** 2)
         sigma2, edge, r = fit.sigma2, fit.edge, min(fit.spikes, d - 1)
     else:
-        sigma2 = float(sigma) ** 2
+        sigma2 = sigma_u ** 2
         edge = sigma2 * (1 + np.sqrt(beta)) ** 2
         r = min(int(np.sum(lam > edge)), d - 1)
     if sigma2 == 0.0:                            # noiseless: keep every mode above round-off
-        return np.where(s > 32.0 * eps * float(s.max()), s, 0.0)
-    scale = np.sqrt(sigma2 * D)                  # σ√D: the unit of the MP edge 1 + √β
+        eta_u = np.where(s_u > 32.0 * eps, s_u, 0.0)
+        with np.errstate(under="ignore"):
+            return eta_u * s_scale
+    mp_scale = np.sqrt(sigma2 * D)               # σ√D: the unit of the MP edge 1 + √β
     if mode == "hard":
-        return np.where(lam > sigma2 * _gd_lambda2(beta), s, 0.0)
-    if mode == "soft":
-        return np.maximum(s - np.sqrt(edge * D), 0.0)
-    if mode == "gavish_donoho":
-        y = s / scale
+        eta_u = np.where(lam > sigma2 * _gd_lambda2(beta), s_u, 0.0)
+    elif mode == "soft":
+        eta_u = np.maximum(s_u - np.sqrt(edge * D), 0.0)
+    elif mode == "gavish_donoho":
+        y = s_u / mp_scale
         above = y > 1 + np.sqrt(beta)
         ya = np.where(above, y, 2.0 + beta)      # placeholder keeps the sqrt real
         eta = np.sqrt(np.maximum((ya ** 2 - beta - 1) ** 2 - 4 * beta, 0.0)) / ya
-        return np.where(above, scale * eta, 0.0)
-    eta = np.zeros_like(s)                       # optshrink
-    if r > 0:
-        z, bulk = s[:r], s[r:]
-        Dz, dDz = _d_transform(z, bulk, m - r, n - r)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            w = -2.0 * Dz / dDz
-        eta[:r] = np.clip(np.nan_to_num(w, nan=0.0, posinf=0.0, neginf=0.0), 0.0, z)
-    return eta
+        eta_u = np.where(above, mp_scale * eta, 0.0)
+    else:
+        eta_u = np.zeros_like(s_u)               # optshrink
+        if r > 0:
+            z, bulk = s_u[:r], s_u[r:]
+            Dz, dDz = _d_transform(z, bulk, m - r, n - r)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                w = -2.0 * Dz / dDz
+            bad = (~np.isfinite(Dz)) | (~np.isfinite(dDz)) | (dDz == 0.0) | (~np.isfinite(w))
+            if np.any(bad):
+                b_max = float(bulk[0]) if bulk.size else 0.0
+                if np.any(bad & (z > b_max * (1.0 + 16.0 * eps))):
+                    raise PrecisionLoss("OptShrink D-transform evaluation lost numerical precision")
+                w = np.where(bad, 0.0, w)
+            eta_u[:r] = np.clip(w, 0.0, z)
+    with np.errstate(under="ignore"):
+        return eta_u * s_scale
 
 
 
@@ -178,11 +201,14 @@ def shrink_weights(singular_values, shape, *, method: str = "gavish_donoho",
         from .errors import NonFiniteInput
         raise NonFiniteInput("singular values must be finite")
     eps = float(np.finfo(np.float64).eps)
-    if s[0] == 0.0:
+    if s[0] <= 0.0:
         return np.zeros_like(s)
-    eta = _shrink_values(s, m, n, method, noise_sigma, eps)
-    if rtol is not None and noise_sigma is None and float(np.median(s)) == 0.0:
-        eta = np.where(s > float(rtol) * s[0], s, 0.0)
+    s_scale = float(s[0])
+    s_u = s / s_scale
+    sig_u = None if noise_sigma is None else float(noise_sigma) / s_scale if float(noise_sigma) < s_scale else 1.0
+    eta_u = _shrink_values(s_u, m, n, method, sig_u, eps)
+    if rtol is not None and noise_sigma is None and float(np.median(s_u)) == 0.0:
+        eta_u = np.where(s_u > float(rtol), s_u, 0.0)
     with np.errstate(divide="ignore", invalid="ignore"):
-        w = np.where(s > 0, eta / np.where(s > 0, s, 1.0), 0.0)
+        w = np.where(s_u > 0, eta_u / np.where(s_u > 0, s_u, 1.0), 0.0)
     return np.clip(w, 0.0, 1.0)

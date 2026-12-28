@@ -60,7 +60,7 @@ def test_defect_jump_preserves_complex():
     J = np.array([[0.0, 1.0], [-1.0, 0.0]])
     out = defect_jump(D_n, J, 1)
     assert np.iscomplexobj(out)
-    assert np.allclose(out, J @ D_n)
+    assert np.allclose(out, J @ (D_n + J @ D_n))
     assert np.any(out.imag != 0)
 
 

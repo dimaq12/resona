@@ -51,7 +51,7 @@ def polynomial_roots_exact(coeffs, target_digits=15, cluster_tol="auto") -> Root
 
     from .._core.errors import DomainError, ResonaError, ShapeError
     from ._exact_roots import certify_polynomial
-    from ._solve_v5 import _exact_coeff, _p_strip, _yun_square_free
+    from ._solve_v5 import _exact_coeff, _p_strip, _verify_yun_factors, _yun_square_free
 
     if isinstance(target_digits, bool) or not isinstance(target_digits, (int, np.integer)) or target_digits < 1:
         raise InvalidArgument(f"polynomial_roots_exact: target_digits must be an int >= 1, got {target_digits!r}")
@@ -72,6 +72,7 @@ def polynomial_roots_exact(coeffs, target_digits=15, cluster_tol="auto") -> Root
         raise DomainError("polynomial_roots_exact needs a polynomial of degree >= 1"
                           + (" (got the zero polynomial)" if not exact else ""))
     factors = _yun_square_free(exact)
+    _verify_yun_factors(exact, factors)
     res = certify_polynomial(exact, factors, int(target_digits), cluster_tol)
 
     from fractions import Fraction as _Fr
@@ -162,6 +163,10 @@ def polynomial_roots_exact(coeffs, target_digits=15, cluster_tol="auto") -> Root
                         break
                 if not f64_separable:
                     break
+                # Strictly non-real complex acceptance discs must not touch the real axis
+                if ciy * ciy <= Ri * Ri:
+                    f64_separable = False
+                    break
                 # Also disjoint from every padded real acceptance segment [lo_pad, hi_pad] x {0}
                 for lo_j, hi_j in real_pads:
                     dx = (lo_j - cix) if cix < lo_j else ((cix - hi_j) if cix > hi_j else _Fr(0))
@@ -185,7 +190,7 @@ def polynomial_roots_exact(coeffs, target_digits=15, cluster_tol="auto") -> Root
               + f" (largest Sturm coefficient {res['sturm_bits']} bits)")
     out_res = RootsResult(roots=roots, q=int(res["q"]), dps=int(res["dps"]), cluster_tol=float(res["threshold"]),
                           multiplicity=np.array([t[2] for t in allr], dtype=int),
-                          isolating_intervals=iso_ivs, engine=engine)
+                          isolating_intervals=tuple(tuple(iv) for iv in iso_ivs), engine=engine)
     object.__setattr__(out_res, "_exact_intervals", tuple(t[4] for t in allr))
     object.__setattr__(out_res, "_exact_roots", tuple(t[0] for t in allr))
     object.__setattr__(out_res, "_float64_separable", bool(f64_separable))
@@ -297,15 +302,18 @@ def nonsmooth_ravine(func, x0, *, memory_rank=32, alpha=2.0, step_rule="ralgb5",
 
     if verify_quasidiff:
         qd = check(run["x_best"])
-        if qd["refuted"] and budget.iters_left() and budget.calls_left():
-            # leave the false stationary point once along the witness (doubling search for the
-            # step scale, which a point with f'(x; d*) < 0 does not reveal) and minimise again
+        for _esc in range(4):
+            if not (qd["refuted"] and budget.iters_left() and budget.calls_left()):
+                break
+            # Leave the false stationary point along the strict descent witness (backtracking +
+            # forward doubling search comparing f(x + t*w) < f(x) directly) and continue minimising.
             x = run["x_best"]
             f_prev, x_prev = run["f_best"], x
             w = qd["witness"]
-            t = qd.pop("_step", None) or math.sqrt(_EPS) * max(_safe_norm(x), run["h_scale"])
+            t0 = qd.pop("_step", None) or math.sqrt(_EPS) * max(_safe_norm(x), run["h_scale"])
+            t = t0
             x_esc, f_esc = x, math.inf
-            # no decrease at this step: the scale of the descent region is smaller; walk down first
+            decreased = False
             for _ in range(64):
                 if not budget.calls_left():
                     break
@@ -314,10 +322,29 @@ def nonsmooth_ravine(func, x0, *, memory_rank=32, alpha=2.0, step_rule="ralgb5",
                 budget.calls += 1
                 if f1 < f_esc:
                     x_esc, f_esc = x_try, f1
-                if f1 < f_prev or t < 1e-300 * max(_safe_norm(x), 1e-300):
+                if f1 < f_prev:
+                    decreased = True
+                    break
+                if t < 1e-300 * max(_safe_norm(x), 1e-300):
                     break
                 t *= 2.0 ** -16
-            ft = None
+            if not decreased and budget.calls_left():
+                tu = t0 * 16.0
+                t_cap = 1e6 * max(_safe_norm(x), run["h_scale"], 1.0)
+                for _ in range(32):
+                    if not budget.calls_left() or tu > t_cap:
+                        break
+                    x_try = x + tu * w
+                    fu = _call(func, x_try, d)[0]
+                    budget.calls += 1
+                    if fu < f_esc:
+                        x_esc, f_esc = x_try, fu
+                    if fu < f_prev:
+                        t = tu
+                        decreased = True
+                        break
+                    tu *= 16.0
+            ft = f_esc if decreased else None
             for _ in range(200):
                 if not budget.calls_left():
                     break
@@ -332,9 +359,10 @@ def nonsmooth_ravine(func, x0, *, memory_rank=32, alpha=2.0, step_rule="ralgb5",
                 if f2 < f_esc:
                     x_esc, f_esc = x_try, f2
             if budget.iters_left() and budget.calls_left():
-                # first step shorter than the escape and not a dyadic fraction of it, so the
-                # r-algorithm cannot step straight back onto the refuted point
-                run = run_ravine(func, x + t * w, h0=t * _GOLDEN, **kw)
+                # First step shorter than the escape and not a dyadic fraction of it, so the
+                # r-algorithm cannot step straight back onto the refuted point.
+                x_start = x_esc if f_esc < f_prev else (x + t * w)
+                run = run_ravine(func, x_start, h0=t * _GOLDEN, **kw)
                 stalled = stalled or run["stalled"]
                 if f_esc < run["f_best"]:
                     run["x_best"], run["f_best"] = x_esc, f_esc
@@ -345,10 +373,14 @@ def nonsmooth_ravine(func, x0, *, memory_rank=32, alpha=2.0, step_rule="ralgb5",
                 else:
                     run["stop_reason"] = "max_calls"
                     qd = dict(refuted=False, witness=None, cert_level="refute_only", rate=0.0)
+                    break
+                if not (run["f_best"] < f_prev):
+                    break
             else:
                 if f_esc < run["f_best"]:
                     run["x_best"], run["f_best"] = x_esc, f_esc
                 run["stop_reason"] = "max_calls" if not budget.calls_left() else "max_iter"
+                break
     if qd is not None:
         qd.pop("_step", None)
     reason = run["stop_reason"]

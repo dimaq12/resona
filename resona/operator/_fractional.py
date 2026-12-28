@@ -96,6 +96,45 @@ def _check_branch(ev, n):
     return scale
 
 
+def _check_dense_accretive_and_zero_defect(M_host: np.ndarray, eps_M: float) -> None:
+    """Verify accretivity Re(x^H A x) >= 0 and non-defectiveness of any zero eigenvalue
+    (ker(A) == ker(A^2), ruling out nilpotent Jordan blocks like [[0, 1], [0, 0]])."""
+    n = M_host.shape[0]
+    if n == 0:
+        return
+    amax = float(np.max(np.abs(M_host)))
+    if amax == 0.0:
+        return
+    _, e2 = math.frexp(amax)
+    if np.iscomplexobj(M_host):
+        A_s = np.ldexp(M_host.real, -e2) + 1j * np.ldexp(M_host.imag, -e2)
+    else:
+        A_s = np.ldexp(M_host, -e2)
+    sym_eigs = np.linalg.eigvalsh(0.5 * (A_s + A_s.conj().T))
+    min_eig = float(sym_eigs[0])
+    tol_acc = 10.0 * eps_M * math.sqrt(n)
+    if min_eig < -tol_acc:
+        raise DomainError(
+            f"A is not accretive: min eigenvalue of (A + Aᴴ)/2 is {math.ldexp(min_eig, e2):.3g} < 0; "
+            "A^β requires Re⟨Ax, x⟩ ≥ 0 and no defective zero Jordan block"
+        )
+    if min_eig <= tol_acc:
+        # Accretive boundary: ensure any zero mode is semisimple (ker(A_s) == ker(A_s^2)),
+        # i.e. A_s restricted to im(A_s) is injective.
+        U, sv, _ = np.linalg.svd(A_s, full_matrices=False)
+        tol_k = 16.0 * n * eps_M
+        r1 = int(np.sum(sv > tol_k))
+        if r1 < n:
+            if r1 == 0:
+                raise DomainError("non-zero matrix collapsed below working precision")
+            sv_im = np.linalg.svd(A_s @ U[:, :r1], compute_uv=False)
+            if int(np.sum(sv_im > tol_k)) < r1:
+                raise DomainError(
+                    "A has a defective zero eigenvalue (nilpotent Jordan block: ker(A) != ker(A^2)); "
+                    "A^β is undefined on defective zero modes"
+                )
+
+
 def _dense_shift_apply(M):
     """(shift, x) ↦ A (shift I + A)⁻¹ x for a dense numpy matrix; spectrum for the checks."""
     n = M.shape[0]
@@ -113,6 +152,7 @@ def _dense_shift_apply(M):
             return V @ (r[:, None] * c if c.ndim == 2 else r * c)
         shift_apply.modes = (lam0, lambda x: VH @ x)
         return shift_apply, lam.astype(complex)
+    _check_dense_accretive_and_zero_defect(M, EPS)
     ev = np.linalg.eigvals(M)
     eye = np.eye(n)
 
@@ -149,6 +189,18 @@ def _device_dense_shift_apply(M, xp):
         return shift_apply, lam_h.astype(complex)
     eigvals = getattr(xp.mod.linalg, "eigvals", None)
     solve = getattr(xp.mod.linalg, "solve", None)
+    eigvalsh_dev = getattr(xp.mod.linalg, "eigvalsh", None)
+    if eigvalsh_dev is not None and nM > 0:
+        _, e2_d = math.frexp(float(nM))
+        M_sd = _pow2_scale(M, -e2_d)
+        MH_sd = xp.conj(M_sd).T
+        min_hd = float(np.min(np.asarray(xp.host(eigvalsh_dev(0.5 * (M_sd + MH_sd))))))
+        if min_hd < -10.0 * eps_M * math.sqrt(n):
+            raise DomainError(
+                f"A is not accretive: min eigenvalue of (A + Aᴴ)/2 is {math.ldexp(min_hd, e2_d):.3g} < 0"
+            )
+        if min_hd <= 10.0 * eps_M * math.sqrt(n) and n <= 512:
+            _check_dense_accretive_and_zero_defect(np.asarray(xp.host(M_sd)), eps_M)
     if eigvals is None or solve is None:
         return None
     ev = np.asarray(xp.host(eigvals(M))).astype(complex)
@@ -235,11 +287,13 @@ def _matrix_free_shift_apply(mv, N, rtol, like=None):
             return user_mv(u if _xp(u) is not None else _put(np.asarray(u), like))
     eps_w = EPS if xp is None else float(np.finfo(np.result_type(_dtype_of(like), np.float32)).eps)
     hermitian = _adjoint_probe(mv, N, like=like, cplx=cplx) <= 64.0 * eps_w * math.sqrt(N)
-    tol = max(1e-3 * rtol, 1e-15)
+    tol = max(1e-3 * rtol, 10.0 * eps_w)
     put = (lambda a: a) if xp is None else (lambda a: _put(a, like))
     if N <= 3:
         cols = [np.asarray(_host(mv(put(np.eye(N)[:, j])))) for j in range(N)]
         M = np.column_stack(cols)
+        if not hermitian:
+            _check_dense_accretive_and_zero_defect(M, eps_w)
         ev = np.linalg.eigvalsh(0.5 * (M + M.conj().T)).astype(complex) if hermitian \
             else np.linalg.eigvals(M)
     elif hermitian:
@@ -696,7 +750,12 @@ def fractional_power(A, exponent, v, *, n_nodes=None, rtol=None, certify=True):
     mv_op = _operator_matvec(A_work, N, like=like)
     lmax = _check_branch(np.asarray(ev), N)
     L = math.log(1.0 / rtol) + math.log(4.0) - math.log(beta) - math.log1p(-beta)
-    if lmax == 0.0:                            # A = 0: every mode is a zero mode
+    if lmax == 0.0:
+        if op_sc > 0.0:
+            raise DomainError(
+                "A is non-zero yet has zero spectral radius (nilpotent / defective zero Jordan block); "
+                "A^β is undefined"
+            )
         y = _zeros(tuple(vh.shape), _dtype_of(vh), like)
         return FractionalPowerResult(y=_out(y, ref), exponent=beta, n_nodes=0, h=0.0,
                                      window=(0.0, 0.0), estimate=0.0 if certify else None,

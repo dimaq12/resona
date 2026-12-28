@@ -479,7 +479,7 @@ $$
 D_n = c_1 (1 - 2^{-p}) n^{-p} + O(n^{-p'}), \qquad \hat{p} = \log_2 \frac{\|D_n\|}{\|D_{2n}\|} = p + O(n^{-(p' - p)}),
 $$
 
-allowing `defect.richardson_extrapolate` to cancel $c_1 n^{-p}$ via $P_n^{\text{Rich}} = (2^p P_{2n} - P_n)/(2^p - 1)$ and `defect.richardson_limit` to execute the full Neville–Romberg extrapolation tableau across a geometric mesh ladder (for linear fixed-point iterations $x_{k+1} = J x_k + b$, `defect.convergence_order_jumps` exploits the exact propagation identity $D_{2n} = J^n D_n$).
+allowing `defect.richardson_extrapolate` to cancel $c_1 n^{-p}$ via $P_n^{\text{Rich}} = (2^p P_{2n} - P_n)/(2^p - 1)$ and `defect.richardson_limit` to execute the full Neville–Romberg extrapolation tableau across a geometric mesh ladder (for linear fixed-point iterations $x_{k+1} = J x_k + b$, `defect.convergence_order_jumps` exploits the exact propagation identity $D_{2n} = J^n(I + J^n) D_n$).
 
 Beyond convergence acceleration, $D_n$ is a direct spectroscopic probe of the underlying differential generator. Consider $n$ steps of backward Euler $(I + \frac{t}{n} A)^{-n} u_0$ approximating the semigroup $e^{-tA} u_0$ of $\partial_t u = -Au$. Expanding $(I + \frac{t}{n} A)^{-n} = \exp\bigl(-n \log(I + \frac{t}{n} A)\bigr) = \exp\bigl(-tA + \frac{t^2}{2n} A^2 + O(n^{-2})\bigr)$ gives
 

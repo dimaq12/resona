@@ -19,7 +19,7 @@ dequantizable-vs-quantum, easy-vs-hard, from the signal itself.
 """
 from __future__ import annotations
 
-from .._core.errors import DomainError, InvalidArgument, NonFiniteInput, OperatorAccessError, ShapeError
+from .._core.errors import DomainError, InvalidArgument, NonFiniteInput, OperatorAccessError, ShapeError, UnsupportedType
 
 import functools
 import math
@@ -323,7 +323,7 @@ def mp_spikes(X, center: bool = False) -> MPSpikes:
     it reads 0 spikes unless it is noiseless.  An empty matrix or non-finite
     entries raise ValueError.
     """
-    from .._core._backend import _asarray, _host, _mean0, _svdvals, _xp
+    from .._core._backend import _asarray, _astype, _dtype_of, _host, _mean0, _svdvals, _xp
     if hasattr(X, "toarray"):
         X = X.toarray()
     X = _asarray(X)
@@ -333,6 +333,16 @@ def mp_spikes(X, center: bool = False) -> MPSpikes:
     if m == 0 or n == 0:
         raise ShapeError(f"mp_spikes needs a non-empty data matrix, got shape {(m, n)}")
     xp = _xp(X)
+    dt = _dtype_of(X)
+    if dt == object or not (np.issubdtype(dt, np.number) or dt == np.bool_):
+        raise UnsupportedType(f"mp_spikes needs a numeric data matrix, got dtype {dt}")
+    if xp is None:
+        if not np.issubdtype(X.dtype, np.inexact):
+            X = X.astype(np.float64)
+        elif X.dtype == np.float16:
+            X = X.astype(np.float32)
+    elif dt.kind in "biu" or dt == np.float16:
+        X = _astype(X, np.float64 if dt.kind in "biu" else np.float32)
     if not _all_finite(X, xp):
         raise NonFiniteInput("mp_spikes: X contains non-finite entries")
     if center:

@@ -477,25 +477,46 @@ def test_defect_subtraction_is_owned_object():
 
 
 def test_defect_jump_exact_on_known_iteration():
-    """defect_jump: D_{2n} = J^n · D_n — verify on scaled identity iteration."""
+    """defect_jump: D_{2n} = x_{2n} − x_{4n} = J^n (I + J^n) D_n on x_{k+1} = J x_k + b."""
     from resona.defect import defect, defect_jump
-    D_n = np.array([3.0, 5.0, 7.0])
-    J = 0.5 * np.eye(3)
-    n = 4
-    D_2n = defect_jump(D_n, J, n)
-    # J^n · D_n = (0.5^4) * D_n
-    expected = D_n * (0.5 ** n)
-    np.testing.assert_allclose(D_2n, expected, atol=1e-14)
+    # 1. Coupled 2x2 non-normal J with non-zero shift b
+    J = np.array([[0.6, 0.8], [0.0, -0.5]])
+    b = np.array([1.25, -0.75])
+    x0 = np.array([2.0, -3.0])
+    for n in (1, 2, 4):
+        xs = [x0]
+        for _ in range(4 * n):
+            xs.append(J @ xs[-1] + b)
+        D_n = defect(xs[n], xs[2 * n])
+        D_2n_actual = defect(xs[2 * n], xs[4 * n])
+        D_2n_pred = defect_jump(D_n, J, n)
+        np.testing.assert_allclose(D_2n_pred, D_2n_actual, rtol=1e-13, atol=1e-14)
+    # 2. Periodic J = -I with non-zero shift b: at n=1, D_1 != 0 while D_2 = x_2 - x_4 = 0
+    J_neg = -np.eye(2)
+    xs_neg = [x0]
+    for _ in range(4):
+        xs_neg.append(J_neg @ xs_neg[-1] + b)
+    D_1 = defect(xs_neg[1], xs_neg[2])
+    assert np.linalg.norm(D_1) > 1.0
+    np.testing.assert_allclose(defect_jump(D_1, J_neg, 1), defect(xs_neg[2], xs_neg[4]), atol=1e-15)
+    np.testing.assert_allclose(defect_jump(D_1, J_neg, 1), np.zeros(2), atol=1e-15)
 
 
 def test_defect_jump_callable_matvec():
-    """defect_jump with callable J (matvec) — same result as matrix J."""
-    from resona.defect import defect_jump
-    D_n = np.array([2.0, -1.0, 4.0])
-    J = np.array([[0.5, 0, 0], [0, 0.5, 0], [0, 0, 0.5]])
-    result_mat = defect_jump(D_n, J, 3)
-    result_mv = defect_jump(D_n, lambda x: J @ x, 3)
-    np.testing.assert_allclose(result_mat, result_mv, atol=1e-14)
+    """defect_jump with callable J (matvec) matches matrix J and actual x_{2n} − x_{4n}."""
+    from resona.defect import defect, defect_jump
+    J = np.array([[0.5, -0.25, 0.1], [0.0, -0.4, 0.3], [0.0, 0.0, 0.25]])
+    b = np.array([0.5, -1.0, 2.0])
+    xs = [np.array([2.0, -1.0, 4.0])]
+    n = 3
+    for _ in range(4 * n):
+        xs.append(J @ xs[-1] + b)
+    D_n = defect(xs[n], xs[2 * n])
+    target = defect(xs[2 * n], xs[4 * n])
+    result_mat = defect_jump(D_n, J, n)
+    result_mv = defect_jump(D_n, lambda x: J @ x, n)
+    np.testing.assert_allclose(result_mat, target, rtol=1e-13, atol=1e-14)
+    np.testing.assert_allclose(result_mv, target, rtol=1e-13, atol=1e-14)
 
 
 # ── free heat flow (burgers_density) ──

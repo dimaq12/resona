@@ -39,16 +39,33 @@ def lift_rank(signal: Sequence, k: int = 60) -> float:
     Needs at least ``2*k - 1`` samples to fill the (k × k) Hankel window; a
     shorter signal builds a degenerate/empty operator and is rejected.  A
     constant or all-zero signal has no trajectory structure → NaN."""
-    s = np.asarray(signal, float)
-    if len(s) < 2 * k - 1:
+    x = np.asarray(signal, float)
+    if len(x) < 2 * k - 1:
         raise ShapeError(f"lift_rank needs len(signal) >= 2*k-1 = {2 * k - 1} "
-                         f"for window k={k}, got {len(s)}")
-    s = (s - s.mean()) / (s.std() + 1e-12)
-    H = np.lib.stride_tricks.sliding_window_view(s[:2 * k - 1], k)   # Hankel view, no copy
-    s2 = np.linalg.svd(H, compute_uv=False) ** 2
-    if (s2 ** 2).sum() < 1e-30:                      # constant/zero signal → no chart
+                         f"for window k={k}, got {len(x)}")
+    w = x[:2 * k - 1]
+    if not np.all(np.isfinite(w)):
         return float("nan")
-    return float(s2.sum() ** 2 / (s2 ** 2).sum())
+    w_max = float(np.max(np.abs(w)))
+    if w_max == 0.0:
+        return float("nan")
+    _, e_w = math.frexp(w_max)
+    ws = np.ldexp(w, -e_w)
+    if float(np.max(ws)) == float(np.min(ws)):
+        return float("nan")
+    u = ws - ws[0]
+    x_c = u - u.mean()
+    scale = float(np.max(np.abs(x_c)))
+    if not (scale > 0.0 and math.isfinite(scale)):
+        return float("nan")
+    x_c = x_c / scale
+    H = np.lib.stride_tricks.sliding_window_view(x_c, k)   # Hankel view, no copy
+    sv = np.linalg.svd(H, compute_uv=False)
+    if sv.size == 0 or not (sv[0] > 0.0 and math.isfinite(sv[0])):
+        return float("nan")
+    sv = sv / sv[0]
+    s2 = sv * sv
+    return float((s2.sum() ** 2) / (s2 * s2).sum())
 
 
 def is_extractable(signal: Sequence, windows: Sequence[int] = (20, 40, 80, 120),

@@ -73,7 +73,10 @@ def _save_matrix(Z, slices):
     M = np.zeros((d, d))
     I = np.eye(d)
     for s in slices:
-        if s.size < 2:
+        if s.size == 0:
+            continue
+        if s.size == 1:
+            M += (1.0 / n) * I
             continue
         Zs = Z[s]
         mu = Zs.mean(axis=0)

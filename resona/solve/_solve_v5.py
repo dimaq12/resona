@@ -33,7 +33,10 @@ information — no method recovers it; the result is then capped by the data
 """
 from __future__ import annotations
 
+import math
+import numbers
 import warnings
+from decimal import Decimal
 from fractions import Fraction
 from typing import Callable, Sequence
 
@@ -47,18 +50,73 @@ from .._core.errors import (DomainError, InvalidArgument, NonFiniteInput, Operat
 __all__ = ["exact_poly", "catastrophe_solve", "rayleigh_polish"]
 
 
+def _canonical_fraction(val, caller: str = "catastrophe_solve") -> Fraction:
+    """Exact Fraction with pure built-in Python ``int`` numerator and denominator.
+
+    Handles built-in ``int``, NumPy narrow/wide integer scalars (``int8``..``uint64``),
+    ``Fraction`` instances whose numerator/denominator may hold fixed-width NumPy ints,
+    ``Decimal``, 80-bit/128-bit ``np.longdouble`` (preserving all extended mantissa bits
+    without float64 truncation), ``float`` / ``np.floating`` (``float16``, ``float32``,
+    ``float64``), and ``mpmath.mpf``.
+    """
+    if isinstance(val, (bool, np.bool_)):
+        raise UnsupportedType(f"{caller}: boolean value {val!r} is not a numeric coefficient")
+    if isinstance(val, Fraction):
+        return Fraction(int(val.numerator), int(val.denominator))
+    if isinstance(val, (int, np.integer)):
+        return Fraction(int(val), 1)
+    if isinstance(val, Decimal):
+        if not val.is_finite():
+            raise NonFiniteInput(f"{caller}: non-finite value {val!r}")
+        num, den = val.as_integer_ratio()
+        return Fraction(int(num), int(den))
+    if isinstance(val, np.longdouble):
+        if not np.isfinite(val):
+            raise NonFiniteInput(f"{caller}: non-finite value {val!r}")
+        if val == 0:
+            return Fraction(0, 1)
+        m, e = np.frexp(val)
+        nmant = int(np.finfo(np.longdouble).nmant) + 1
+        man_int = int(np.ldexp(m, nmant))
+        sh = int(e) - nmant
+        return Fraction(man_int << sh, 1) if sh >= 0 else Fraction(man_int, 1 << (-sh))
+    if isinstance(val, (float, np.floating)):
+        fv = float(val)
+        if not math.isfinite(fv):
+            raise NonFiniteInput(f"{caller}: non-finite value {val!r}")
+        num, den = fv.as_integer_ratio()
+        return Fraction(int(num), int(den))
+    if hasattr(val, "_mpf_"):
+        sign, man, exp, _ = val._mpf_
+        if man == 0 and exp != 0:
+            # mpmath inf / nan sentinel encodings have man == 0 with non-zero special exp
+            try:
+                fv = float(val)
+            except OverflowError:
+                fv = 0.0
+            if not math.isfinite(fv):
+                raise NonFiniteInput(f"{caller}: non-finite value {val!r}")
+        man_i = -int(man) if sign else int(man)
+        exp_i = int(exp)
+        return Fraction(man_i << exp_i, 1) if exp_i >= 0 else Fraction(man_i, 1 << (-exp_i))
+    if isinstance(val, numbers.Rational):
+        return Fraction(int(val.numerator), int(val.denominator))
+    raise UnsupportedType(f"{caller}: unsupported value {val!r}")
+
+
 def exact_poly(roots: Sequence) -> list[Fraction]:
     """Exact (Fraction) coefficients, highest-first, of ∏(x − root).
 
     Accepts ints / Fractions (exact in → exact out) or floats (exact in the
     float's binary value).
     """
-    c = [Fraction(1)]
+    c = [Fraction(1, 1)]
     for r in roots:
-        new = [Fraction(0)] * (len(c) + 1)
+        rf = _canonical_fraction(r, caller="exact_polynomial")
+        new = [Fraction(0, 1)] * (len(c) + 1)
         for i in range(len(c)):
-            new[i] += c[i]                   # c · x   (raise degree)
-            new[i + 1] -= Fraction(r) * c[i]  # − r · c
+            new[i] += c[i]            # c · x   (raise degree)
+            new[i + 1] -= rf * c[i]   # − r · c
         c = new
     return c
 
@@ -72,7 +130,8 @@ class _GaussQ:
     __slots__ = ("re", "im")
 
     def __init__(self, re, im=0):
-        self.re, self.im = Fraction(re), Fraction(im)
+        self.re = re if (type(re) is Fraction and type(re.numerator) is int and type(re.denominator) is int) else _canonical_fraction(re)
+        self.im = im if (type(im) is Fraction and type(im.numerator) is int and type(im.denominator) is int) else _canonical_fraction(im)
 
     @staticmethod
     def _of(x):
@@ -133,18 +192,7 @@ class _GaussQ:
 
 def _real_floating_to_fraction(x) -> Fraction:
     """Exact rational value of any Python float or NumPy floating scalar (including 80-bit np.longdouble)."""
-    if not np.isfinite(x):
-        raise NonFiniteInput(f"catastrophe_solve: non-finite coefficient {x!r}")
-    if hasattr(x, "as_integer_ratio"):
-        num, den = x.as_integer_ratio()
-        return Fraction(int(num), int(den))
-    m, e = np.frexp(x)
-    if m == 0:
-        return Fraction(0)
-    nmant = int(np.finfo(type(x)).nmant) + 1
-    man_int = int(np.ldexp(m, nmant))
-    sh = int(e) - nmant
-    return Fraction(man_int << sh, 1) if sh >= 0 else Fraction(man_int, 1 << (-sh))
+    return _canonical_fraction(x, caller="catastrophe_solve")
 
 
 def _exact_coeff(c):
@@ -154,29 +202,25 @@ def _exact_coeff(c):
     types such as ``np.longdouble``) is taken at its exact binary value; a complex
     number by its real and imaginary parts.  Non-finite values raise NonFiniteInput."""
     if isinstance(c, _GaussQ):
-        return c if c.im else c.re
+        re_fr = _canonical_fraction(c.re, caller="catastrophe_solve")
+        im_fr = _canonical_fraction(c.im, caller="catastrophe_solve")
+        return _GaussQ(re_fr, im_fr) if im_fr else re_fr
     if hasattr(c, "re") and hasattr(c, "im") and not isinstance(c, (int, float, complex, Fraction)):
-        re_fr, im_fr = Fraction(c.re), Fraction(c.im)
+        re_fr = _canonical_fraction(c.re, caller="catastrophe_solve")
+        im_fr = _canonical_fraction(c.im, caller="catastrophe_solve")
         return _GaussQ(re_fr, im_fr) if im_fr else re_fr
     if isinstance(c, (bool, np.bool_)):
-        return Fraction(int(c))
+        raise UnsupportedType(f"catastrophe_solve: unsupported boolean coefficient {c!r}")
     if isinstance(c, (complex, np.complexfloating)):
-        re_fr = _real_floating_to_fraction(c.real)
-        im_fr = _real_floating_to_fraction(c.imag)
+        re_fr = _canonical_fraction(c.real, caller="catastrophe_solve")
+        im_fr = _canonical_fraction(c.imag, caller="catastrophe_solve")
         return _GaussQ(re_fr, im_fr) if im_fr else re_fr
-    if isinstance(c, (float, np.floating)):
-        return _real_floating_to_fraction(c)
-    if isinstance(c, np.integer):
-        return Fraction(int(c))
-    try:
-        return Fraction(c)
-    except (TypeError, ValueError):
-        pass
-    try:                                    # mpmath mpf / mpc and the like
-        z = complex(c)
-    except (TypeError, ValueError):
-        raise UnsupportedType(f"catastrophe_solve: unsupported coefficient {c!r}") from None
-    return _exact_coeff(z)
+    if hasattr(c, "_mpc_"):
+        re_part, im_part = c.real, c.imag
+        re_fr = _canonical_fraction(re_part, caller="catastrophe_solve")
+        im_fr = _canonical_fraction(im_part, caller="catastrophe_solve")
+        return _GaussQ(re_fr, im_fr) if im_fr else re_fr
+    return _canonical_fraction(c, caller="catastrophe_solve")
 
 
 def _p_strip(p):
@@ -277,6 +321,58 @@ def _p_gcd(a, b):
         # (delta = 0 keeps h; delta ≥ 1: h ← g^δ / h^(δ−1))
 
 
+def _p_mul(a, b):
+    """Exact polynomial product a * b over Q or Q(i) (highest-first)."""
+    if not a or not b:
+        return []
+    out = [Fraction(0, 1)] * (len(a) + len(b) - 1)
+    for i, ca in enumerate(a):
+        if ca:
+            for j, cb in enumerate(b):
+                if cb:
+                    out[i + j] = out[i + j] + ca * cb
+    return _p_strip(out)
+
+
+def _p_pow(p, k: int):
+    """Exact polynomial power p ** k (k >= 0) by binary exponentiation."""
+    res = [Fraction(1, 1)]
+    base = list(p)
+    e = int(k)
+    while e > 0:
+        if e & 1:
+            res = _p_mul(res, base)
+        e >>= 1
+        if e:
+            base = _p_mul(base, base)
+    return res
+
+
+def _p_monic(p):
+    """Monic normalization p / lc(p) over Q or Q(i)."""
+    p = _p_strip(p)
+    if not p:
+        return []
+    lc = p[0]
+    return [Fraction(1, 1)] + [c / lc for c in p[1:]]
+
+
+def _verify_yun_factors(exact_coeffs, factors) -> None:
+    """Verify in exact Q / Q(i) arithmetic that ∏_j monic(Q_j)^{m_j} == monic(P)."""
+    p_mon = _p_monic([_exact_coeff(c) for c in exact_coeffs])
+    if len(p_mon) < 2:
+        if factors:
+            raise PrecisionLoss("square-free factorization produced factors for constant polynomial")
+        return
+    recon = [Fraction(1, 1)]
+    for m, q in factors:
+        if m < 1 or len(q) < 2:
+            raise PrecisionLoss("square-free factorization produced invalid factor or multiplicity")
+        recon = _p_mul(recon, _p_pow(_p_monic(q), int(m)))
+    if len(recon) != len(p_mon) or any(x != y for x, y in zip(recon, p_mon)):
+        raise PrecisionLoss("square-free factorization failed exact polynomial reconstruction")
+
+
 def _yun_square_free(coeffs):
     """Exact square-free factorization P = c·∏_m Q_m^m (Yun's algorithm).
 
@@ -287,12 +383,12 @@ def _yun_square_free(coeffs):
     Returns a list of (m, Q_m) with Q_m a non-constant, primitive, square-free
     (gcd(Q_m, Q_m') = 1) integral coefficient list, highest-first, the Q_m
     pairwise coprime and Σ m·deg Q_m = deg P.  A constant P gives []."""
-    p = _p_strip([_exact_coeff(c) for c in coeffs])
-    if len(p) < 2:
-        if not p:
+    p_exact = _p_strip([_exact_coeff(c) for c in coeffs])
+    if len(p_exact) < 2:
+        if not p_exact:
             raise DomainError("catastrophe_solve: the zero polynomial has no roots")
         return []
-    p = _p_integral(p)
+    p = _p_integral(p_exact)
     dp = _p_deriv(p)
     a = _p_gcd(p, dp)
     b = _p_divexact(p, a)
@@ -310,6 +406,7 @@ def _yun_square_free(coeffs):
         m += 1
     if sum(k * (len(q) - 1) for k, q in out) != len(p) - 1:   # internal consistency
         raise PrecisionLoss("square-free factorization lost degree")
+    _verify_yun_factors(p_exact, out)
     return out
 
 

@@ -1633,7 +1633,7 @@ Truncation error and non-normality look like numerical nuisances until you measu
 
 Brute-forcing five digits of accuracy out of unmodified backward Euler on `u_t = -A u` burns `25,000` tiny time steps (and `75,000` steps to finite-difference `A^2 exp(-t A) u_0` in `t`), even though the coarse discretization defect `D_n = P_n - P_{2n}` between `50` and `100` steps already carries `(t^2 / 4n) A^2 exp(-t A) u_0 + O(n^{-2})` in plain sight.
 
-`defect.richardson_extrapolate` cancels the `O(n^{-1})` error in one step, `defect.richardson_limit` builds a full Neville-Richardson tableau across geometric doublings `(n, 2n, 4n)` to reach `O(n^{-3})` accuracy, and `defect.generator_symbol(..., converged=True)` extracts `A^2 exp(-t A) u_0` alongside an empirical asymptotic check `rel_dev`. On stationary linear iterations `z <- J z + c`, `defect.convergence_order_jumps` uses the exact identity `D_{2n} = J^n D_n` (`S_{2n} - S_{3n} = J^n (S_n - S_{2n})`) to predict the next defect jump without advancing the fixed-point state.
+`defect.richardson_extrapolate` cancels the `O(n^{-1})` error in one step, `defect.richardson_limit` builds a full Neville-Richardson tableau across geometric doublings `(n, 2n, 4n)` to reach `O(n^{-3})` accuracy, and `defect.generator_symbol(..., converged=True)` extracts `A^2 exp(-t A) u_0` alongside an empirical asymptotic check. On stationary linear iterations `z <- J z + c`, `defect.convergence_order_jumps` uses the exact doubling identity `D_{2n} = J^n (I + J^n) D_n` (`S_{2n} - S_{4n} = J^n (I + J^n) (S_n - S_{2n})`) to predict the doubled-horizon defect jump without advancing the fixed-point state.
 
 ```python
 import numpy as np
@@ -1670,7 +1670,7 @@ def jacobi_steps(m):
 # u_plus = backward_euler_to(t_end + dt_fd, 25000)
 # u_minus = backward_euler_to(t_end - dt_fd, 25000)
 # gen_fd = (u_plus - 2.0 * u_fine + u_minus) / (dt_fd ** 2)
-# D_next_brute = jacobi_steps(20) - jacobi_steps(30)
+# D_next_brute = jacobi_steps(20) - jacobi_steps(40)
 
 # --- With resona ---
 # Measured: 0.18 ms (130.5x faster, 390 total steps) | state rel err = 1.33e-07 (95x more accurate), jump err = 2.14e-15
@@ -1682,7 +1682,7 @@ gen_est, rel_dev = defect.generator_symbol(P50, P100, t_end, 50, converged=True,
 
 S10, S20 = jacobi_steps(10), jacobi_steps(20)
 D_jump = defect.convergence_order_jumps(defect.discretization_defect(S10, S20), lambda v: j_diag * v, 10)
-jump_err = np.linalg.norm(D_jump - (S20 - jacobi_steps(30)))
+jump_err = np.linalg.norm(D_jump - (S20 - jacobi_steps(40)))
 
 print(f"||D_50||={np.linalg.norm(D50):.2e}; rel err: richardson={np.linalg.norm(P_rich - u_exact)/np.linalg.norm(u_exact):.2e}, "
       f"tableau={np.linalg.norm(P_lim - u_exact)/np.linalg.norm(u_exact):.2e}")

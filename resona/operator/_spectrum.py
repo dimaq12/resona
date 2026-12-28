@@ -39,7 +39,7 @@ ArrayLike = Any
 __all__ = ["HermitianSpectrum", "quadform", "grad_trace", "local_spectrum", "local_density",
            "from_measure", "from_eigenbasis", "synthesize"]
 
-from .._core._lanczos import (_BREAKDOWN, _slq_harvest, _FAMS, _WORKSPACE, _bracket, _coalesce, _eigh_tridiag, _exp_with_norm_sq, _finite_tridiags, _gauss_rules, _gauss_value, _harvest_chunked, _harvest_xp, _kpm_tridiags, _lanczos, _lanczos_at, _lanczos_block, _lanczos_block_xp, _lanczos_herm, _resolve_f, _topk_pairs, apply)
+from .._core._lanczos import (_BREAKDOWN, _slq_harvest, _FAMS, _WORKSPACE, _bracket, _coalesce, _eigh_tridiag, _exp_with_norm_sq, _finite_tridiags, _gauss_rules, _gauss_value, _harvest_chunked, _harvest_xp, _kpm_tridiags, _lanczos, _lanczos_at, _lanczos_block, _lanczos_block_xp, _lanczos_herm, _probe_matvec_err, _resolve_f, _scaled_exp_sum, _topk_pairs, apply)
 from .._core._backend import (_MUTATED, _as_operator, _check_operator_dtype, _dense_hermiticity_defect, _norm, _promote_vec, _require_self_adjoint, _cdots, _count, _dtype_of, _fingerprint, _fingerprint_moved, _positive, _probe_operator, _rvdot, _safe_host_norm, _snapshot, _supports_block, _supports_block_xp, _unit_and_norm, _xp)
 
 
@@ -161,8 +161,17 @@ def quadform(matvec: Operator, f: Func, v: ArrayLike, k: int = 48,
     if nv == 0.0:
         if not certified:
             return 0.0
-        _, _, which = _FAMS[fam]
         a, b = (support if support is not None else (None, None))
+        if isinstance(fam, tuple) and len(fam) == 2 and fam[0] == "exp":
+            if isinstance(fam[1], complex) and fam[1].imag != 0.0:
+                raise DomainError("certified exponential bracket requires a real exponent t in ('exp', t)")
+            t_f = float(fam[1])
+            if t_f > 0.0 and b is None:
+                raise OperatorAccessError("f=('exp', t) with t > 0 needs support=(..., b) with b >= lambda_max")
+            if t_f < 0.0 and a is None:
+                raise OperatorAccessError("f=('exp', t) with t < 0 needs support=(a, ...) with a <= lambda_min")
+            return 0.0, 0.0
+        _, _, which = _FAMS[fam]
         if which == "a":
             if a is None:
                 raise OperatorAccessError(f"f={fam!r} needs support=(a, ...) with 0 < a <= lambda_min")
@@ -172,52 +181,25 @@ def quadform(matvec: Operator, f: Func, v: ArrayLike, k: int = 48,
             raise OperatorAccessError(f"f={fam!r} needs support=(..., b) with b >= lambda_max")
         return 0.0, 0.0
     al, be, nv, broke_down, b_stop = _lanczos_at(matvec, vh, k, return_residual=True)
+    is_exp_fam = (fam == "exp" or (isinstance(fam, tuple) and len(fam) == 2 and fam[0] == "exp"
+                                   and not isinstance(fam[1], complex)))
     if not certified:
-        if fam == "exp" or f is np.exp or f is math.exp:
+        if is_exp_fam or f is np.exp or f is math.exp:
             kk = len(al)
             th, S = _eigh_tridiag(al, be[:kk - 1])
             w0 = S[0, :] ** 2
-            return float(np.sum(w0 * _exp_with_norm_sq(th, float(nv))))
+            t_exp = float(fam[1]) if isinstance(fam, tuple) else 1.0
+            m_nv, e_nv = math.frexp(float(nv))
+            return _scaled_exp_sum(t_exp * th, w0, m_nv * m_nv, 2 * e_nv)
         val, _, _ = _gauss_value(al, be, func)
         return (nv * val) * nv
-    eps = float(np.finfo(float).eps)
-    xv = _xp(vh)
-    matvec_err = 0.0
-    if isinstance(raw_op, np.ndarray) and raw_op.ndim == 2 and xv is None:
-        q0, _ = _unit_and_norm(vh)
-        aq = np.abs(q0)
-        s2 = 0.0
-        for r0 in range(0, N, 8):
-            row_abs = np.abs(raw_op[r0:r0 + 8]) @ aq
-            s2 += float(np.dot(row_abs, row_abs))
-        matvec_err = (math.sqrt(N) + 2.0) * eps * math.sqrt(s2)
-    elif xv is None and (hasattr(raw_op, "tocsr") or (hasattr(raw_op, "data") and hasattr(raw_op, "__abs__"))):
-        q0, _ = _unit_and_norm(vh)
-        abs_Aq = abs(raw_op) @ np.abs(q0)
-        matvec_err = (math.sqrt(N) + 2.0) * eps * _safe_host_norm(abs_Aq)
-    elif xv is None:
-        q0, _ = _unit_and_norm(vh)
-        w0 = np.asarray(matvec(q0))
-        err0 = 0.0
-        if nv != 1.0 and 1e-140 < nv < 1e140:
-            err0 = _safe_host_norm(np.asarray(matvec(vh)) / nv - w0)
-        idx = np.arange(N, dtype=float)
-        eta = 8.0 * eps * np.cos(1.618033988749895 * (idx + 1.0) + 0.37)
-        q_tilde = q0 * (1.0 + eta)
-        dq_n = _safe_host_norm(q_tilde - q0)
-        dw_n = _safe_host_norm(np.asarray(matvec(q_tilde)) - w0)
-        lip = (dw_n / dq_n) if dq_n > 0.0 else 0.0
-        matvec_err = max(1.5 * err0, (math.sqrt(N) + 2.0) * eps * lip)
-    else:
-        q0 = vh / nv
-        w0 = matvec(q0)
-        if nv != 1.0 and 1e-30 < nv < 1e30:
-            matvec_err = 1.5 * float(xv.norm(matvec(vh) / nv - w0))
-    if fam == "exp":
+    matvec_err, eps_op = _probe_matvec_err(raw_op, matvec, N, vh=vh, nv=float(nv))
+    if fam == "exp" or (isinstance(fam, tuple) and len(fam) == 2 and fam[0] == "exp"):
+        m_nv, e_nv = math.frexp(float(nv))
         return _bracket(al, be, fam, support, broke_down=broke_down, b_stop=b_stop,
-                        matvec_err=matvec_err, nv_scale=float(nv))
+                        matvec_err=matvec_err, eps_op=eps_op, mult_ldexp=(m_nv * m_nv, 2 * e_nv))
     lo, hi = _bracket(al, be, fam, support, broke_down=broke_down, b_stop=b_stop,
-                      matvec_err=matvec_err)
+                      matvec_err=matvec_err, eps_op=eps_op)
     return _scale_bracket_nv2(lo, hi, float(nv))
 
 
@@ -489,6 +471,7 @@ class HermitianSpectrum:
             if with_err:
                 raise InvalidArgument("trace: with_err and certified exclude each other")
             return self.trace_certified(f, support=support)
+        f_raw = f
         f, fam = _resolve_f(f)
         if self.N is None:
             raise OperatorAccessError("Spectral.trace needs N (the operator dimension): pass "
@@ -499,6 +482,13 @@ class HermitianSpectrum:
                 f"trace('{fam}'): the spectrum reaches <= 0 (min node "
                 f"{float(self.nodes.min()):.3g}) — {fam} is not real there, the "
                 "result will be NaN", RuntimeWarning, stacklevel=2)
+        is_exp_real = (fam == "exp" or f_raw is np.exp or f_raw is math.exp
+                       or (isinstance(fam, tuple) and len(fam) == 2 and fam[0] == "exp"
+                           and not isinstance(fam[1], complex)))
+        if not with_err and is_exp_real:
+            t_exp = float(fam[1]) if isinstance(fam, tuple) else 1.0
+            m_n, e_n = math.frexp(float(self.N))
+            return _scaled_exp_sum(t_exp * self.nodes, self.weights, m_n, e_n)
         vals = self.weights * np.asarray(f(self.nodes))
         is_c = np.iscomplexobj(vals)
         cast = complex if is_c else float
@@ -551,24 +541,45 @@ class HermitianSpectrum:
                 k_req = 48
         n_at = getattr(self, "_n_atoms", 0)
         scale = getattr(self, "_slq_scale", 1.0)
+        is_exp_cert = (fam == "exp" or (isinstance(fam, tuple) and len(fam) == 2 and fam[0] == "exp"))
+        matvec_err, eps_op = 0.0, 0.0
+        if self.matvec is not None and self.N is not None:
+            fp = getattr(self, "_fp", None)
+            if fp is None or not _fingerprint_moved(self.matvec, fp):
+                matvec_err, eps_op = _probe_matvec_err(None, self.matvec, int(self.N))
+        if self.dtype is not None and np.issubdtype(self.dtype, np.inexact):
+            eps_op = max(eps_op, float(np.finfo(self.dtype).eps))
         atom_lo = atom_hi = 0.0
         if n_at:
             at_nodes = self.nodes[-n_at:]
             at_weights = self.weights[-n_at:]
             at_sc = float(np.max(np.abs(at_nodes))) if len(at_nodes) else 0.0
             for a_val, a_w in zip(at_nodes, at_weights):
-                alo, ahi = _bracket(np.array([float(a_val)]), np.zeros(0), fam, support,
-                                    broke_down=True, b_stop=1e-10 * at_sc)
-                atom_lo += float(self.N) * float(a_w) * alo
-                atom_hi += float(self.N) * float(a_w) * ahi
+                at_mult = float(self.N) * float(a_w)
+                if is_exp_cert:
+                    alo, ahi = _bracket(np.array([float(a_val)]), np.zeros(0), fam, support,
+                                        broke_down=True, b_stop=1e-10 * at_sc,
+                                        matvec_err=matvec_err, eps_op=eps_op,
+                                        mult_ldexp=math.frexp(at_mult))
+                    atom_lo += alo
+                    atom_hi += ahi
+                else:
+                    alo, ahi = _bracket(np.array([float(a_val)]), np.zeros(0), fam, support,
+                                        broke_down=True, b_stop=1e-10 * at_sc,
+                                        matvec_err=matvec_err, eps_op=eps_op)
+                    atom_lo += at_mult * alo
+                    atom_hi += at_mult * ahi
         if scale == 0.0:
+            if is_exp_cert and n_at > 1:
+                return (max(0.0, float(np.nextafter(atom_lo, -np.inf))) if atom_lo > 0.0 else 0.0,
+                        float(np.nextafter(atom_hi, np.inf)) if atom_hi > 0.0 else 0.0)
             return (atom_lo, atom_hi)
         kc = getattr(self, "_krylov_cert", None)
         if kc is not None and self.N is not None:
             n_dim = int(self.N)
             kk_c = max(1, min(int(kc.krylov_dim), n_dim))
             dt_c = self.dtype if self.dtype is not None else np.dtype(float)
-            eps_c = float(np.finfo(np.result_type(dt_c, np.float32)).eps)
+            eps_c = max(float(np.finfo(np.result_type(dt_c, np.float32)).eps), eps_op)
             tau_res = 4.0 * (kk_c + 2) * math.sqrt(n_dim) * eps_c
             tau_orth = 4.0 * (kk_c + 2) * eps_c * math.sqrt(kk_c + 1)
             mass_ok = bool(self.weights.size > 0 and abs(float(np.sum(self.weights)) - 1.0) <= 1e-9)
@@ -580,6 +591,9 @@ class HermitianSpectrum:
                 raise PrecisionLoss("Lanczos recurrence failed Krylov certification; refusing uncertified trace bracket")
         b_stops = getattr(self, "_b_stops", None)
         brackets = []
+        n_probes = len(self._tridiags)
+        slq_mult = float(self.N) * float(scale)
+        exp_mult = math.frexp(slq_mult) if is_exp_cert else None
         for idx_p, (al, be) in enumerate(self._tridiags):
             if b_stops is not None and idx_p < len(b_stops):
                 bd_m, bs_m = b_stops[idx_p]
@@ -589,8 +603,20 @@ class HermitianSpectrum:
                 bd = bool(k_req is not None and len(al) < k_req)
                 sc = max(float(np.max(np.abs(al))), float(np.max(be)) if len(be) else 0.0)
                 b_val = _BREAKDOWN * sc if bd else 0.0
-            brackets.append(_bracket(al, be, fam, support, broke_down=bd, b_stop=b_val))
+            brackets.append(_bracket(al, be, fam, support, broke_down=bd, b_stop=b_val,
+                                     matvec_err=matvec_err, eps_op=eps_op, mult_ldexp=exp_mult))
         los, his = zip(*brackets)
+        if is_exp_cert:
+            lo_mean = float(np.mean(los)) + atom_lo
+            hi_mean = float(np.mean(his)) + atom_hi
+            if not (math.isfinite(lo_mean) and math.isfinite(hi_mean)):
+                raise PrecisionLoss("exponential trace bracket overflows float64 working range")
+            if n_probes + int(n_at > 0) > 1:
+                lo_mean = max(0.0, float(np.nextafter(lo_mean, -np.inf))) if lo_mean > 0.0 else 0.0
+                hi_mean = float(np.nextafter(hi_mean, np.inf))
+                if not math.isfinite(hi_mean):
+                    raise PrecisionLoss("exponential trace bracket overflows float64 working range")
+            return (lo_mean, hi_mean)
         return (float(self.N) * scale * float(np.mean(los)) + atom_lo,
                 float(self.N) * scale * float(np.mean(his)) + atom_hi)
 

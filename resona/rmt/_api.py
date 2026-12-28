@@ -5,7 +5,7 @@ import math
 
 import numpy as np
 
-from .._core._backend import _asarray, _astype, _dtype_of, _host, _put, _xp
+from .._core._backend import _asarray, _astype, _dtype_of, _host, _mean0, _put, _xp
 from .._core.errors import (DomainError, InvalidArgument, ModeNotSupported, NonFiniteInput,
                             OperatorAccessError, ShapeError, UnsupportedType)
 from .._core.records import MPDecomposition
@@ -61,8 +61,19 @@ def marchenko_pastur(X, *, center=False) -> MPDecomposition:
     X = _asarray(X)
     if len(X.shape) != 2:
         raise ShapeError("marchenko_pastur needs a 2-D data matrix")
+    xp = _xp(X)
+    dt = _dtype_of(X)
+    if dt == object or not (np.issubdtype(dt, np.number) or dt == np.bool_):
+        raise UnsupportedType(f"marchenko_pastur needs a numeric data matrix, got dtype {dt}")
+    if xp is None:
+        if not np.issubdtype(X.dtype, np.inexact):
+            X = X.astype(np.float64)
+        elif X.dtype == np.float16:
+            X = X.astype(np.float32)
+    elif dt.kind in "biu" or dt == np.float16:
+        X = _astype(X, np.float64 if dt.kind in "biu" else np.float32)
     r = mp_spikes(X, center=center)
-    Xc = X - X.mean(axis=0, keepdims=True) if center and _xp(X) is None else X
+    Xc = X - X.mean(axis=0, keepdims=True) if center and xp is None else (X - _mean0(X) if center else X)
     sv = np.linalg.svd(np.asarray(_host(Xc)), compute_uv=False)
     return MPDecomposition.from_fit(sv, X.shape, r.spikes, r.gd_rank, r.edge, r.sigma2)
 
@@ -209,7 +220,7 @@ def clean_covariance(C, aspect_ratio=None, *, mode="multiplicative", inverse=Fal
             if np.any(diff_h > 1e-10 * sc_h):
                 raise ShapeError("a square C is read as a Hermitian matrix and this one is not Hermitian "
                                  "(to clean a stack of n eigenvalue vectors of length n, pass them one at a time)")
-            lam_d, dev_V = xc.mod.linalg.eigh(0.5 * (Cd + CdH))
+            lam_d, dev_V = xc.mod.linalg.eigh(0.5 * Cd + 0.5 * CdH)
             lam_all = np.asarray(xc.host(lam_d), dtype=float)
             V = None
         else:
@@ -226,14 +237,48 @@ def clean_covariance(C, aspect_ratio=None, *, mode="multiplicative", inverse=Fal
             raise NonFiniteInput("C contains non-finite entries")
         is_matrix = A.ndim >= 2 and A.shape[-1] == A.shape[-2]
         if is_matrix:
-            AH = np.swapaxes(A, -1, -2).conj()
             if A.size:
-                dev = np.abs(A - AH).max(axis=(-2, -1))
-                sc = np.maximum(np.abs(A).max(axis=(-2, -1)), np.finfo(float).tiny)
-                if np.any(dev > 1e-10 * sc):
-                    raise ShapeError("a square C is read as a Hermitian matrix and this one is not Hermitian "
-                                     "(to clean a stack of n eigenvalue vectors of length n, pass them one at a time)")
-            lam_all, V = np.linalg.eigh(0.5 * (A + AH))
+                amax_batch = np.abs(A).max(axis=(-2, -1))
+                amax_global = float(amax_batch.max())
+                if amax_global > 1e140 or (0.0 < amax_global < 1e-140):
+                    flat_A = A.reshape(-1, A.shape[-2], A.shape[-1])
+                    lams_list, Vs_list = [], []
+                    for sl in flat_A:
+                        sl_max = float(np.abs(sl).max())
+                        if sl_max > 0.0:
+                            _, e2 = math.frexp(sl_max)
+                            sl_s = (
+                                (np.ldexp(sl.real, -e2) + 1j * np.ldexp(sl.imag, -e2))
+                                if np.iscomplexobj(sl)
+                                else np.ldexp(sl, -e2)
+                            )
+                            sl_sH = sl_s.T.conj()
+                            if float(np.abs(sl_s - sl_sH).max()) > 1e-10 * float(np.abs(sl_s).max()):
+                                raise ShapeError(
+                                    "a square C is read as a Hermitian matrix and this one is not Hermitian "
+                                    "(to clean a stack of n eigenvalue vectors of length n, pass them one at a time)"
+                                )
+                            ls, vs = np.linalg.eigh(0.5 * sl_s + 0.5 * sl_sH)
+                            lams_list.append(np.ldexp(ls, e2))
+                            Vs_list.append(vs)
+                        else:
+                            lams_list.append(np.zeros(sl.shape[0], dtype=float))
+                            Vs_list.append(np.eye(sl.shape[0], dtype=sl.dtype))
+                    lam_all = np.stack(lams_list).reshape(A.shape[:-1])
+                    V = np.stack(Vs_list).reshape(A.shape)
+                else:
+                    AH = np.swapaxes(A, -1, -2).conj()
+                    dev = np.abs(A - AH).max(axis=(-2, -1))
+                    sc = np.maximum(amax_batch, np.finfo(float).tiny)
+                    if np.any(dev > 1e-10 * sc):
+                        raise ShapeError(
+                            "a square C is read as a Hermitian matrix and this one is not Hermitian "
+                            "(to clean a stack of n eigenvalue vectors of length n, pass them one at a time)"
+                        )
+                    lam_all, V = np.linalg.eigh(0.5 * A + 0.5 * AH)
+            else:
+                AH = np.swapaxes(A, -1, -2).conj()
+                lam_all, V = np.linalg.eigh(0.5 * A + 0.5 * AH)
         else:
             if np.iscomplexobj(A):
                 if np.abs(A.imag).max(initial=0.0) > 0.0:

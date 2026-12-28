@@ -220,16 +220,17 @@ def _noise_from_sketch(sig, fro2, m, n):
     return sigma, k
 
 
-def _sketch(X, ell, q, seed, eps):
+def _sketch(X, ell, q, seed, eps, Om=None):
     """Randomized range finder with q power iterations (CGS2 re-orthonormalised):
     returns (Q, Ub, sig, Vh) with Q Qᴴ X = Q Ub diag(sig) Vh."""
     mod = _ns(X)
     m, n = X.shape
-    rng = np.random.default_rng(seed)
-    Om = rng.standard_normal((n, ell))
-    if _iscomplex(X):
-        Om = Om + 1j * rng.standard_normal((n, ell))
-    Om = _astype(_put(Om, X), _dtype_of(X), copy=False) if _xp(X) is not None else Om.astype(X.dtype)
+    if Om is None:
+        rng = np.random.default_rng(seed)
+        Om = rng.standard_normal((n, ell))
+        if _iscomplex(X):
+            Om = Om + 1j * rng.standard_normal((n, ell))
+        Om = _astype(_put(Om, X), _dtype_of(X), copy=False) if _xp(X) is not None else Om.astype(X.dtype)
     Q = _orthonormal_columns(X @ Om, eps)
     for _ in range(int(q)):
         Z = _orthonormal_columns(_mH(X) @ Q, eps)
@@ -247,29 +248,44 @@ def _polar_randomized(Xb, rank, q, eps):
     dt = _dtype_of(Xb)
     is_cplx = _iscomplex(Xb)
     fro2 = [float(_host64(mod.sum(mod.abs(Xb[b, ...]) ** 2))) for b in range(B)]
-    ell = min(d, rank + 10) if rank is not None else min(d, 32)
-    while True:
-        sk = [_sketch(Xb[b, ...], ell, q, FREIVALDS_SEED + b, eps) for b in range(B)]
-        noise = [_noise_from_sketch(_host64(s[2]), fro2[b], m, n) for b, s in enumerate(sk)]
-        if rank is not None:
-            r = min(d, rank)
-            break
-        # A slice with s[2].shape[0] < ell is already numerically exhausted (rank <= width_b);
-        # never let a zero/low-rank slice clamp active neighbours to width 0.
-        all_ready = ell >= d or all(
-            (noise[b][1] + 5 <= sk[b][2].shape[0]) or (sk[b][2].shape[0] < ell)
-            for b in range(B)
-        )
-        if all_ready:
-            kmax = max(k for _, k in noise)
-            max_avail = max(s[2].shape[0] for s in sk)
-            r = min(d, kmax + 5, max(max_avail, 1)) if max_avail > 0 else 0
-            break
-        ell = min(d, 2 * ell)
+    ell0 = min(d, rank + 10) if rank is not None else min(d, 32)
+    om_cache = {}
+
+    def _get_om(ell_cur):
+        om = om_cache.get(ell_cur)
+        if om is None:
+            rng = np.random.default_rng(FREIVALDS_SEED)
+            om_h = rng.standard_normal((n, ell_cur))
+            if is_cplx:
+                om_h = om_h + 1j * rng.standard_normal((n, ell_cur))
+            om = _astype(_put(om_h, Xb), dt, copy=False) if _xp(Xb) is not None else om_h.astype(Xb.dtype)
+            om_cache[ell_cur] = om
+        return om
+
+    sk = []
+    noise = []
+    r_slices = []
+    for b in range(B):
+        ell_b = ell0
+        while True:
+            sk_b = _sketch(Xb[b, ...], ell_b, q, FREIVALDS_SEED, eps, Om=_get_om(ell_b))
+            ns_b = _noise_from_sketch(_host64(sk_b[2]), fro2[b], m, n)
+            if rank is not None:
+                r_b = min(d, rank)
+                break
+            avail_b = int(sk_b[2].shape[0])
+            if ell_b >= d or (ns_b[1] + 5 <= avail_b) or (avail_b < ell_b):
+                r_b = min(d, ns_b[1] + 5, max(avail_b, 1)) if avail_b > 0 else 0
+                break
+            ell_b = min(d, 2 * ell_b)
+        sk.append(sk_b)
+        noise.append(ns_b)
+        r_slices.append(r_b)
+    r = min(d, rank) if rank is not None else max(r_slices, default=0)
     out = []
     for b, (Q, Ub, sig, Vh) in enumerate(sk):
         sigma, _ = noise[b]
-        rb = min(r, int(sig.shape[0]))
+        rb = min(r_slices[b], int(sig.shape[0]))
         sh = _host64(sig)[:rb]
         if sigma > 0 and rb > 0:
             wb = shrink_weights(sh, (m, n), method="gavish_donoho", noise_sigma=sigma)
@@ -288,7 +304,7 @@ def _polar_randomized(Xb, rank, q, eps):
             sig_sl = (mod.concatenate if _xp(sig) is None else getattr(mod, "cat", None) or mod.concat)([sig_sl, z_s], 0)
             wb = np.concatenate([wb, np.zeros(pad_k, dtype=float)])
             V_cur = _mH(Vh_sl)
-            rng_pad = np.random.default_rng(FREIVALDS_SEED + 10007 + b)
+            rng_pad = np.random.default_rng(FREIVALDS_SEED + 10007)
             while V_cur.shape[1] < r:
                 need = r - V_cur.shape[1]
                 yr = rng_pad.standard_normal((n, need))
@@ -327,7 +343,7 @@ def _polar_polynomial(Xb, eps):
             if r:
                 Vr = _orth_correct((Vr * _put((1.0 / sh[:r]).astype(rdt), Vr))[None])[0]
             V = _orthonormal_columns(_mH(X) @ W[:, r:], eps, Q0=Vr)
-            rng = np.random.default_rng(FREIVALDS_SEED + b)
+            rng = np.random.default_rng(FREIVALDS_SEED)
             while V.shape[1] < d:
                 y = _put(rng.standard_normal((n, d - V.shape[1])).astype(rdt), X)
                 V = _orthonormal_columns(y, eps, Q0=V)
@@ -351,6 +367,16 @@ def _materialized(a):
     if hasattr(a, "resolve_conj") and a.is_conj():
         return a.resolve_conj()
     return a
+
+
+def _finite_tensor(x) -> bool:
+    """Array-API-strict, PyTorch, CuPy, and NumPy safe finiteness check (real & complex)."""
+    if _xp(x) is None:
+        return bool(np.all(np.isfinite(x)))
+    mod = _ns(x)
+    if _iscomplex(x):
+        return bool(mod.all(mod.isfinite(mod.real(x)))) and bool(mod.all(mod.isfinite(mod.imag(x))))
+    return bool(mod.all(mod.isfinite(x)))
 
 
 def polar(X, *, denoise=False, solver="auto", rank=None, power_iterations=1, rtol=None) -> PolarResult:
@@ -484,21 +510,26 @@ def polar(X, *, denoise=False, solver="auto", rank=None, power_iterations=1, rto
         bases = [Xb_w[b, ...] for b in range(Bn)]
 
     sh_w = _host64(sig)
-    sh_unscaled = sh_w * sc_h[:, None] if need_scale else sh_w
-    if need_scale:
-        sig = sig * _reshape(sc_dev, (Bn, 1))
     V = _mH(Vh)
     keepmask = W > 0
-    s_host = np.where(keepmask, sh_unscaled, 0.0)
-    s_cert_host = np.where(keepmask, sh_w, 0.0) if need_scale else s_host
-    s = _put(s_host.astype(rdt), sig)
-    s_cert = _put(s_cert_host.astype(rdt), sig) if (need_scale and _xp(Xb) is None) else s
-    sd = _astype(s, _dtype_of(V), copy=False)
-    P = (V * _reshape(sd, (Bn, 1, sd.shape[-1]))) @ _mH(V)
+    s_w_host = np.where(keepmask, sh_w, 0.0)
+    s_w = _put(s_w_host.astype(rdt), sig)
+    sd_w = _astype(s_w, _dtype_of(V), copy=False)
+    P_scaled = (V * _reshape(sd_w, (Bn, 1, sd_w.shape[-1]))) @ _mH(V)
+    if need_scale:
+        with np.errstate(over="ignore", invalid="ignore"):
+            sh_unscaled = sh_w * sc_h[:, None]
+            s_host = np.where(keepmask, sh_unscaled, 0.0)
+            s = _put(s_host.astype(rdt), sig)
+            P = P_scaled * _reshape(_astype(sc_dev, _dtype_of(P_scaled), copy=False), (Bn, 1, 1))
+    else:
+        s_host = s_w_host
+        s = s_w
+        P = P_scaled
     kappa = _gd_weight_condition(sh_w, m, n) if est == "gavish_donoho" else None
-    certificate = _merge_certificates([_certify_polar(bases[b], factor[b, ...], V[b, ...], s_cert[b, ...], W[b],
+    certificate = _merge_certificates([_certify_polar(bases[b], factor[b, ...], V[b, ...], s_w[b, ...], W[b],
                                                       weight_condition=None if kappa is None else kappa[b],
-                                                      s_host=s_cert_host[b])
+                                                      s_host=s_w_host[b])
                                        for b in range(Bn)])
     rk = keepmask.sum(axis=1)
     energy = (W ** 2).sum(axis=1)
@@ -507,6 +538,26 @@ def polar(X, *, denoise=False, solver="auto", rank=None, power_iterations=1, rto
     # torch keeps conj() lazy (a conjugate bit on a view); hand back materialized tensors so that
     # .numpy() / DLPack export of the result fields works
     factor, P, V, s, weights = (_materialized(a) for a in (factor, P, V, s, weights))
+    f_ok = _finite_tensor(factor)
+    p_ok = _finite_tensor(P)
+    v_ok = _finite_tensor(V)
+    s_ok = _finite_tensor(s)
+    w_ok = _finite_tensor(weights)
+    if not (f_ok and p_ok and v_ok and s_ok and w_ok):
+        ratios_fc = dict(certificate.ratios)
+        if not s_ok:
+            ratios_fc["psd"] = math.inf
+        if not v_ok:
+            ratios_fc["orthogonality"] = math.inf
+        if not (f_ok and p_ok and s_ok and w_ok):
+            ratios_fc["identity"] = math.inf
+        certificate = FreivaldsCertificate(
+            accept=False,
+            ratios=ratios_fc,
+            k=certificate.k,
+            seed=certificate.seed,
+            scope=certificate.scope,
+        )
     if bshape:
         return PolarResult(factor=_reshape(factor, shape), P=_reshape(P, bshape + (n, n)),
                            V=_reshape(V, bshape + (n, r)), s=_reshape(s, bshape + (r,)),
@@ -793,8 +844,17 @@ def procrustes(A, B, *, scaling=False):
     ``A``, ``B``: (..., m, n) of equal shape.  R = U Vᴴ from the SVD
     AᴴB = U Σ Vᴴ (an orthogonal completion on a rank-deficient AᴴB).
     ``scaling=True`` also fits the isotropic scale c = tr Σ / ‖A‖_F²
-    (similarity Procrustes, B ≈ c·A R).  Equivariant: R(A Q, B) = Qᴴ R(A, B)
-    and R(A, B Q) = R(A, B) Q for orthogonal Q; R(αA, βB) = R(A, B), α, β > 0.
+    (similarity Procrustes, B ≈ c·A R), and ``residual`` reports
+    ‖c·(A R) − B‖_F for the actually returned ``(rotation, scale)``.
+
+    Equivariance law: when AᴴB has full rank (rank(AᴴB) = n), the unique
+    orthogonal/unitary minimizer satisfies R(A Q, B) = Qᴴ R(A, B) and
+    R(A, B Q) = R(A, B) Q for orthogonal/unitary Q, with R(αA, βB) = R(A, B)
+    for α, β > 0.  When rank(AᴴB) < n (rank-deficient AᴴB), the *set* of
+    orthogonal/unitary minimizers S(A, B) = argmin_{R ∈ U(n)} ‖A R − B‖_F
+    satisfies S(A Q, B) = Qᴴ S(A, B) and S(A, B Q) = S(A, B) Q and the optimal
+    residual ‖A R − B‖_F is invariant, whereas a single deterministic selector
+    cannot satisfy R(A Q, B) = Qᴴ R(A, B) when A Q = A with Q ≠ I.
     """
     A = _as_matrix_stack(A, "procrustes")
     B = _as_matrix_stack(B, "procrustes")
@@ -804,9 +864,11 @@ def procrustes(A, B, *, scaling=False):
         raise InvalidArgument(f"scaling must be True or False, got {scaling!r}")
     scaling = bool(scaling)
     mod = _ns(A)
-    if _iscomplex(A) or _iscomplex(B):
-        A, B = A + 0j, B + 0j
     rdt_p = np.float32 if (_real_dt(A) == np.float32 or _real_dt(B) == np.float32) else np.float64
+    if _iscomplex(A) or _iscomplex(B):
+        cdt_p = np.complex64 if rdt_p == np.float32 else np.complex128
+        A = _astype(A, cdt_p, copy=False)
+        B = _astype(B, cdt_p, copy=False)
     lo_p, hi_p = (1e-12, 1e12) if rdt_p == np.float32 else (1e-50, 1e50)
     sa = _max_abs_mat(A, mod)
     sb = _max_abs_mat(B, mod)
@@ -819,24 +881,84 @@ def procrustes(A, B, *, scaling=False):
             c = mod.sum(sig, -1) / mod.where(nA > 0, nA, mod.ones_like(nA))
         else:
             c = mod.ones_like(sig[..., 0])
-        resid = _fro(c[..., None, None] * (A @ R) - B, mod)
+        c_mat = _astype(c[..., None, None], _dtype_of(A), copy=False)
+        resid = _fro(c_mat * (A @ R) - B, mod)
     else:
-        sa_safe = mod.where(sa > 0, sa, mod.ones_like(sa))
-        sb_safe = mod.where(sb > 0, sb, mod.ones_like(sb))
-        An = A / sa_safe[..., None, None]
-        Bn = B / sb_safe[..., None, None]
+        e_lim = 126 if rdt_p == np.float32 else 1022
+        bshape = sah.shape
+        sah_f = sah.reshape(-1)
+        sbh_f = sbh.reshape(-1)
+        ea_list = [max(-e_lim, min(e_lim, math.frexp(float(v))[1])) if v > 0.0 else 0 for v in sah_f]
+        eb_list = [max(-e_lim, min(e_lim, math.frexp(float(v))[1])) if v > 0.0 else 0 for v in sbh_f]
+        inv_sca = np.array([math.ldexp(1.0, -e) for e in ea_list], dtype=rdt_p).reshape(bshape)
+        inv_scb = np.array([math.ldexp(1.0, -e) for e in eb_list], dtype=rdt_p).reshape(bshape)
+        dt_ab = _dtype_of(A)
+        An = A * _astype(_put(inv_sca, A)[..., None, None], dt_ab, copy=False)
+        Bn = B * _astype(_put(inv_scb, B)[..., None, None], dt_ab, copy=False)
         U, sig_n, Vh = _svd(_mH(An) @ Bn)
         R = U @ Vh
         if scaling:
             nAn2 = mod.sum(mod.sum(mod.abs(An) ** 2, -1), -1)
             c_n = mod.sum(sig_n, -1) / mod.where(nAn2 > 0, nAn2, mod.ones_like(nAn2))
-            c_eff = mod.where(sa > 0, c_n, mod.zeros_like(c_n))
-            ratio_ba = mod.where(sb <= sa_safe, (sb / sa_safe) * c_n, c_n / (sa_safe / sb_safe))
-            c = mod.where((sa > 0) & (sb > 0), ratio_ba, mod.zeros_like(c_n))
-            resid = sb * _fro(c_eff[..., None, None] * (An @ R) - Bn, mod)
+            # Exact power-of-2 ratio 2**(e_b - e_a) split into two balanced normal powers of 2
+            f1_h = np.array([
+                math.ldexp(1.0, (eb - ea) // 2) if (va > 0.0 and vb > 0.0) else 0.0
+                for ea, eb, va, vb in zip(ea_list, eb_list, sah_f, sbh_f)
+            ], dtype=rdt_p).reshape(bshape)
+            f2_h = np.array([
+                math.ldexp(1.0, (eb - ea) - ((eb - ea) // 2)) if (va > 0.0 and vb > 0.0) else 0.0
+                for ea, eb, va, vb in zip(ea_list, eb_list, sah_f, sbh_f)
+            ], dtype=rdt_p).reshape(bshape)
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                c = (c_n * _put(f1_h, c_n)) * _put(f2_h, c_n)
         else:
             c = mod.ones_like(sig_n[..., 0])
-            resid = _safe_fro((A @ R) - B, mod)
+        # Compute residual from the ACTUALLY RETURNED scale `c` and rotation `R`:
+        # c * (A @ R) - B == (c * 2**e_a) * (An @ R) - (2**e_b) * Bn
+        ch_f = _host64(c).reshape(-1)
+        w1_list, w2_list, sc_e_list, nonfin_mask, nonfin_vals = [], [], [], [], []
+        for ch_i, ea, eb, va, vb in zip(ch_f, ea_list, eb_list, sah_f, sbh_f):
+            if not math.isfinite(float(ch_i)):
+                w1_list.append(0.0)
+                w2_list.append(0.0)
+                sc_e_list.append(1.0)
+                nonfin_mask.append(True)
+                nonfin_vals.append(math.nan if math.isnan(float(ch_i)) else math.inf)
+                continue
+            nonfin_mask.append(False)
+            nonfin_vals.append(0.0)
+            has_t1 = (ch_i != 0.0) and (va > 0.0)
+            has_t2 = vb > 0.0
+            if not has_t1 and not has_t2:
+                w1_list.append(0.0)
+                w2_list.append(0.0)
+                sc_e_list.append(1.0)
+                continue
+            mc, ec = math.frexp(float(ch_i)) if has_t1 else (0.0, 0)
+            e1 = ec + ea
+            e2 = eb
+            e_top = max(
+                ([e1] if has_t1 else []) + ([e2] if has_t2 else [])
+            )
+            e_ref = max(-e_lim, min(e_lim, e_top))
+            def _sld(m_v, e_v):
+                try:
+                    return math.ldexp(m_v, e_v)
+                except OverflowError:
+                    return math.copysign(math.inf, m_v)
+
+            w1_list.append(_sld(mc, e1 - e_ref) if (has_t1 and (e1 - e_ref) >= -1075) else 0.0)
+            w2_list.append(_sld(1.0, e2 - e_ref) if (has_t2 and (e2 - e_ref) >= -1075) else 0.0)
+            sc_e_list.append(math.ldexp(1.0, e_ref))
+        w1_dev = _astype(_put(np.array(w1_list, dtype=rdt_p).reshape(bshape), A)[..., None, None], dt_ab, copy=False)
+        w2_dev = _astype(_put(np.array(w2_list, dtype=rdt_p).reshape(bshape), B)[..., None, None], dt_ab, copy=False)
+        sc_e_dev = _put(np.array(sc_e_list, dtype=rdt_p).reshape(bshape), sig_n)
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            resid = sc_e_dev * _fro(w1_dev * (An @ R) - w2_dev * Bn, mod)
+        if any(nonfin_mask):
+            nf_m = _put(np.array(nonfin_mask, dtype=bool).reshape(bshape), resid)
+            nf_v = _put(np.array(nonfin_vals, dtype=rdt_p).reshape(bshape), resid)
+            resid = mod.where(nf_m, nf_v, resid)
     if A.ndim == 2:
         return ProcrustesResult(rotation=R, scale=float(_host(c)), residual=float(_host(resid)))
     return ProcrustesResult(rotation=R, scale=c, residual=resid)

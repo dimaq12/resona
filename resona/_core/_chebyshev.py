@@ -333,14 +333,10 @@ def _resolve_conj(x):
 
 def _eps_of(x):
     xp = _xp(x)
-    if xp is None:
-        dt = np.asarray(x).dtype
-    else:
-        dt = xp.npdt(x.dtype)
-    try:
-        return float(np.finfo(np.result_type(dt, np.float32)).eps)
-    except (TypeError, ValueError):
-        return EPS
+    dt = np.asarray(x).dtype if xp is None else xp.npdt(x.dtype)
+    if np.issubdtype(dt, np.inexact):
+        return float(np.finfo(dt).eps)
+    return EPS
 
 
 def _norm(x):
@@ -367,6 +363,8 @@ def _dense_defect(A):
     _check_operator_dtype(A)
     if not np.all(np.isfinite(A)):
         return math.nan
+    if A.dtype.kind in "iub" or A.dtype == np.float16:
+        A = A.astype(float)
     nA = _safe_host_norm(A)
     if nA == 0.0:
         return 0.0
@@ -564,8 +562,9 @@ def chebyshev_propagate(A, s, v, *, spectral_interval=None, rtol=None, certify: 
         v = np.asarray(v)
         if not np.issubdtype(v.dtype, np.number):
             raise InvalidArgument("v must be a numeric array")
-        if v.dtype.kind in "iub":
-            v = v.astype(float)
+        work_dt = np.result_type(v.dtype, np.float64)
+        if v.dtype != work_dt:
+            v = v.astype(work_dt)
         if not np.all(np.isfinite(v)):
             raise NonFiniteInput("v contains NaN or inf")
     if len(v.shape) not in (1, 2) or v.shape[0] == 0:
@@ -573,7 +572,7 @@ def chebyshev_propagate(A, s, v, *, spectral_interval=None, rtol=None, certify: 
     N = int(v.shape[0])
     dense_defect = _dense_defect(A)
     if dense_defect is not None:
-        eps_A = float(np.finfo(np.result_type(A.dtype, np.float32)).eps)
+        eps_A = float(np.finfo(A.dtype).eps) if np.issubdtype(A.dtype, np.inexact) else EPS
         if not np.all(np.isfinite(A)):
             raise NonFiniteInput("A contains NaN or inf")
         if dense_defect > 8.0 * eps_A * math.sqrt(N):
@@ -713,14 +712,21 @@ def chebyshev_propagate(A, s, v, *, spectral_interval=None, rtol=None, certify: 
             except Exception:
                 pre_shifted = False
 
+    mv_eps = [0.0]
     if pre_shifted:
         def X(x):
             counter.n += 1
-            return mv_sh(x) / r
+            wx = mv_sh(x)
+            if mv_eps[0] == 0.0:
+                mv_eps[0] = _eps_of(wx)
+            return wx / r
     else:
         def X(x):
             counter.n += 1
-            return (mv(x) - c * x) / r
+            wx = mv(x)
+            if mv_eps[0] == 0.0:
+                mv_eps[0] = _eps_of(wx)
+            return (wx - c * x) / r
 
     # Python scalars: a numpy scalar times a device tensor would pull it to the host
     coef = [complex(x) for x in g] if np.iscomplexobj(g) else [float(x) for x in g]
@@ -773,7 +779,7 @@ def chebyshev_propagate(A, s, v, *, spectral_interval=None, rtol=None, certify: 
             raise DomainError(f"the spectrum escapes spectral_interval ({a:.6g}, {b:.6g}): "
                               f"‖T_K v‖/‖v‖ = {ratio:.3g} > 1 + √ε")
     gsum = float(2.0 * np.abs(g).sum())
-    eps_v = _eps_of(v)
+    eps_v = max(_eps_of(v), _eps_of(y), mv_eps[0])
     if pre_shifted and abs(c) >= 3.0 * r:
         kappa_shift = 1.0
     elif pre_shifted:
@@ -790,10 +796,12 @@ def chebyshev_propagate(A, s, v, *, spectral_interval=None, rtol=None, certify: 
     if K == 0 and ratio is not None:           # the dropped linear term, measured: 2|g_1|‖Xv‖ ≤ |s|·r·‖Xv‖
         err_tail = max(err_tail, abs(w) * ratio)
     total_err = err_tail + rounding
+    y_finite = bool(np.all(np.isfinite(y))) if xv is None else (ratio is None or math.isfinite(ratio))
     if rtol_given:
-        ok_acc = bool(total_err <= rtol and interval_ok is not False)
+        ok_acc = bool(y_finite and math.isfinite(total_err) and total_err <= rtol and interval_ok is not False)
     else:
-        ok_acc = bool(tail <= rtol and rounding <= math.sqrt(eps_v) and interval_ok is not False)
+        ok_acc = bool(y_finite and math.isfinite(total_err) and tail <= rtol
+                      and rounding <= math.sqrt(eps_v) and interval_ok is not False)
     cert = ChebyshevCert(K=int(K), tail_bound=float(tail), rounding_bound=rounding,
                          error_bound=total_err, spectral_interval=(float(a), float(b)),
                          interval_ok=interval_ok, interval_ratio=ratio, inner_products=0,

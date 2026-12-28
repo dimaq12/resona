@@ -47,6 +47,7 @@ class BlockCert:
     iterations: Any
     converged: Any
     herglotz: Any
+    rtol: float = 1e-12
 
     def __post_init__(self):
         object.__setattr__(self, "residual", _locked(self.residual, float))
@@ -55,9 +56,16 @@ class BlockCert:
         object.__setattr__(self, "iterations", _locked(self.iterations, int))
         object.__setattr__(self, "converged", _locked(self.converged, bool))
         object.__setattr__(self, "herglotz", _locked(self.herglotz, bool))
+        object.__setattr__(self, "rtol", float(self.rtol))
 
     def __bool__(self):
-        return bool(np.all(self.converged) and np.all(self.herglotz))
+        tol = max(100.0 * self.rtol, 64.0 * float(np.finfo(float).eps))
+        return bool(
+            np.all(self.converged)
+            and np.all(self.herglotz)
+            and np.all(np.isfinite(self.residual))
+            and np.all(self.residual <= tol)
+        )
 
 
 @dataclass(frozen=True)

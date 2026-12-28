@@ -239,6 +239,63 @@ static double log1p_minus_x(double t) {
     return log1p(t) - t;
 }
 
+static double delta_lgamma_sum_c(double a, double b) {
+    double s = a + b;
+    if (s < 1e-3) {
+        return -a * b * (1.6449340668482264 - 1.2020569031595942 * s
+               + 0.27058080842778455 * (2.0 * (a * a + b * b) + 3.0 * a * b));
+    }
+    return lgamma(1.0 + a) + lgamma(1.0 + b) - lgamma(1.0 + s);
+}
+
+static double log_beta_c(double a, double b) {
+    if (a < 50.0 && b < 50.0) {
+        if (a < 1.0 || b < 1.0) {
+            return log(a + b) - log(a) - log(b) + delta_lgamma_sum_c(a, b);
+        }
+        return lgamma(a) + lgamma(b) - lgamma(a + b);
+    }
+    if (a > b) { double t = a; a = b; b = t; }
+    if (a < 50.0) {
+        double s = a + b;
+        double lga = (a < 1.0) ? (lgamma(1.0 + a) - log(a)) : lgamma(a);
+        return lga - (b - 0.5) * log1p(a / b) - a * log(s) + a + binet_delta(b) - binet_delta(s);
+    }
+    double s = a + b, x0 = a / s, q0 = b / s;
+    return a * log(x0) + b * log(q0) - 0.5 * log((s * x0 * q0) / (2.0 * M_PI))
+         + binet_delta(a) + binet_delta(b) - binet_delta(s);
+}
+
+static double log1p_minus_x(double t);
+
+static double lgamma1p_c(double a) {
+    if (a < 1e-3) {
+        return a * (-0.5772156649015329 + a * (0.8224670334241132 - 0.40068563438653143 * a));
+    }
+    return lgamma(1.0 + a);
+}
+
+static double binet_diff_c(double b, double a) {
+    double s = b + a;
+    if (a < 1e-2 * b) {
+        double bs = b * s, bs3 = bs * bs * bs;
+        return a * (1.0 / (12.0 * bs) - (3.0 * b * s + a * a) / (360.0 * bs3) + 1.0 / (252.0 * bs3 * bs * b));
+    }
+    return binet_delta(b) - binet_delta(s);
+}
+
+static double log_a_beta_c(double a, double b) {
+    if (a < 50.0 && b < 50.0) {
+        return log1p(a / b) + delta_lgamma_sum_c(a, b);
+    }
+    if (a < 50.0 && b >= 50.0) {
+        double u = a / b;
+        double stirling_rem = -(b - 0.5) * log1p_minus_x(u) + 0.5 * u - a * (log(b) + log1p(u));
+        return lgamma1p_c(a) + stirling_rem + binet_diff_c(b, a);
+    }
+    return log(a) + log_beta_c(a, b);
+}
+
 /* a*log(x) + b*log(1-x) - lbeta(a, b), free of lgamma cancellation for large a, b */
 static double beta_log_bt(double x, double a, double b, double lbeta) {
     if (a >= 10.0 && b >= 10.0) {
@@ -315,7 +372,7 @@ static double betacf(double x, double a, double b) {
     return h;
 }
 
-static double betainc_c(double x, double a, double b, double lbeta) {
+static double betainc_c(double x, double a, double b, double lbeta, double log_ab, double log_ba) {
     if (x <= 0.0) return 0.0;
     if (x >= 1.0) return 1.0;
     if (a == b && x == 0.5) return 0.5;
@@ -338,9 +395,93 @@ static double betainc_c(double x, double a, double b, double lbeta) {
             }
         }
     }
-    double bt = exp(beta_log_bt(x, a, b, lbeta));
-    if (x < (a + 1.0) / (a + b + 2.0)) return bt * betacf(x, a, b) / a;
-    return 1.0 - bt * betacf(1.0 - x, b, a) / b;
+    if (a >= 10.0 && b >= 10.0) {
+        double bt = exp(beta_log_bt(x, a, b, lbeta));
+        if (x < (a + 1.0) / (a + b + 2.0)) return bt * betacf(x, a, b) / a;
+        return 1.0 - bt * betacf(1.0 - x, b, a) / b;
+    }
+    double lx = log(x), l1x = log1p(-x);
+    if (x < (a + 1.0) / (a + b + 2.0)) return exp(a * lx + b * l1x - log_ab) * betacf(x, a, b);
+    return 1.0 - exp(a * lx + b * l1x - log_ba) * betacf(1.0 - x, b, a);
+}
+
+static double beta_hyp_delta_c(double x, double a, double b) {
+    double s_tail = 0.0, term = 1.0;
+    for (int k = 1; k < 128; k++) {
+        term *= ((k - b) / (double)k) * x;
+        double add = term / (a + (double)k);
+        s_tail += add;
+        if (add <= 1e-16 * (s_tail > 1e-300 ? s_tail : 1e-300)) break;
+    }
+    return a * s_tail;
+}
+
+static double beta_ppf_small_left(double q, double one_minus_q, double a, double b, double log_ab, double log_ba) {
+    /* Solves ln I_{e^u}(a, b) = ln q for u = ln x <= ln(0.5) without x-space underflow or log_ab cancellation */
+    const double u_sub = -744.4400719213812;          /* ln(nextafter(0.0, 1.0)) */
+    const double ln_half = -0.693147180559945309417;
+    const double eps = 2.220446049250313e-16;
+    double log_q = (q <= 0.5) ? log(q) : log1p(-one_minus_q);
+    double rhs;
+    if (a < 50.0 && b < 50.0) {
+        double dlg = delta_lgamma_sum_c(a, b);
+        if (q >= 0.5 * (b / (a + b))) rhs = log1p((a * q - b * one_minus_q) / b) + dlg;
+        else rhs = log_q + log1p(a / b) + dlg;
+    } else {
+        rhs = log_q + log_ab;
+    }
+    if (rhs <= a * (u_sub - 0.693147180559945309417)) return 0.0;
+    double lo = -745.2, hi = ln_half + 1e-15;
+    double u = rhs / a;
+    if (u < -744.4) u = -744.4;
+    if (u > ln_half) u = ln_half;
+    int use_hyp = (b <= 1.0);
+    double thresh = (a + 1.0) / (a + b + 2.0);
+    for (int it = 0; it < 48; it++) {
+        double xv = exp(u), err, dl;
+        if (use_hyp) {
+            double dser = beta_hyp_delta_c(xv, a, b);
+            err = (a * u + log1p(dser)) - rhs;
+            dl = a * exp((b - 1.0) * log1p(-xv)) / (1.0 + dser);
+        } else if (xv < thresh) {
+            double cf = betacf(xv, a, b);
+            err = (a * u + b * log1p(-xv) + log(cf)) - rhs;
+            dl = a / ((1.0 - xv) * cf);
+        } else {
+            double cf = betacf(1.0 - xv, b, a);
+            double comp = exp(a * u + b * log1p(-xv) - log_ba) * cf;
+            if (comp >= 1.0) comp = 1.0 - 1e-16;
+            if (comp < 0.0) comp = 0.0;
+            err = (log1p(-comp) + log_ab) - rhs;
+            double denom = (1.0 - comp) > 1e-300 ? (1.0 - comp) : 1e-300;
+            dl = a * exp(a * u + (b - 1.0) * log1p(-xv) - log_ab) / denom;
+        }
+        if (err == 0.0) break;
+        if (err < 0.0 && u > lo) lo = u;
+        else if (err > 0.0 && u < hi) hi = u;
+        double scale = fabs(u) > 1.0 ? fabs(u) : 1.0;
+        if ((hi - lo) <= 2.0 * eps * scale) {
+            u = 0.5 * (lo + hi);
+            break;
+        }
+        double un;
+        if (dl > 0.0 && isfinite(dl)) {
+            double step_u = err / dl;
+            double cand = u - step_u;
+            if (isfinite(cand) && (cand == u || fabs(step_u) <= 2.0 * eps * scale)) {
+                if (cand > lo && cand < hi) u = cand;
+                break;
+            }
+            un = (isfinite(cand) && cand > lo && cand < hi) ? cand : 0.5 * (lo + hi);
+        } else {
+            un = 0.5 * (lo + hi);
+        }
+        double du = fabs(un - u);
+        u = un;
+        if (du <= 2.0 * eps * scale) break;
+    }
+    double out = exp(u);
+    return out > 0.5 ? 0.5 : (out < 0.0 ? 0.0 : out);
 }
 
 static double beta_mid(double lo, double hi, double x) {
@@ -352,34 +493,30 @@ static double beta_mid(double lo, double hi, double x) {
     return 0.5 * (lo + hi);
 }
 
-static double beta_ppf_core(double p, double a, double b, double lbeta, double hi_init) {
-    /* Solves I_x(a, b) = p on (0, hi_init] */
+static double beta_ppf_core(double p, double a, double b, double lbeta, double log_ab, double log_ba, double hi_init) {
+    /* Solves I_x(a, b) = p on (0, hi_init] for a >= 1, b >= 1 */
     double x, a1 = a - 1.0, b1 = b - 1.0;
     double lo = 0.0, hi = hi_init;
     if (a >= 150.0 && b >= 150.0 && p >= 1e-25 && p <= 1.0 - 1e-25) {
         double s = a + b, x0 = a / s, sigma = sqrt(x0 * (b / s) / s);
         double lo_cand = x0 - 15.0 * sigma;
-        if (lo_cand > 0.0 && lo_cand < hi && betainc_c(lo_cand, a, b, lbeta) < p) lo = lo_cand;
+        if (lo_cand > 0.0 && lo_cand < hi && betainc_c(lo_cand, a, b, lbeta, log_ab, log_ba) < p) lo = lo_cand;
         double hi_cand = x0 + 15.0 * sigma;
-        if (hi_cand > lo && hi_cand < hi && betainc_c(hi_cand, a, b, lbeta) > p) hi = hi_cand;
+        if (hi_cand > lo && hi_cand < hi && betainc_c(hi_cand, a, b, lbeta, log_ab, log_ba) > p) hi = hi_cand;
     }
-    if (a >= 1.0 && b >= 1.0) {                          /* Numerical Recipes invbetai start */
+    {                                                    /* Numerical Recipes invbetai start */
         double pp = (p < 0.5) ? p : 1.0 - p, t = sqrt(-2.0 * log(pp));
         double xg = (2.30753 + t * 0.27061) / (1.0 + t * (0.99229 + t * 0.04481)) - t;
         if (p < 0.5) xg = -xg;
         double al = (xg * xg - 3.0) / 6.0, h = 2.0 / (1.0 / (2.0 * a - 1.0) + 1.0 / (2.0 * b - 1.0));
         double w = xg * sqrt(al + h) / h - (1.0 / (2.0 * b - 1.0) - 1.0 / (2.0 * a - 1.0)) * (al + 5.0 / 6.0 - 2.0 / (3.0 * h));
         x = a / (a + b * exp(2.0 * w));
-    } else {
-        double lna = log(a / (a + b)), lnb = log(b / (a + b));
-        double t = exp(a * lna) / a, u = exp(b * lnb) / b, w = t + u;
-        x = (p < t / w) ? pow(a * w * p, 1.0 / a) : 1.0 - pow(b * w * (1.0 - p), 1.0 / b);
     }
     if (x < 1e-300) x = 1e-300;
     if (lo > 0.0 && x <= lo) x = 0.5 * (lo + hi);
     if (x >= hi) x = (lo > 0.0) ? 0.5 * (lo + hi) : ((hi <= 0.5) ? (0.5 - 1e-16) : (1.0 - 1e-16));
     for (int it = 0; it < 64; it++) {
-        double cdf = betainc_c(x, a, b, lbeta);
+        double cdf = betainc_c(x, a, b, lbeta, log_ab, log_ba);
         double err = cdf - p;
         if (err == 0.0) break;
         if (err < 0.0 && x > lo) lo = x;
@@ -415,21 +552,16 @@ static double beta_ppf_core(double p, double a, double b, double lbeta, double h
     return x;
 }
 
-static double beta_ppf_one(double p, double a, double b, double lbeta) {
+static double beta_ppf_one(double p, double a, double b, double lbeta, double log_ab, double log_ba, double p_mid) {
     if (p <= 0.0) return 0.0;
     if (p >= 1.0) return 1.0;
-    if (a == b) {
-        if (p == 0.5) return 0.5;
-        if (p > 0.5) return 1.0 - beta_ppf_core(1.0 - p, a, a, lbeta, 0.5);
-        return beta_ppf_core(p, a, a, lbeta, 0.5);
+    if (p == p_mid) return 0.5;
+    if (a < 1.0 || b < 1.0) {
+        if (p > p_mid) return 1.0 - beta_ppf_small_left(1.0 - p, p, b, a, log_ba, log_ab);
+        return beta_ppf_small_left(p, 1.0 - p, a, b, log_ab, log_ba);
     }
-    if (a >= 1.0 && b >= 1.0) {
-        double p_mid = betainc_c(0.5, a, b, lbeta);
-        if (p == p_mid) return 0.5;
-        if (p > p_mid) return 1.0 - beta_ppf_core(1.0 - p, b, a, lbeta, 0.5);
-        return beta_ppf_core(p, a, b, lbeta, 0.5);
-    }
-    return beta_ppf_core(p, a, b, lbeta, 1.0);
+    if (p > p_mid) return 1.0 - beta_ppf_core(1.0 - p, b, a, lbeta, log_ba, log_ab, 0.5);
+    return beta_ppf_core(p, a, b, lbeta, log_ab, log_ba, 0.5);
 }
 
 static PyObject *py_beta_ppf(PyObject *self, PyObject *args) {
@@ -439,9 +571,12 @@ static PyObject *py_beta_ppf(PyObject *self, PyObject *args) {
     if (get_buf(op, &Pb, 0) || get_buf(oo, &Ob, 1)) goto done;
     Py_ssize_t n = Pb.len / (Py_ssize_t)sizeof(double);
     const double *pv = (const double *)Pb.buf; double *out = (double *)Ob.buf;
-    double lbeta = lgamma(a) + lgamma(b) - lgamma(a + b);
+    double lbeta = log_beta_c(a, b);
+    double log_ab = log_a_beta_c(a, b);
+    double log_ba = (a == b) ? log_ab : log_a_beta_c(b, a);
+    double p_mid = (a == b) ? 0.5 : betainc_c(0.5, a, b, lbeta, log_ab, log_ba);
     Py_BEGIN_ALLOW_THREADS
-    for (Py_ssize_t i = 0; i < n; i++) out[i] = beta_ppf_one(pv[i], a, b, lbeta);
+    for (Py_ssize_t i = 0; i < n; i++) out[i] = beta_ppf_one(pv[i], a, b, lbeta, log_ab, log_ba, p_mid);
     Py_END_ALLOW_THREADS
     ret = Py_None; Py_INCREF(ret);
 done:

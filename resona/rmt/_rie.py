@@ -37,41 +37,74 @@ _OLD_ALL = ["free_cumulants", "moments_from_cumulants", "freeness_defect", "cros
 from .._core._backend import _ACCEL
 from .._core._stieltjes import _stieltjes_at
 
+def _stieltjes_re_im(x: np.ndarray, eta_r: float):
+    """Overflow/underflow-safe (re_ker, im_ker) of 1 / ((x_i − x_j) − i·eta_r)."""
+    diff = x[:, None] - x[None, :]
+    h = np.hypot(diff, eta_r)
+    nz = diff != 0.0
+    h_nz = np.where(nz, h, 1.0)
+    with np.errstate(divide="ignore", over="ignore"):
+        re_ker = np.where(nz, (diff / h_nz) / h_nz, 0.0)
+        pos_h = h > 0.0
+        h_pos = np.where(pos_h, h, 1.0)
+        im_ker = np.where(pos_h, (eta_r / h_pos) / h_pos, np.inf)
+    return re_ker, im_ker
+
+
 def _rie_shrink(lam, q, eta, loo):
     """ξ_i = λ_i / |1 − q + q·λ_i·G(λ_i − iη)|² for a spectrum without
     structural zeros (the leave-one-out or the plain Stieltjes transform).
-    Also returns the per-atom neighbour-density weight w ∈ [0, 1) (loo) or
+    Also returns the per-atom neighbour-density weight w ∈ [0, 1] (loo) or
     ones (plain)."""
     n = len(lam)
-    if loo:
-        scale = float(np.median(np.abs(lam))) or 1.0
-        eta_r = 1.0 / np.sqrt(n) if eta is None else eta / scale
-        x = lam / scale
+    med = float(np.median(np.abs(lam)))
+    top = float(np.abs(lam).max()) if n else 0.0
+    scale = med if (med > 0.0 and top <= 1e140 * med) else (top or 1.0)
+    eta_r = (1.0 / math.sqrt(n)) if eta is None else (eta / scale)
+    x = lam / scale
+    if 1e-140 < eta_r < 1e140 and (top == 0.0 or 1e-140 < top < 1e140):
         D = x[:, None] - 1j * eta_r - x[None, :]
-        np.fill_diagonal(D, np.inf)                         # drop the self-term …
-        g_loo = (1.0 / D).sum(axis=1) / max(n - 1, 1)
-        im2 = g_loo.imag ** 2
-        w = im2 / (im2 + 0.25)                              # … re-admit by density
-        g = ((n - 1) * g_loo + w * (1j / eta_r)) / ((n - 1) + w)
-        denom = np.abs(1.0 - q + q * x * g) ** 2
-        if np.any(denom == 0.0) or not np.all(np.isfinite(denom)):
+        if loo:
+            np.fill_diagonal(D, np.inf)
+            g_loo = (1.0 / D).sum(axis=1) / max(n - 1, 1)
+            w = g_loo.imag ** 2 / (g_loo.imag ** 2 + 0.25)
+            g = ((n - 1) * g_loo + w * (1j / eta_r)) / ((n - 1) + w)
+        else:
+            w = np.ones(n)
+            g = (1.0 / D).mean(axis=1)
+        denom_sq = np.abs(1.0 - q + q * x * g) ** 2
+        if np.any(denom_sq == 0.0) or np.any(np.isnan(denom_sq)):
             raise DomainError("rie_clean: singular RIE denominator (zero eigenvalue at q = 1)")
-        return lam / denom, w
-    if eta is None:
-        # dimensionless units, as for loo=True: η = N^{-1/2} on λ / median|λ|,
-        # so that ξ(c·λ) = c·ξ(λ) (an absolute η would mix units)
-        scale = float(np.median(np.abs(lam))) or 1.0
-        x = lam / scale
-        g = _stieltjes_at(x, x, 1.0 / np.sqrt(n))
-        denom = np.abs(1.0 - q + q * x * g) ** 2
-        if np.any(denom == 0.0) or not np.all(np.isfinite(denom)):
-            raise DomainError("rie_clean: singular RIE denominator (zero eigenvalue at q = 1)")
-        return lam / denom, np.ones(n)
-    g = _stieltjes_at(lam, lam, eta)
-    denom = np.abs(1.0 - q + q * lam * g) ** 2
-    if np.any(denom == 0.0) or not np.all(np.isfinite(denom)):
+        return lam / denom_sq, w
+    re_ker, im_ker = _stieltjes_re_im(x, eta_r)
+    if loo:
+        np.fill_diagonal(re_ker, 0.0)
+        np.fill_diagonal(im_ker, 0.0)
+        denom_n = max(n - 1, 1)
+        re_loo = re_ker.sum(axis=1) / denom_n
+        im_loo = im_ker.sum(axis=1) / denom_n
+        big_im = np.abs(im_loo) > 1e8
+        im_safe = np.where(big_im, 1.0, im_loo)
+        im2 = im_safe * im_safe
+        w = np.where(big_im, 1.0, im2 / (im2 + 0.25))
+        re_g = ((n - 1) * re_loo) / ((n - 1) + w)
+        with np.errstate(divide="ignore", over="ignore"):
+            self_im = np.where(w > 0.0, w / eta_r, 0.0)
+            im_g = ((n - 1) * im_loo + self_im) / ((n - 1) + w)
+    else:
+        w = np.ones(n)
+        re_g = re_ker.mean(axis=1)
+        im_g = im_ker.mean(axis=1)
+    nz_x = x != 0.0
+    with np.errstate(over="ignore", invalid="ignore"):
+        re_D = (1.0 - q) + np.where(nz_x, q * x * re_g, 0.0)
+        im_D = np.where(nz_x, q * x * im_g, 0.0)
+    d = np.hypot(re_D, im_D)
+    if np.any(d == 0.0) or np.any(np.isnan(d)):
         raise DomainError("rie_clean: singular RIE denominator (zero eigenvalue at q = 1)")
-    return lam / denom, np.ones(n)
+    with np.errstate(over="ignore"):
+        xi = (lam / d) / d
+    return xi, w
 
 
 def _fit_trace(xi, target, cap, w, uniform=False):
@@ -274,16 +307,27 @@ def rie_clean_additive(eigenvalues: Sequence[float], sigma: float,
             raise NonFiniteInput(f"eta must be finite; got {eta}")
         if eta <= 0.0:
             raise InvalidArgument(f"eta must be positive; got {eta}")
+    n = len(lam)
+    if n == 0 or sigma == 0.0:
+        return lam.copy()
+    top = max(float(np.abs(lam).max()), sigma, 0.0 if eta is None else eta)
+    if top == 0.0:
+        return lam.copy()
+    _, e2 = math.frexp(top)
+    lam_u = np.ldexp(lam, -e2)
+    sig_u = math.ldexp(sigma, -e2)
     if eta is None:
-        n = max(len(lam), 1)
-        top = float(np.abs(lam).max()) if len(lam) else 0.0
-        scale = max(float(np.std(lam)) if len(lam) else 0.0, abs(float(sigma)),
-                    1e-12 * top) or 1.0
-        x = lam / scale
-        g = _stieltjes_at(x, x, 1.0 / np.sqrt(n)) / scale
+        top_u = float(np.abs(lam_u).max())
+        scale_u = max(float(np.std(lam_u)), sig_u, 1e-12 * top_u) or 1.0
+        x = lam_u / scale_u
+        re_ker, _ = _stieltjes_re_im(x, 1.0 / math.sqrt(n))
+        re_g_u = re_ker.mean(axis=1) / scale_u
     else:
-        g = _stieltjes_at(lam, lam, eta)
-    xi = lam - 2.0 * sigma ** 2 * np.real(g)
+        eta_u = math.ldexp(eta, -e2)
+        re_ker, _ = _stieltjes_re_im(lam_u, eta_u)
+        re_g_u = re_ker.mean(axis=1)
+    xi_u = lam_u - 2.0 * (sig_u * sig_u) * re_g_u
+    xi = np.ldexp(xi_u, e2)
     if np.any(xi < 0.0) and np.all(lam >= 0.0):
         warnings.warn(
             "rie_clean_additive: cleaning drove eigenvalue(s) negative — the "

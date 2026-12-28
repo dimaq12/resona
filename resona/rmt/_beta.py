@@ -22,7 +22,8 @@ reduce to that exact boundary measure.
 """
 from __future__ import annotations
 
-from .._core.errors import DomainError, InvalidArgument, NonFiniteInput, OperatorAccessError, ShapeError
+from .._core.errors import (DomainError, InvalidArgument, NonFiniteInput, OperatorAccessError,
+                            PrecisionLoss, ShapeError)
 
 import math
 
@@ -30,8 +31,27 @@ import numpy as np
 
 __all__ = ["beta_spectrum", "beta_from"]
 
+_GL16_X, _GL16_W = np.polynomial.legendre.leggauss(16)
 _GL24_X, _GL24_W = np.polynomial.legendre.leggauss(24)
 _GL32_X, _GL32_W = np.polynomial.legendre.leggauss(32)
+
+_ME_LEFT = np.array([
+    0.0, 1e-13, 1e-12, 1e-11, 1e-10, 1e-9, 1e-8, 1e-7, 1e-6, 1e-5,
+    3e-5, 1e-4, 3e-4, 1e-3, 3e-3, 1e-2, 3e-2, 0.1, 0.25,
+])
+_ME_EDGES = np.concatenate([_ME_LEFT, [0.5], 1.0 - _ME_LEFT[::-1]])
+
+
+def _build_panel_quad(edges: np.ndarray, gl_x: np.ndarray, gl_w: np.ndarray):
+    c = 0.5 * (edges[:-1] + edges[1:])
+    h = 0.5 * (edges[1:] - edges[:-1])
+    pts = c[:, None] + h[:, None] * gl_x[None, :]
+    wts = h[:, None] * gl_w[None, :]
+    return pts, wts, pts.ravel(), wts.ravel()
+
+
+_ME16_PANEL_X, _ME16_PANEL_W, _ME16_X, _ME16_W = _build_panel_quad(_ME_EDGES, _GL16_X, _GL16_W)
+_, _, _ME24_X, _ME24_W = _build_panel_quad(_ME_EDGES, _GL24_X, _GL24_W)
 
 
 def _binet_delta(z: float) -> float:
@@ -44,17 +64,30 @@ def _binet_delta(z: float) -> float:
     )
 
 
+def _delta_lgamma_sum(a: float, b: float) -> float:
+    """Cancellation-free ln Γ(1 + a) + ln Γ(1 + b) − ln Γ(1 + a + b) down to subnormal a, b."""
+    s = a + b
+    if s < 1e-3:
+        return -a * b * (
+            1.6449340668482264 - 1.2020569031595942 * s + 0.27058080842778455 * (2.0 * (a * a + b * b) + 3.0 * a * b)
+        )
+    return math.lgamma(1.0 + a) + math.lgamma(1.0 + b) - math.lgamma(1.0 + s)
+
+
 def _log_beta_fn(a: float, b: float) -> float:
     """Cancellation-free ln B(a, b) = ln Γ(a) + ln Γ(b) − ln Γ(a + b)."""
     if a < 50.0 and b < 50.0:
+        if min(a, b) < 1.0:
+            return math.log(a + b) - math.log(a) - math.log(b) + _delta_lgamma_sum(a, b)
         return math.lgamma(a) + math.lgamma(b) - math.lgamma(a + b)
     if a > b:
         a, b = b, a
     if a < 50.0:
         # a < 50 <= b: avoid lgamma(b) - lgamma(a + b) cancellation via log1p(a / b)
         s = a + b
+        lga = (math.lgamma(1.0 + a) - math.log(a)) if a < 1.0 else math.lgamma(a)
         return (
-            math.lgamma(a)
+            lga
             - (b - 0.5) * math.log1p(a / b)
             - a * math.log(s)
             + a
@@ -71,6 +104,36 @@ def _log_beta_fn(a: float, b: float) -> float:
         + _binet_delta(b)
         - _binet_delta(s)
     )
+
+
+def _lgamma1p(a: float) -> float:
+    """ln Γ(1 + a) without 1 + a mantissa loss for tiny a > 0."""
+    if a < 1e-3:
+        return a * (-0.5772156649015329 + a * (0.8224670334241132 - 0.40068563438653143 * a))
+    return math.lgamma(1.0 + a)
+
+
+def _binet_diff(b: float, a: float) -> float:
+    """_binet_delta(b) − _binet_delta(b + a) without cancellation when a << b."""
+    s = b + a
+    if a < 1e-2 * b:
+        bs = b * s
+        bs3 = bs * bs * bs
+        return a * (1.0 / (12.0 * bs) - (3.0 * b * s + a * a) / (360.0 * bs3) + 1.0 / (252.0 * bs3 * bs * b))
+    return _binet_delta(b) - _binet_delta(s)
+
+
+def _log_a_beta_fn(a: float, b: float) -> float:
+    """Cancellation-free ln(a · B(a, b)) across all a, b > 0 (down to subnormals)."""
+    if a < 50.0 and b < 50.0:
+        return math.log1p(a / b) + _delta_lgamma_sum(a, b)
+    if a < 50.0 <= b:
+        s = a + b
+        # -(b - 0.5)*log1p(a/b) - a*log(s) + a without a - a cancellation when a << b:
+        u = a / b
+        stirling_rem = -(b - 0.5) * float(_psi2(u)) + 0.5 * u - a * (math.log(b) + math.log1p(u))
+        return _lgamma1p(a) + stirling_rem + _binet_diff(b, a)
+    return math.log(a) + _log_beta_fn(a, b)
 
 
 def _psi2(u):
@@ -165,14 +228,125 @@ def _betainc(x, a, b):
             out[right] = 1.0 - _betainc_delta_left((1.0 - xf[right]) - q0, b, a)
         out = np.where(xf <= 0.0, 0.0, np.where(xf >= 1.0, 1.0, out))
         return out.reshape(shape)
-    lbeta = _log_beta_fn(a, b)
-    with np.errstate(divide='ignore', invalid='ignore'):
-        bt = np.exp(a * np.log(x) + b * np.log1p(-x) - lbeta)
+    log_ab = _log_a_beta_fn(a, b)
+    log_ba = log_ab if a == b else _log_a_beta_fn(b, a)
     sw = x >= (a + 1.0) / (a + b + 2.0)
     xs = np.where(sw, 1.0 - x, x)
     cf = np.where(sw, _betacf(np.where(sw, xs, 0.0), b, a), _betacf(np.where(sw, 0.0, xs), a, b))
-    out = np.where(sw, 1.0 - bt * cf / b, bt * cf / a)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        lx = np.log(x)
+        l1x = np.log1p(-x)
+        out = np.where(
+            sw,
+            1.0 - np.exp(a * lx + b * l1x - log_ba) * cf,
+            np.exp(a * lx + b * l1x - log_ab) * cf,
+        )
     out = np.where(x <= 0, 0.0, np.where(x >= 1, 1.0, out))
+    return out
+
+
+def _beta_hyp_delta(x: np.ndarray, a: float, b: float) -> np.ndarray:
+    """Non-negative tail a · Σ_{k>=1} ((1 − b)_k / (k! (a + k))) x^k for x ∈ [0, 0.5], b <= 1."""
+    s_tail = np.zeros_like(x)
+    term = np.ones_like(x)
+    for k in range(1, 128):
+        term = term * (((k - b) / k) * x)
+        add = term / (a + k)
+        s_tail = s_tail + add
+        if np.all(add <= 1e-16 * np.maximum(s_tail, 1e-300)):
+            break
+    return a * s_tail
+
+
+def _beta_ppf_small_left(q: np.ndarray, one_minus_q: np.ndarray, a: float, b: float) -> np.ndarray:
+    """Solve ln I_{e^u}(a, b) = ln q in log-space u = ln x <= ln(0.5) without underflow or cancellation."""
+    q = np.asarray(q, dtype=float)
+    one_minus_q = np.asarray(one_minus_q, dtype=float)
+    if q.size == 0:
+        return np.empty_like(q)
+    log_ab = _log_a_beta_fn(a, b)
+    log_ba = log_ab if a == b else _log_a_beta_fn(b, a)
+    log_q = np.where(q <= 0.5, np.log(q), np.log1p(-one_minus_q))
+    if a < 50.0 and b < 50.0:
+        dlg = _delta_lgamma_sum(a, b)
+        near_p0 = q >= 0.5 * (b / (a + b))
+        rhs = np.where(
+            near_p0,
+            np.log1p((a * q - b * one_minus_q) / b) + dlg,
+            log_q + math.log1p(a / b) + dlg,
+        )
+    else:
+        rhs = log_q + log_ab
+
+    u_sub = -744.4400719213812                                   # ln(nextafter(0.0, 1.0))
+    rhs_half_sub = a * (u_sub - math.log(2.0))
+    out = np.zeros_like(q)
+    keep = rhs > rhs_half_sub
+    if not np.any(keep):
+        return out
+
+    rhsa = rhs[keep]
+    u_hi_val = math.log(0.5) + 1e-15
+    u_lo = np.full_like(rhsa, -745.2)
+    u_hi = np.full_like(rhsa, u_hi_val)
+    u = np.clip(rhsa / a, -744.4, math.log(0.5))
+    use_hyp = b <= 1.0
+    thresh = (a + 1.0) / (a + b + 2.0)
+    eps = float(np.finfo(float).eps)
+    act = np.arange(rhsa.size)
+
+    for _ in range(48):
+        if act.size == 0:
+            break
+        ua = u[act]
+        ra = rhsa[act]
+        xv = np.exp(ua)
+        if use_hyp:
+            dser = _beta_hyp_delta(xv, a, b)
+            err = (a * ua + np.log1p(dser)) - ra
+            dl = a * np.exp((b - 1.0) * np.log1p(-xv)) / (1.0 + dser)
+        else:
+            sw = xv >= thresh
+            with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+                cf_l = _betacf(np.where(sw, 0.0, xv), a, b)
+                lhs_l = a * ua + b * np.log1p(-xv) + np.log(cf_l)
+                dl_l = a / ((1.0 - xv) * cf_l)
+                if np.any(sw):
+                    cf_r = _betacf(np.where(sw, 1.0 - xv, 0.0), b, a)
+                    comp = np.clip(np.exp(a * ua + b * np.log1p(-xv) - log_ba) * cf_r, 0.0, 1.0 - 1e-300)
+                    lhs_r = np.log1p(-comp) + log_ab
+                    dl_r = a * np.exp(a * ua + (b - 1.0) * np.log1p(-xv) - log_ab) / np.maximum(1.0 - comp, 1e-300)
+                    lhs = np.where(sw, lhs_r, lhs_l)
+                    dl = np.where(sw, dl_r, dl_l)
+                else:
+                    lhs = lhs_l
+                    dl = dl_l
+            err = lhs - ra
+        exact_hit = err == 0.0
+        if np.any(exact_hit):
+            act = act[~exact_hit]
+            if act.size == 0:
+                break
+            ua = u[act]
+            err = err[~exact_hit]
+            dl = dl[~exact_hit]
+        lo_a = np.where(err < 0.0, np.maximum(u_lo[act], ua), u_lo[act])
+        hi_a = np.where(err > 0.0, np.minimum(u_hi[act], ua), u_hi[act])
+        u_lo[act] = lo_a
+        u_hi[act] = hi_a
+        with np.errstate(divide="ignore", invalid="ignore"):
+            step_u = err / np.maximum(dl, 1e-300)
+            cand = ua - step_u
+        tol_ua = 2.0 * eps * np.maximum(1.0, np.abs(ua))
+        stalled = np.isfinite(cand) & ((cand == ua) | (np.abs(step_u) <= tol_ua))
+        inside = np.isfinite(cand) & (cand > lo_a) & (cand < hi_a)
+        un = np.where(inside, cand, np.where(stalled, ua, 0.5 * (lo_a + hi_a)))
+        u[act] = un
+        tol_u = 2.0 * eps * np.maximum(1.0, np.abs(un))
+        converged = stalled | (np.abs(un - ua) <= tol_u) | ((hi_a - lo_a) <= tol_u)
+        act = act[~converged]
+
+    out[keep] = np.clip(np.exp(u), 0.0, 0.5)
     return out
 
 
@@ -344,6 +518,16 @@ def _beta_ppf_np(p, a: float, b: float, x0=None):
         if np.any(right):
             dy = _beta_ppf_half(1.0 - p[right], b, a, return_delta=True)
             out[right] = np.clip(x_mode - dy, 0.0, 1.0)
+    elif min(a, b) < 1.0:
+        p_mid = 0.5 if a == b else float(_betainc(0.5, a, b))
+        left = (p > 0.0) & (p <= p_mid)
+        right = (p > p_mid) & (p < 1.0)
+        if np.any(left):
+            pl = p[left]
+            out[left] = _beta_ppf_small_left(pl, 1.0 - pl, a, b)
+        if np.any(right):
+            pr = p[right]
+            out[right] = 1.0 - _beta_ppf_small_left(1.0 - pr, pr, b, a)
     else:
         p_mid = 0.5 if a == b else float(_betainc(0.5, a, b))
         left = (p > 0.0) & (p <= p_mid)
@@ -363,30 +547,45 @@ def _maxent_ppf_01(q: np.ndarray, m1: float, var: float) -> tuple[np.ndarray, fl
     """Quantiles on [0, 1] and centered exponential parameters (θ1, θ2) of the Jaynes
     maximum-entropy density p(x) ∝ exp(θ1 (x − m1) + θ2 (x − m1)²) matching (m1, var)."""
     sig = math.sqrt(var)
-    lo_w = max(0.0, m1 - 12.0 * sig)
-    hi_w = min(1.0, m1 + 12.0 * sig)
-    edges = [0.0]
-    if lo_w > 1e-12:
-        edges.append(lo_w)
-    if hi_w - edges[-1] > 1e-12:
-        edges.append(hi_w)
-    if 1.0 - edges[-1] > 1e-12:
-        edges.append(1.0)
-    xs_list, ws_list = [], []
-    for a_e, b_e in zip(edges[:-1], edges[1:]):
-        c_e, h_e = 0.5 * (a_e + b_e), 0.5 * (b_e - a_e)
-        xs_list.append(c_e + h_e * _GL32_X)
-        ws_list.append(h_e * _GL32_W)
-    xg = np.concatenate(xs_list)
-    wg = np.concatenate(ws_list)
+    if sig < 0.05:
+        extra = [
+            max(0.0, m1 - 12.0 * sig),
+            max(0.0, m1 - 3.0 * sig),
+            m1,
+            min(1.0, m1 + 3.0 * sig),
+            min(1.0, m1 + 12.0 * sig),
+        ]
+        raw_edges = np.sort(np.concatenate([_ME_EDGES, extra]))
+        keep_e = np.concatenate([[True], np.diff(raw_edges) > 1e-15])
+        edges = raw_edges[keep_e]
+        edges[-1] = 1.0
+        panel_x, panel_w, xg, wg = _build_panel_quad(edges, _GL16_X, _GL16_W)
+        _, _, xg_chk, wg_chk = _build_panel_quad(edges, _GL24_X, _GL24_W)
+    else:
+        edges = _ME_EDGES
+        panel_x, panel_w, xg, wg = _ME16_PANEL_X, _ME16_PANEL_W, _ME16_X, _ME16_W
+        xg_chk, wg_chk = _ME24_X, _ME24_W
+
     dg = xg - m1
     dg2 = dg * dg
+    d0, d1_end = -m1, 1.0 - m1
+    d0_2, d1_2 = d0 * d0, d1_end * d1_end
+
+    def _safe_lw_max(th1: float, th2: float, lw_nodes: np.ndarray) -> float:
+        m_val = max(float(np.max(lw_nodes)), th1 * d0 + th2 * d0_2, th1 * d1_end + th2 * d1_2)
+        if th2 < 0.0:
+            xv = min(max(m1 - 0.5 * th1 / th2, 0.0), 1.0)
+            dv = xv - m1
+            m_val = max(m_val, th1 * dv + th2 * dv * dv)
+        return m_val
 
     def dual_obj_grad_hess(th1: float, th2: float):
         lw = th1 * dg + th2 * dg2
-        lw_max = float(np.max(lw))
+        lw_max = _safe_lw_max(th1, th2, lw)
         ew = wg * np.exp(lw - lw_max)
         z_tilde = float(np.sum(ew))
+        if not (z_tilde > 0.0 and math.isfinite(z_tilde)):
+            return math.inf, 0.0, 0.0, 0.0, 0.0, 0.0
         psi = lw_max + math.log(z_tilde) - th2 * var
         prob = ew / z_tilde
         c1 = float(np.sum(prob * dg))
@@ -399,12 +598,20 @@ def _maxent_ppf_01(q: np.ndarray, m1: float, var: float) -> tuple[np.ndarray, fl
         h22 = c4 - c2 * c2
         return psi, g1, g2, h11, h12, h22
 
-    th1 = 0.0
     sym = m1 == 0.5
-    th2 = -0.5 / var if sig < 0.2 * min(m1, 1.0 - m1) else 0.0
-    tol_g = 1e-15 * max(1.0, sig)
-    tol_v = 1e-15 * max(var, 1e-30)
-    for _ in range(40):
+    bernoulli = m1 * (1.0 - m1)
+    eps_b = bernoulli - var
+    if sig < 0.2 * min(m1, 1.0 - m1):
+        th1, th2 = 0.0, -0.5 / var
+    elif eps_b < 0.05 * bernoulli and eps_b > 0.0:
+        th2 = min(1.0 / eps_b, 1e11)
+        th1 = 0.0 if sym else (-(1.0 - 2.0 * m1) * th2 + math.log(m1 / (1.0 - m1)))
+    else:
+        th1, th2 = 0.0, 0.0
+
+    tol_g = 1e-14 * max(1.0, sig)
+    tol_v = 1e-14 * max(var, 1e-30)
+    for _ in range(80):
         psi, g1, g2, h11, h12, h22 = dual_obj_grad_hess(th1, th2)
         if sym:
             g1, h12 = 0.0, 0.0
@@ -429,9 +636,9 @@ def _maxent_ppf_01(q: np.ndarray, m1: float, var: float) -> tuple[np.ndarray, fl
         gnorm2 = g1 * g1 + g2 * g2
         eps_psi = 16.0 * float(np.finfo(float).eps) * max(1.0, abs(psi))
         alpha = 1.0
-        for _ in range(25):
+        for _ in range(40):
             n1, n2 = (0.0 if sym else th1 - alpha * d1), th2 - alpha * d2
-            if abs(n1) + abs(n2) < 1e16:
+            if abs(n1) + abs(n2) < 1e15:
                 psi_n, ng1, ng2, _, _, _ = dual_obj_grad_hess(n1, n2)
                 if sym:
                     ng1 = 0.0
@@ -445,28 +652,33 @@ def _maxent_ppf_01(q: np.ndarray, m1: float, var: float) -> tuple[np.ndarray, fl
         else:
             break
 
+    # Independent 24-node-per-panel moment closure verification:
+    dg_chk = xg_chk - m1
+    lw_chk = th1 * dg_chk + th2 * (dg_chk * dg_chk)
+    lw_max_chk = _safe_lw_max(th1, th2, lw_chk)
+    ew_chk = wg_chk * np.exp(lw_chk - lw_max_chk)
+    z_chk = float(np.sum(ew_chk))
+    if not (z_chk > 0.0 and math.isfinite(z_chk)):
+        raise PrecisionLoss("beta_spectrum(family='maxent'): dual normalization collapsed; moment closure unreachable in float64")
+    prob_chk = ew_chk / z_chk
+    m1_chk = float(np.sum(prob_chk * xg_chk))
+    m2_chk = float(np.sum(prob_chk * (xg_chk * xg_chk)))
+    m2_target = var + m1 * m1
+    if abs(m1_chk - m1) > 1e-8 or abs(m2_chk - m2_target) > 1e-8:
+        raise PrecisionLoss(
+            f"beta_spectrum(family='maxent'): moment closure residual exceeded 1e-8 "
+            f"(|E[X]−μ1|={abs(m1_chk - m1):.3g}, |E[X²]−μ2|={abs(m2_chk - m2_target):.3g})"
+        )
+
     lw = th1 * dg + th2 * dg2
-    lw_max = float(np.max(lw))
-    z_tilde = float(np.sum(wg * np.exp(lw - lw_max)))
+    lw_max = _safe_lw_max(th1, th2, lw)
+    ew_panel = panel_w * np.exp((th1 * (panel_x - m1) + th2 * (panel_x - m1) ** 2) - lw_max)
+    z_tilde = float(np.sum(ew_panel))
+    panel_probs = np.sum(ew_panel, axis=1) / z_tilde
+    panel_cum = np.concatenate([[0.0], np.cumsum(panel_probs)])
+    panel_cum[-1] = 1.0
 
-    def cdf_and_pdf(x_arr: np.ndarray):
-        cdf_out = np.empty_like(x_arr)
-        for idx, xv in enumerate(x_arr):
-            acc = 0.0
-            for a_e, b_e in zip(edges[:-1], edges[1:]):
-                if xv <= a_e:
-                    break
-                hi_e = min(float(xv), b_e)
-                c_e, h_e = 0.5 * (a_e + hi_e), 0.5 * (hi_e - a_e)
-                pts = c_e + h_e * _GL32_X
-                dp = pts - m1
-                acc += h_e * float(np.sum(_GL32_W * np.exp(th1 * dp + th2 * dp * dp - lw_max)))
-            cdf_out[idx] = acc / z_tilde
-        dx_a = x_arr - m1
-        pdf_out = np.exp(th1 * dx_a + th2 * dx_a * dx_a - lw_max) / z_tilde
-        return cdf_out, pdf_out
-
-    probs_g = (wg * np.exp(lw - lw_max)) / z_tilde
+    probs_g = ew_panel.ravel() / z_tilde
     cum_g = np.concatenate([[0.0], np.cumsum(probs_g)])
     cum_g[-1] = 1.0
     x_edges = np.concatenate([[0.0], 0.5 * (xg[:-1] + xg[1:]), [1.0]])
@@ -474,16 +686,29 @@ def _maxent_ppf_01(q: np.ndarray, m1: float, var: float) -> tuple[np.ndarray, fl
     def solve_quantiles(qq: np.ndarray) -> np.ndarray:
         if qq.size == 0:
             return np.empty_like(qq)
-        x = np.clip(np.interp(qq, cum_g, x_edges), 1e-15, 1.0 - 1e-15)
-        x_lo = np.zeros_like(qq)
-        x_hi = np.ones_like(qq)
+        p_idx = (np.searchsorted(panel_cum, qq, side="right") - 1).clip(0, len(edges) - 2)
+        a_p = edges[p_idx]
+        b_p = edges[p_idx + 1]
+        base_cdf = panel_cum[p_idx]
+        x = np.clip(np.interp(qq, cum_g, x_edges), a_p, b_p)
+        x_lo = a_p.copy()
+        x_hi = b_p.copy()
         act = np.arange(qq.size)
-        for _ in range(25):
+        for _ in range(28):
             if act.size == 0:
                 break
             xa = x[act]
             qa = qq[act]
-            F_x, f_x = cdf_and_pdf(xa)
+            ap = a_p[act]
+            bc = base_cdf[act]
+            c_e = 0.5 * (ap + xa)
+            h_e = 0.5 * (xa - ap)
+            pts = c_e[:, None] + h_e[:, None] * _GL16_X[None, :]
+            dp = pts - m1
+            sub_int = h_e * (np.exp(th1 * dp + th2 * dp * dp - lw_max) @ _GL16_W)
+            F_x = bc + sub_int / z_tilde
+            dx_a = xa - m1
+            f_x = np.exp(th1 * dx_a + th2 * dx_a * dx_a - lw_max) / z_tilde
             err = F_x - qa
             exact_hit = err == 0.0
             if np.any(exact_hit):
@@ -491,7 +716,6 @@ def _maxent_ppf_01(q: np.ndarray, m1: float, var: float) -> tuple[np.ndarray, fl
                 if act.size == 0:
                     break
                 xa = x[act]
-                qa = qq[act]
                 f_x = f_x[~exact_hit]
                 err = err[~exact_hit]
             lo_a = np.where(err < 0.0, np.maximum(x_lo[act], xa), x_lo[act])
@@ -504,7 +728,8 @@ def _maxent_ppf_01(q: np.ndarray, m1: float, var: float) -> tuple[np.ndarray, fl
             inside = np.isfinite(cand) & (cand > lo_a) & (cand < hi_a)
             xn = np.where(stalled, xa, np.where(inside, cand, 0.5 * (lo_a + hi_a)))
             x[act] = xn
-            converged = stalled | (inside & (np.abs(xn - xa) <= 1e-15 * np.maximum(xn, 1e-300)))
+            tol_x = 1e-15 * np.maximum(xn, 1e-300)
+            converged = stalled | (inside & (np.abs(xn - xa) <= tol_x)) | ((hi_a - lo_a) <= tol_x)
             act = act[~converged]
         return np.clip(x, 0.0, 1.0)
 
@@ -676,7 +901,7 @@ def beta_spectrum(E0: float, Emax: float, mu1, mu2, N: int,
         # Lower Markov–Krein boundary σ² = 0: unique point mass δ_{μ1}
         levels = np.full(N, E0 + span * m1)
         ab = (0.0, 0.0) if bernoulli == 0.0 else (math.inf, math.inf)
-    elif raw_var >= bernoulli - 1e-12:
+    elif raw_var >= bernoulli - 1e-14 * max(bernoulli, 1.0):
         # Upper Markov–Krein boundary σ² = m1(1 − m1) (and clamped over-dispersed moments):
         # unique probability measure on [E0, Emax] is Bernoulli (1 − m1)δ_{E0} + m1 δ_{Emax}.
         p0 = 1.0 - m1
@@ -692,8 +917,8 @@ def beta_spectrum(E0: float, Emax: float, mu1, mu2, N: int,
     else:
         var = raw_var
         c = bernoulli / var - 1.0
-        a = max(m1 * c, 1e-3)
-        b = a if m1 == 0.5 else max((1.0 - m1) * c, 1e-3)
+        a = m1 * c
+        b = a if m1 == 0.5 else (1.0 - m1) * c
         levels = E0 + span * _beta_ppf(q_grid, a, b)
         ab = (a, b)
 

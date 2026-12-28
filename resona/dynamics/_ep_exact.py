@@ -36,14 +36,21 @@ __all__ = ["exceptional_points_exact"]
 # ==============================================================================
 # Gaussian rational field Q(i) for exact complex inputs
 # ==============================================================================
+def _canon_fraction(q: Fraction) -> Fraction:
+    """Ensure Fraction numerator and denominator are unbound Python ints (never narrow NumPy ints)."""
+    if type(q.numerator) is int and type(q.denominator) is int:
+        return q
+    return Fraction(int(q.numerator), int(q.denominator))
+
+
 class _GaussQ:
     """Exact Gaussian rational re + im * i with re, im in Q."""
 
     __slots__ = ("re", "im")
 
     def __init__(self, re: Fraction | int = 0, im: Fraction | int = 0):
-        self.re = re if isinstance(re, Fraction) else Fraction(re)
-        self.im = im if isinstance(im, Fraction) else Fraction(im)
+        self.re = _canon_fraction(re) if isinstance(re, Fraction) else Fraction(int(re), 1) if isinstance(re, (int, np.integer)) else Fraction(re)
+        self.im = _canon_fraction(im) if isinstance(im, Fraction) else Fraction(int(im), 1) if isinstance(im, (int, np.integer)) else Fraction(im)
 
     @classmethod
     def _coerce(cls, other: Any) -> "_GaussQ":
@@ -129,34 +136,63 @@ class _GaussQ:
 # ==============================================================================
 # Exact input parsing & validation
 # ==============================================================================
+def _longdouble_to_fraction(val: np.longdouble) -> Fraction:
+    """Losslessly convert a finite np.longdouble to an exact Fraction without intermediate float64 cast."""
+    if not np.isfinite(val):
+        raise NonFiniteInput("exceptional_points_exact received NaN or infinite entry")
+    if val == 0:
+        return Fraction(0, 1)
+    bits = int(np.finfo(np.longdouble).nmant) + 1
+    mant, exp = np.frexp(val)
+    scaled = np.ldexp(mant, bits)
+    num = int(scaled)
+    e = int(exp)
+    if np.ldexp(np.longdouble(num), e - bits) != val:
+        if hasattr(val, "as_integer_ratio"):
+            nr, dr = val.as_integer_ratio()
+            return Fraction(int(nr), int(dr))
+        raise PrecisionLoss("exceptional_points_exact could not convert longdouble entry losslessly")
+    return Fraction(num << (e - bits), 1) if e >= bits else Fraction(num, 1 << (bits - e))
+
+
 def _to_exact_scalar(val: Any) -> tuple[Fraction, Fraction]:
     """Convert a scalar entry to an exact (re, im) pair of Fractions, validating type & finiteness."""
     if isinstance(val, (bool, np.bool_)):
         raise UnsupportedType("exceptional_points_exact does not accept boolean entries")
     if isinstance(val, Fraction):
-        return val, Fraction(0)
+        return _canon_fraction(val), Fraction(0, 1)
     if isinstance(val, _GaussQ):
-        return val.re, val.im
+        return _canon_fraction(val.re), _canon_fraction(val.im)
     if isinstance(val, (int, np.integer)):
-        return Fraction(int(val)), Fraction(0)
+        return Fraction(int(val), 1), Fraction(0, 1)
     if isinstance(val, Decimal):
         if not val.is_finite():
             raise NonFiniteInput("exceptional_points_exact received non-finite Decimal entry")
-        return Fraction(val), Fraction(0)
+        return Fraction(val), Fraction(0, 1)
+    if isinstance(val, np.longdouble):
+        return _longdouble_to_fraction(val), Fraction(0, 1)
+    if isinstance(val, np.clongdouble):
+        return (
+            _longdouble_to_fraction(np.longdouble(val.real)),
+            _longdouble_to_fraction(np.longdouble(val.imag)),
+        )
     if isinstance(val, (float, np.floating)):
         fv = float(val)
         if not math.isfinite(fv):
             raise NonFiniteInput("exceptional_points_exact received NaN or infinite entry")
-        return Fraction(*fv.as_integer_ratio()), Fraction(0)
+        nr, dr = fv.as_integer_ratio()
+        return Fraction(int(nr), int(dr)), Fraction(0, 1)
     if isinstance(val, (complex, np.complexfloating)):
         re_f = float(np.real(val))
         im_f = float(np.imag(val))
         if not (math.isfinite(re_f) and math.isfinite(im_f)):
             raise NonFiniteInput("exceptional_points_exact received NaN or infinite complex entry")
-        return Fraction(*re_f.as_integer_ratio()), Fraction(*im_f.as_integer_ratio())
+        nr, dr = re_f.as_integer_ratio()
+        ni, di = im_f.as_integer_ratio()
+        return Fraction(int(nr), int(dr)), Fraction(int(ni), int(di))
     if isinstance(val, str):
         try:
-            return Fraction(val.strip()), Fraction(0)
+            return Fraction(val.strip()), Fraction(0, 1)
         except Exception as exc:
             raise UnsupportedType(f"exceptional_points_exact cannot parse rational string {val!r}") from exc
     raise UnsupportedType(f"exceptional_points_exact does not support entry of type {type(val).__name__}")
@@ -785,16 +821,17 @@ def _factor_monic_sqf_gaussq(f: list[_GaussQ]) -> list[list[_GaussQ]]:
         return [g]
 
     # Clear Gaussian denominators: LCM of all rational denominators in real and imag parts
-    def _gauss_denom_bound(poly: list[_GaussQ]) -> int:
+    def _gauss_denom_and_bits(poly: list[_GaussQ]) -> tuple[int, int]:
         # Norm N(poly) = poly * conj(poly) lies in Q[x]; primitive Z[x] leading coeff bounds denom
         p_conj = [_GaussQ(c.re, -c.im) for c in poly]
         norm_g = _pmul(poly, p_conj, G0)
         norm_q = [c.re for c in norm_g]
-        _, fd_norm = _primitive_z_poly(norm_q)
-        return fd_norm
+        prim_n, fd_norm = _primitive_z_poly(norm_q)
+        bits_n = max(abs(v).bit_length() for v in prim_n) + fd_norm.bit_length()
+        return fd_norm, bits_n
 
-    Fd = _gauss_denom_bound(g)
-    prec_digits = max(80, Fd.bit_length() + 60)
+    Fd, bits_g = _gauss_denom_and_bits(g)
+    prec_digits = max(80, int(bits_g * 0.5) + 60)
     factors: list[list[_GaussQ]] = []
 
     with localcontext() as ctx:
@@ -847,7 +884,7 @@ def _factor_monic_sqf_gaussq(f: list[_GaussQ]) -> list[list[_GaussQ]]:
                 if _pis_zero(r_div, G0):
                     factors.append(cand_g)
                     g = q_div
-                    Fd = _gauss_denom_bound(g)
+                    Fd, _ = _gauss_denom_and_bits(g)
                     Fd_dec = Decimal(Fd)
                     idx_set = set(idxs)
                     rem_roots = [rt for k_rt, rt in enumerate(rem_roots) if k_rt not in idx_set]
@@ -1389,7 +1426,9 @@ def exceptional_points_exact(A0: Any, A1: Any) -> ExactEPAtlasResult:
                 prim_h, fd_h = _primitive_z_poly(h_poly)
                 h_bits = max(abs(v).bit_length() for v in prim_h) + fd_h.bit_length()
             else:
-                h_bits = 80
+                h_conj_b = [_GaussQ(c.re, -c.im) for c in h_poly]
+                prim_nh, fd_nh = _primitive_z_poly([c.re for c in _pmul(h_poly, h_conj_b, base_zero)])
+                h_bits = max(80, max(abs(v).bit_length() for v in prim_nh) + fd_nh.bit_length())
             prec_h = max(84, int(h_bits * 0.5) + 56)
 
             with localcontext() as ctx:
@@ -1443,7 +1482,7 @@ def exceptional_points_exact(A0: Any, A1: Any) -> ExactEPAtlasResult:
                     min_poly_q = tuple(c.re for c in h_poly)
                 else:
                     norm_h = _pmul(h_poly, h_conj, base_zero)
-                    min_poly_q = tuple(c.re for c in _pgcd([c.re for c in norm_h], [Fraction(0)], Fraction(0)))
+                    min_poly_q = tuple(_pgcd([c.re for c in norm_h], [Fraction(0)], Fraction(0)))
                 if deg_h == 1 and h_poly[0].im == 0:
                     field_name = "Q"
                 elif deg_h == 1:

@@ -712,9 +712,18 @@ _FAMS = {
 
 
 def _resolve_f(f):
-    """Accept a callable or a family name ('log', 'inv', 'sqrt', 'exp')."""
+    """Accept a callable, a family name ('log', 'inv', 'sqrt', 'exp'), or ('exp', t)."""
     if callable(f):
         return f, None
+    if isinstance(f, tuple) and len(f) == 2 and isinstance(f[0], str) and f[0] == "exp":
+        try:
+            t_c = complex(f[1])
+        except (TypeError, ValueError) as exc:
+            raise InvalidArgument(f"f=('exp', t) needs a numeric exponent t; got {f[1]!r}") from exc
+        if not (math.isfinite(t_c.real) and math.isfinite(t_c.imag)):
+            raise NonFiniteInput("f=('exp', t) exponent t must be finite")
+        t_val = float(t_c.real) if t_c.imag == 0.0 else t_c
+        return (lambda x, s=t_val: np.exp(s * np.asarray(x))), ("exp", t_val)
     if f in _FAMS:
         return _FAMS[f][0], f
     raise InvalidArgument(f"unknown f family {f!r}; use a callable or one of {list(_FAMS)}")
@@ -749,18 +758,192 @@ with _localcontext() as _ctx:
     _LN2_LO = float(_Decimal(2).ln() - _Decimal.from_float(_LN2_HI))
 
 
-def _exp_with_norm_sq(nodes, nv: float):
-    """Evaluate nv**2 * exp(nodes) without intermediate underflow/overflow of exp(nodes) or nv**2."""
+def _shift_exp_ldexp(nodes, anchor: float) -> Tuple[np.ndarray, int]:
+    """Return ``(u, k_exp2)`` with ``exp(nodes) == exp(u) * 2**k_exp2`` and
+    ``anchor - k_exp2 * ln(2) in [0, ln(2))`` to < 0.5 ULP across arbitrary scales."""
     nodes = np.asarray(nodes, dtype=float)
-    if nv == 0.0:
-        return np.zeros_like(nodes)
-    mant, e2 = math.frexp(nv)
-    k2 = 2.0 * float(e2)
-    # Cancel large negative/positive nodes against k2 * _LN2_HI first (0-ULP product),
-    # then add the small remainder 2*ln(mant) + k2 * _LN2_LO.
-    arg = (nodes + k2 * _LN2_HI) + (2.0 * math.log(mant) + k2 * _LN2_LO)
-    with np.errstate(over="ignore", under="ignore"):
-        return np.exp(arg)
+    k_exp2 = int(math.floor(float(anchor) / math.log(2.0)))
+    if abs(k_exp2) <= 65536:
+        u = (nodes - k_exp2 * _LN2_HI) - k_exp2 * _LN2_LO
+        return u, k_exp2
+    digits = int(math.ceil(math.log10(max(abs(anchor), 1.0)))) + 40
+    with _localcontext() as ctx:
+        ctx.prec = max(80, digits)
+        ln2_d = _Decimal(2).ln()
+        anch_d = _Decimal.from_float(float(anchor))
+        k_exp2 = int(math.floor(anch_d / ln2_d))
+        shift_d = _Decimal(k_exp2) * ln2_d
+        u = np.array([float(_Decimal.from_float(float(x)) - shift_d) for x in nodes.ravel()],
+                     dtype=float).reshape(nodes.shape)
+    return u, k_exp2
+
+
+def _scaled_exp_sum(nodes, weights, mult_mant: float, mult_exp2: int) -> float:
+    """Evaluate ``(mult_mant * 2**mult_exp2) * sum_i weights_i * exp(nodes_i)`` without
+    premature underflow or overflow of ``exp(nodes_i)`` before multiplying by ``mult``."""
+    nodes = np.asarray(nodes, dtype=float).ravel()
+    weights = np.asarray(weights, dtype=float).ravel()
+    if mult_mant == 0.0 or nodes.size == 0:
+        return 0.0
+    pos = weights > 0.0
+    if not np.any(pos):
+        return 0.0
+    nd_p, wt_p = nodes[pos], weights[pos]
+    anchor = float(np.max(nd_p))
+    u, k_exp2 = _shift_exp_ldexp(nd_p, anchor)
+    with np.errstate(under="ignore"):
+        terms = np.exp(u + np.log(wt_p))
+    s_mant = float(mult_mant) * float(np.sum(terms))
+    if s_mant == 0.0:
+        return 0.0
+    sm, se = math.frexp(s_mant)
+    tot_e = k_exp2 + int(mult_exp2) + se
+    if tot_e > 1024:
+        return math.inf
+    if tot_e < -1075:
+        return 0.0
+    return math.ldexp(sm, tot_e)
+
+
+def _ldexp_outward_nonneg(lo_m: float, hi_m: float, exp2: int) -> Tuple[float, float]:
+    """Convert ``[lo_m, hi_m] * 2**exp2`` (``0 <= lo_m <= hi_m``) to IEEE-754 float64
+    with strict outward rounding (at least 1 ULP outward, including subnormals)."""
+    if hi_m <= 0.0:
+        return 0.0, 0.0
+    hm, he = math.frexp(hi_m)
+    e_hi = int(exp2) + he
+    if e_hi > 1024:
+        raise PrecisionLoss("exponential bracket overflows float64 working range")
+    if lo_m <= 0.0:
+        lo_out = 0.0
+    else:
+        lm, le = math.frexp(lo_m)
+        e_lo = int(exp2) + le
+        if e_lo < -1075:
+            lo_out = 0.0
+        else:
+            lo_near = math.ldexp(lm, e_lo)
+            lo_out = max(0.0, float(np.nextafter(lo_near, -np.inf))) if lo_near > 0.0 else 0.0
+    if e_hi < -1075:
+        hi_out = float(np.nextafter(0.0, np.inf))
+    else:
+        try:
+            hi_near = math.ldexp(hm, e_hi)
+        except OverflowError as exc:
+            raise PrecisionLoss("exponential bracket overflows float64 working range") from exc
+        if not math.isfinite(hi_near):
+            raise PrecisionLoss("exponential bracket overflows float64 working range")
+        hi_out = float(np.nextafter(hi_near, np.inf))
+        if not math.isfinite(hi_out):
+            raise PrecisionLoss("exponential bracket overflows float64 working range")
+    return lo_out, hi_out
+
+
+def _probe_matvec_err(raw_op, matvec, N: int, vh=None, nv: float = 1.0) -> Tuple[float, float]:
+    """Return ``(matvec_err, eps_mv)`` for certified quadratic-form and trace brackets.
+
+    Inspects actual returned dtype of ``matvec`` (catching ``float16`` / ``float32``
+    outputs directly) and probes homogeneity plus linearity across multiple scales
+    ``delta in (2**-50, 2**-23, 2**-10)`` so a callable internally casting to single
+    or half precision reports its true perturbation floor (~1.2e-7 for float32)."""
+    eps = float(np.finfo(float).eps)
+    xv = None if vh is None else _xp(vh)
+    if isinstance(raw_op, np.ndarray) and raw_op.ndim == 2 and xv is None:
+        if vh is not None:
+            q0, _ = _unit_and_norm(vh)
+        else:
+            idx = np.arange(N, dtype=float)
+            q0, _ = _unit_and_norm(np.cos(0.7 * idx) + 0.1)
+        aq = np.abs(q0)
+        s2 = 0.0
+        for r0 in range(0, N, 8):
+            row_abs = np.abs(raw_op[r0:r0 + 8]) @ aq
+            s2 += float(np.dot(row_abs, row_abs))
+        return (math.sqrt(N) + 2.0) * eps * math.sqrt(s2), eps
+    if xv is None and raw_op is not None and (
+        hasattr(raw_op, "tocsr") or (hasattr(raw_op, "data") and hasattr(raw_op, "__abs__"))
+    ):
+        if vh is not None:
+            q0, _ = _unit_and_norm(vh)
+        else:
+            idx = np.arange(N, dtype=float)
+            q0, _ = _unit_and_norm(np.cos(0.7 * idx) + 0.1)
+        abs_Aq = abs(raw_op) @ np.abs(q0)
+        return (math.sqrt(N) + 2.0) * eps * _safe_host_norm(abs_Aq), eps
+
+    if xv is None:
+        _, xp_op, ref_op = _probe_operator(matvec, N)
+    else:
+        xp_op, ref_op = xv, vh
+
+    if xp_op is None:
+        idx = np.arange(N, dtype=float)
+        u_raw = np.cos(1.618033988749895 * (idx + 1.0) + 0.37)
+        u, _ = _unit_and_norm(u_raw)
+        if vh is not None:
+            q0, _ = _unit_and_norm(vh)
+            if np.iscomplexobj(q0):
+                u_c, _ = _unit_and_norm(u_raw + 1j * np.sin(2.718281828459045 * (idx + 1.0) + 0.19))
+                u = u_c
+        else:
+            q0, _ = _unit_and_norm(np.cos(0.7 * idx) + 0.1)
+        try:
+            w0_raw = matvec(q0)
+            Au_raw = matvec(u)
+        except Exception:
+            q0 = q0.astype(complex)
+            u = u.astype(complex)
+            w0_raw = matvec(q0)
+            Au_raw = matvec(u)
+        w0 = np.asarray(w0_raw)
+        Au = np.asarray(Au_raw)
+        eps_mv = eps
+        for arr_y in (w0, Au):
+            if np.issubdtype(arr_y.dtype, np.inexact):
+                eps_mv = max(eps_mv, float(np.finfo(arr_y.dtype).eps))
+        nw0 = _safe_host_norm(w0)
+        nAu = _safe_host_norm(Au)
+        err0 = 0.0
+        if vh is not None and nv != 1.0 and 1e-140 < nv < 1e140:
+            err0 = _safe_host_norm(np.asarray(matvec(vh)) / nv - w0)
+        # Non-dyadic homogeneity probe catches internal float32/float16 quantization even on sparse q0
+        c_hom = 1.0 / 3.0
+        if nAu > 0.0:
+            Acu = np.asarray(matvec(c_hom * u))
+            if np.issubdtype(Acu.dtype, np.inexact):
+                eps_mv = max(eps_mv, float(np.finfo(Acu.dtype).eps))
+            eps_hom = _safe_host_norm(Acu - c_hom * Au) / (c_hom * nAu)
+            eps_mv = max(eps_mv, 2.0 * eps_hom)
+        # Multi-scale linearity probes across float64, float32, and float16 thresholds
+        for d_base in (2.0 ** -50, 2.0 ** -23, 2.0 ** -10):
+            d_s = d_base * (1.0 + 1.0 / 7.0)
+            yd = np.asarray(matvec(q0 + d_s * u))
+            if np.issubdtype(yd.dtype, np.inexact):
+                eps_mv = max(eps_mv, float(np.finfo(yd.dtype).eps))
+            lin_res = _safe_host_norm(yd - w0 - d_s * Au)
+            denom = nw0 + d_s * nAu
+            if denom > 0.0:
+                eps_mv = max(eps_mv, 2.0 * (lin_res / denom))
+        op_scale = max(nw0, nAu)
+        matvec_err = max(1.5 * err0, (math.sqrt(N) + 2.0) * eps_mv * op_scale)
+        return matvec_err, eps_mv
+
+    # Device operator path
+    q0 = (vh / nv) if vh is not None else _probe_operator(matvec, N)[2]
+    q0 = q0 / float(xp_op.norm(q0))
+    w0 = matvec(q0)
+    dt_w = _dtype_of(w0)
+    eps_mv = float(np.finfo(dt_w).eps) if np.issubdtype(dt_w, np.inexact) else eps
+    nw0 = float(xp_op.norm(w0))
+    err0 = 0.0
+    if vh is not None and nv != 1.0 and 1e-30 < nv < 1e30:
+        err0 = float(xp_op.norm(matvec(vh) / nv - w0))
+    c_hom = 1.0 / 3.0
+    if nw0 > 0.0:
+        wc = matvec(q0 * c_hom)
+        eps_mv = max(eps_mv, 2.0 * float(xp_op.norm(wc - w0 * c_hom)) / (c_hom * nw0))
+    matvec_err = max(1.5 * err0, (math.sqrt(N) + 2.0) * eps_mv * nw0)
+    return matvec_err, eps_mv
 
 
 def _radau_value(al, be, f, end):
@@ -794,26 +977,70 @@ def _radau_eval_real(al, be, func, end):
     return _rule_eval_real(al_ext, be[:kk - 1], func)
 
 
+def _exp_with_norm_sq(nodes, nv: float):
+    """Evaluate nv**2 * exp(nodes) without intermediate underflow/overflow of exp(nodes) or nv**2."""
+    nodes = np.asarray(nodes, dtype=float)
+    if nv == 0.0:
+        return np.zeros_like(nodes)
+    mant, e2 = math.frexp(nv)
+    k2 = 2.0 * float(e2)
+    arg = (nodes + k2 * _LN2_HI) + (2.0 * math.log(mant) + k2 * _LN2_LO)
+    with np.errstate(over="ignore", under="ignore"):
+        return np.exp(arg)
+
+
 def _bracket(al, be, fam, support, *, broke_down: bool = False, b_stop: float = 0.0,
-             matvec_err: float = 0.0, nv_scale: Optional[float] = None):
+             matvec_err: float = 0.0, nv_scale: Optional[float] = None,
+             eps_op: float = 0.0, mult_ldexp: Optional[Tuple[float, int]] = None):
     """Certified [lo, hi] for ∫f dμ of ONE unit-mass tridiagonal measure
-    (or scaled directly by ``nv_scale**2`` inside log-space when ``fam == 'exp'``
-    and ``nv_scale`` is supplied).
+    (or scaled directly by ``mult_ldexp = (m_M, e_M)`` / ``nv_scale**2`` inside
+    base-2 ``ldexp`` log-space when ``fam == 'exp'`` or ``('exp', t)``).
 
     Accounts for Lanczos projection residual, operator evaluation roundoff
     ``matvec_err``, and tridiagonal eigensolver backward error ||ΔA||_2 <= δ via
-    Lowner operator monotonicity (for inv, log, sqrt) and Duhamel's operator-norm
-    bound (for exp), plus outward quadrature sum rounding.
+    Lowner operator monotonicity + boundary sensitivity (for inv, log, sqrt) and
+    Duhamel's operator-norm bound (for exp), plus outward IEEE-754 rounding.
     Works for any m >= 1 (early invariant-subspace breakdown uses exact Gauss on
     the shifted projections) and refuses with PrecisionLoss when support lies within
     floating-point rounding uncertainty of a singularity.
     """
-    func, _, which = _FAMS[fam]
     al = np.asarray(al, dtype=float)
     be = np.asarray(be, dtype=float)
     m = len(al)
     if m < 1:
         raise ShapeError("certified bounds need at least 1 Lanczos step")
+
+    # Reduce ('exp', t) with real t to 'exp' on the scaled Jacobi matrix t * T_m
+    if isinstance(fam, tuple) and len(fam) == 2 and fam[0] == "exp":
+        t_val = fam[1]
+        if isinstance(t_val, complex) and t_val.imag != 0.0:
+            raise DomainError("certified exponential bracket requires a real exponent t in ('exp', t)")
+        t_f = float(t_val)
+        a_sup, b_sup = (support if support is not None else (None, None))
+        if t_f > 0.0:
+            if b_sup is None:
+                raise OperatorAccessError("f=('exp', t) with t > 0 needs support=(..., b) with b >= lambda_max")
+            sup_scaled = (None, t_f * float(b_sup))
+        elif t_f < 0.0:
+            if a_sup is None:
+                raise OperatorAccessError("f=('exp', t) with t < 0 needs support=(a, ...) with a <= lambda_min")
+            sup_scaled = (None, t_f * float(a_sup))
+        else:
+            sup_scaled = (None, 0.0)
+        return _bracket(
+            t_f * al,
+            abs(t_f) * be,
+            "exp",
+            sup_scaled,
+            broke_down=broke_down,
+            b_stop=abs(t_f) * float(b_stop),
+            matvec_err=abs(t_f) * float(matvec_err),
+            nv_scale=nv_scale,
+            eps_op=eps_op,
+            mult_ldexp=mult_ldexp,
+        )
+
+    func, _, which = _FAMS[fam]
     # Single eigendecomposition of T_m: T_m ± δ I has identical eigenvectors S and shifted nodes th ± δ!
     th, S = _eigh_tridiag(al, be[:m - 1])
     w0 = S[0, :] ** 2
@@ -823,9 +1050,11 @@ def _bracket(al, be, fam, support, *, broke_down: bool = False, b_stop: float = 
     th_lo, th_hi = float(th[0]), float(th[-1])
     tnorm = max(abs(th_lo), abs(th_hi), float(np.max(np.abs(al))), 1e-300)
     eps = float(np.finfo(float).eps)
+    eps_eff = max(eps, float(eps_op))
+    delta_mv = math.sqrt(2.0 * m) * float(matvec_err) + 4.0 * eps_eff * tnorm
     delta = ((float(b_stop) if broke_down else 0.0)
-             + (4.0 * m + 16.0) * eps * tnorm
-             + math.sqrt(m) * float(matvec_err))
+             + (4.0 * m + 16.0) * eps_eff * tnorm
+             + math.sqrt(2.0 * m) * float(matvec_err))
     pad_scale = (4.0 * m + 16.0) * eps
 
     def _wsum(nodes):
@@ -843,24 +1072,39 @@ def _bracket(al, be, fam, support, *, broke_down: bool = False, b_stop: float = 
         if a <= 0.0 or a > th_lo + delta:
             raise DomainError(f"support endpoint a={a} must satisfy 0 < a <= lambda_min "
                               f"(observed Ritz min {th_lo:.6g})")
-        floor = 4.0 * eps * tnorm
+        floor = 4.0 * eps_eff * tnorm
         if a - 2.25 * delta <= floor or th_lo - delta <= floor:
             raise PrecisionLoss(
-                f"working float64 precision cannot certify f={fam!r}: support endpoint "
-                f"a={a:.3g} (Ritz min {th_lo:.3g}) lies within rounding uncertainty "
+                f"working precision cannot certify f={fam!r}: support endpoint "
+                f"a={a:.3g} (Ritz min {th_lo:.3g}) lies within perturbation uncertainty "
                 f"{2.25 * delta:.3g} of 0 at operator scale {tnorm:.3g}")
-        a_pin = min(a - 2.25 * delta, (th_lo - delta) * (1.0 - 16.0 * eps) - floor)
-        if fam == "inv":
-            lo_v, lo_a = _wsum(th + delta)
-            hi_v, hi_a = (_wsum(th - delta) if broke_down
-                          else _radau_eval_real(al - delta, be, func, a_pin))
-        else:
-            hi_v, hi_a = _wsum(th + delta)
-            lo_v, lo_a = (_wsum(th - delta) if broke_down
-                          else _radau_eval_real(al - delta, be, func, a_pin))
-        lo = lo_v - pad_scale * max(abs(lo_v), lo_a)
-        hi = hi_v + pad_scale * max(abs(hi_v), hi_a)
-        return (min(lo, hi), max(lo, hi))
+        a_pin = min(a - 2.25 * delta, (th_lo - delta) * (1.0 - 16.0 * eps_eff) - floor)
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            if fam == "inv":
+                lo_v, lo_a = _wsum(th + delta)
+                hi_v, hi_a = (_wsum(th - delta) if broke_down
+                              else _radau_eval_real(al - delta, be, func, a_pin))
+                sens = (delta_mv / a_pin) / a_pin
+            elif fam == "log":
+                hi_v, hi_a = _wsum(th + delta)
+                lo_v, lo_a = (_wsum(th - delta) if broke_down
+                              else _radau_eval_real(al - delta, be, func, a_pin))
+                sens = delta_mv / a_pin
+            else:
+                hi_v, hi_a = _wsum(th + delta)
+                lo_v, lo_a = (_wsum(th - delta) if broke_down
+                              else _radau_eval_real(al - delta, be, func, a_pin))
+                sens = 0.5 * delta_mv / math.sqrt(a_pin)
+            lo = lo_v - sens - pad_scale * max(abs(lo_v), lo_a)
+            hi = hi_v + sens + pad_scale * max(abs(hi_v), hi_a)
+        if not (math.isfinite(lo) and math.isfinite(hi)):
+            raise PrecisionLoss(f"certified {fam!r} bracket overflowed float64 working range")
+        lo, hi = min(lo, hi), max(lo, hi)
+        lo = float(np.nextafter(lo, -np.inf))
+        hi = float(np.nextafter(hi, np.inf))
+        if not (math.isfinite(lo) and math.isfinite(hi)):
+            raise PrecisionLoss(f"certified {fam!r} bracket overflowed float64 working range")
+        return (lo, hi)
     if b is None:
         raise OperatorAccessError(f"f={fam!r} needs support=(..., b) with b >= lambda_max")
     b = float(b)
@@ -869,32 +1113,58 @@ def _bracket(al, be, fam, support, *, broke_down: bool = False, b_stop: float = 
     if b < th_hi - delta:
         raise DomainError(f"support endpoint b={b} must satisfy b >= lambda_max "
                           f"(observed Ritz max {th_hi:.6g})")
-    b_pin = max(b + 2.25 * delta, (th_hi + delta) + 16.0 * eps * max(1.0, abs(th_hi)) + 4.0 * eps * tnorm)
-    if nv_scale is not None:
+    b_pin = max(b + 2.25 * delta, (th_hi + delta) + 16.0 * eps_eff * max(1.0, abs(th_hi)) + 4.0 * eps_eff * tnorm)
+
+    if mult_ldexp is None and nv_scale is not None:
         nv_f = float(nv_scale)
-        log_nv2 = 2.0 * math.log(nv_f)
-        if b_pin + log_nv2 > 709.78:
-            raise PrecisionLoss(f"nv^2 * exp({b_pin:.3g}) overflows float64 in certified bracket")
-        eval_exp = lambda x: _exp_with_norm_sq(x, nv_f)
-        duh = float(delta * eval_exp(np.array([b_pin]))[0])
-        fth = eval_exp(th)
-        lo_v = float(np.sum(w0 * fth))
-        lo_a = float(np.sum(w0 * np.abs(fth)))
-        hi_v, hi_a = ((lo_v, lo_a) if broke_down else _radau_eval_real(al, be, eval_exp, b_pin))
-        pad_exp = pad_scale + 4.0 * eps * (abs(log_nv2) + 1.0)
-        lo = max(0.0, lo_v - duh - pad_exp * max(abs(lo_v), lo_a))
-        hi = hi_v + duh + pad_exp * max(abs(hi_v), hi_a)
-        if not (math.isfinite(lo) and math.isfinite(hi)) or hi == 0.0:
-            raise PrecisionLoss("nv^2 * exp(A) bracket cannot be represented in finite non-zero float64")
-        return (min(lo, hi), max(lo, hi))
-    if b_pin > 709.0:
-        raise PrecisionLoss(f"exp({b_pin:.3g}) overflows float64 in certified bracket")
-    duh = delta * math.exp(b_pin)
-    lo_v, lo_a = _wsum(th)
-    hi_v, hi_a = ((lo_v, lo_a) if broke_down else _radau_eval_real(al, be, func, b_pin))
-    lo = lo_v - duh - pad_scale * max(abs(lo_v), lo_a)
-    hi = hi_v + duh + pad_scale * max(abs(hi_v), hi_a)
-    return (min(lo, hi), max(lo, hi))
+        if nv_f == 0.0:
+            return (0.0, 0.0)
+        m_nv, e_nv = math.frexp(nv_f)
+        mult_ldexp = (m_nv * m_nv, 2 * e_nv)
+
+    m_M, e_M = (1.0, 0) if mult_ldexp is None else (float(mult_ldexp[0]), int(mult_ldexp[1]))
+    if m_M == 0.0:
+        return (0.0, 0.0)
+    if m_M < 0.0:
+        raise InvalidArgument("exponential bracket scale multiplier must be non-negative")
+
+    # Base-2 (mantissa, 2^k) evaluation folding log(weight) and (m_M, 2^e_M) BEFORE exp/ldexp
+    u_th, k_exp2 = _shift_exp_ldexp(th, b_pin)
+    u_pin = float(_shift_exp_ldexp(np.array([b_pin], dtype=float), b_pin)[0][0])
+    pos_g = w0 > 0.0
+    with np.errstate(under="ignore"):
+        lo_mant = m_M * float(np.sum(np.exp(u_th[pos_g] + np.log(w0[pos_g])))) if np.any(pos_g) else 0.0
+    if broke_down:
+        hi_mant = lo_mant
+    elif m == 1:
+        hi_mant = m_M * math.exp(u_pin)
+    else:
+        d_rad = al[0] - b_pin
+        for j in range(1, m - 1):
+            d_rad = (al[j] - b_pin) - be[j - 1] * (be[j - 1] / d_rad)
+        al_ext = np.append(al[:m - 1], b_pin + be[m - 2] * (be[m - 2] / d_rad))
+        th_r, S_r = _eigh_tridiag(al_ext, be[:m - 1])
+        w_r = S_r[0, :] ** 2
+        ws_r = float(np.sum(w_r))
+        if ws_r > 0.0:
+            w_r = w_r / ws_r
+        u_r = _shift_exp_ldexp(th_r, b_pin)[0] - (int(math.floor(float(b_pin) / math.log(2.0))) - k_exp2) * math.log(2.0)
+        # Re-use exact same k_exp2 shift as u_th
+        if abs(k_exp2) <= 65536:
+            u_r = (th_r - k_exp2 * _LN2_HI) - k_exp2 * _LN2_LO
+        else:
+            u_r, k_r = _shift_exp_ldexp(th_r, b_pin)
+            if k_r != k_exp2:
+                u_r = u_r + (k_r - k_exp2) * math.log(2.0)
+        pos_r = w_r > 0.0
+        with np.errstate(under="ignore"):
+            hi_mant = m_M * float(np.sum(np.exp(u_r[pos_r] + np.log(w_r[pos_r])))) if np.any(pos_r) else 0.0
+
+    duh_mant = m_M * delta * math.exp(u_pin)
+    pad_exp = pad_scale + 4.0 * eps * (abs(e_M) * math.log(2.0) + 2.0)
+    lo_m = max(0.0, lo_mant - duh_mant - pad_exp * lo_mant)
+    hi_m = max(lo_m, hi_mant + duh_mant + pad_exp * hi_mant)
+    return _ldexp_outward_nonneg(lo_m, hi_m, k_exp2 + e_M)
 
 
 
@@ -1444,12 +1714,19 @@ def _slq_harvest(matvec, N=None, k=48, probes=8, seed=0, engine="lanczos", defla
 
 def _slq_trace(nodes, weights, N, f):
     """Tr f(A) ≈ N · Σ w·f(node) for a harvested measure."""
+    f_raw = f
     f, fam = _resolve_f(f)
     if fam in ("log", "sqrt") and nodes.size and float(nodes.min()) <= 0.0:
         warnings.warn(
             f"trace('{fam}'): the spectrum reaches <= 0 (min node "
             f"{float(nodes.min()):.3g}) — {fam} is not real there, the "
             "result will be NaN", RuntimeWarning, stacklevel=3)
+    if fam == "exp" or f_raw is np.exp or f_raw is math.exp:
+        m_n, e_n = math.frexp(float(N))
+        return _scaled_exp_sum(nodes, weights, m_n, e_n)
+    if isinstance(fam, tuple) and len(fam) == 2 and fam[0] == "exp" and not isinstance(fam[1], complex):
+        m_n, e_n = math.frexp(float(N))
+        return _scaled_exp_sum(float(fam[1]) * np.asarray(nodes, dtype=float), weights, m_n, e_n)
     vals = weights * np.asarray(f(nodes))
     s = np.sum(vals)
     return complex(N * s) if np.iscomplexobj(vals) else float(N) * float(s)

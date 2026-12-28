@@ -94,7 +94,7 @@ def _parse_blocks(A_blocks, raw=False):
                 raise ShapeError(f"block {k}: nodes and weights must be non-empty and of equal length")
             if not (np.all(np.isfinite(lam)) and np.all(np.isfinite(p))):
                 raise NonFiniteInput(f"block {k}: nodes and weights must be finite")
-            if np.any(p < 0) or not p.sum() > 0:
+            if np.any(p < 0) or not (float(np.max(p)) > 0):
                 raise InvalidArgument(f"block {k}: weights must be non-negative with positive mass")
             n_k = getattr(B, "n", None) or getattr(B, "N", None) or lam.size
         else:
@@ -104,17 +104,29 @@ def _parse_blocks(A_blocks, raw=False):
                                  "array (a batched stack is not a block)")
             if a.size == 0:
                 raise ShapeError(f"block {k} is empty")
+            a = a.astype(np.complex128 if np.iscomplexobj(a) else np.float64, copy=False)
             if not np.all(np.isfinite(a)):
                 raise NonFiniteInput(f"block {k} contains NaN or inf")
             if a.ndim == 2:
                 if a.shape[0] != a.shape[1]:
                     raise ShapeError(f"block {k} must be square, got shape {a.shape}")
-                nrm = float(np.linalg.norm(a))
-                if nrm > 0:
-                    defect = float(np.linalg.norm(a - a.conj().T)) / nrm
+                b_max = float(np.max(np.abs(a)))
+                if b_max > 0.0:
+                    _, e2 = math.frexp(b_max)
+                    a_s = (np.ldexp(a.real, -e2) + 1j * np.ldexp(a.imag, -e2)) if np.iscomplexobj(a) else np.ldexp(a, -e2)
+                    nrm_s = float(np.linalg.norm(a_s))
+                    defect = float(np.linalg.norm(a_s - a_s.conj().T)) / nrm_s
                     if defect > 8.0 * _EPS * math.sqrt(a.shape[0]):
                         raise NotHermitian(f"block {k} is not Hermitian (‖B − Bᴴ‖_F/‖B‖_F = {defect:.3g})")
-                lam = np.linalg.eigvalsh(0.5 * (a + a.conj().T)) if a.shape[0] > 1 else np.real(a).ravel()
+                    if a.shape[0] > 1:
+                        if 1e-140 <= b_max <= 1e140:
+                            lam = np.linalg.eigvalsh(0.5 * a + 0.5 * a.conj().T)
+                        else:
+                            lam = np.ldexp(np.linalg.eigvalsh(0.5 * (a_s + a_s.conj().T)), e2)
+                    else:
+                        lam = np.real(a).ravel()
+                else:
+                    lam = np.zeros(a.shape[0], dtype=np.float64)
             else:
                 if np.iscomplexobj(a) and np.any(np.imag(a) != 0):
                     raise DomainError(f"block {k}: eigenvalues of a Hermitian block are real")
@@ -126,7 +138,9 @@ def _parse_blocks(A_blocks, raw=False):
         lam, p = lam[o], p[o]
         keep = p > 0
         nodes.append(lam[keep])
-        weights.append(p[keep] / p[keep].sum())
+        pk = p[keep]
+        pk_s = pk / float(np.max(pk))
+        weights.append(pk_s / float(np.sum(pk_s)))
         raws.append(p[keep])
         sizes.append(float(n_k))
     if raw:
@@ -206,7 +220,7 @@ def block_subordination(A_blocks, zs, *, variance_profile, rtol=None, iters=2000
     wts = sizes / sizes.sum()
     density = -(wts @ G).imag / math.pi
     cert = BlockCert(residual=resid, contraction=contr, stalled=stalled, iterations=its, converged=conv,
-                     herglotz=np.all(G.imag <= 0, axis=0))
+                     herglotz=np.all(G.imag <= 0, axis=0), rtol=rtol)
     return BlockSubordinationResult(G=G, density=density, zs=z, block_weights=wts, cert=cert)
 
 

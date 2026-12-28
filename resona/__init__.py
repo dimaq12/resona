@@ -27,7 +27,7 @@ import importlib as _importlib
 from ._core.errors import ResonaError
 from . import _core
 
-__version__ = "6.0.5"
+__version__ = "6.0.6"
 __all__ = ["probe", "apply", "quadform", "ResonaError", "operator", "free", "rmt", "algebra",
            "dynamics", "defect", "solve"]
 

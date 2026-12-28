@@ -793,10 +793,13 @@ def cluster_order(p_asc, cluster_tol):
 
 # ------------------------------------------------------------------ driver
 def _all_regions_disjoint(real_recs, disc_recs):
-    """Verify strict pairwise disjointness among all complex discs and real intervals."""
+    """Verify strict pairwise disjointness among all complex discs, real intervals, and real axis."""
     nd = len(disc_recs)
     for i in range(nd):
         ci, r2i = disc_recs[i][0], disc_recs[i][1]
+        # Every certified disc represents a strictly non-real root (Im(z) != 0)
+        if ci[1] * ci[1] <= r2i:
+            return False
         for j in range(i + 1, nd):
             if not _two_discs_disjoint(ci, r2i, disc_recs[j][0], disc_recs[j][1]):
                 return False
@@ -826,9 +829,36 @@ def certify_polynomial(exact_high, factors, target_digits, cluster_tol):
     fixed_discs = []                               # (centre, r2n, mult) for exact point complex roots
     cplx_jobs = []                                 # (factor_idx, Q_high, qa_gauss, is_real_poly, mult)
     sturm_bits = 0
-    from ._solve_v5 import _GaussQ
-    for fidx, (m, Qh) in enumerate(factors):
-        cplx = any(hasattr(c, "im") and not isinstance(c, (int, Fr)) for c in Qh)
+    from ._solve_v5 import _GaussQ, _p_divexact, _p_gcd, _p_integral, _p_strip
+
+    # Split every complex-coefficient factor Q(z) = Q_re(z) + i Q_im(z) by g_R = gcd_{Q[x]}(Q_re, Q_im)
+    # so all real roots of Q(z) are isolated via the exact real Sturm+Krawczyk pipeline (R40),
+    # while Q / g_R has strictly non-real roots only.
+    work_factors = []
+    for m, Qh in factors:
+        cplx = any(hasattr(c, "im") and not isinstance(c, (int, Fr)) and Fr(c.im) != 0 for c in Qh)
+        if not cplx:
+            Qh_re = [Fr(c.re) if hasattr(c, "re") and not isinstance(c, (int, Fr)) else Fr(c) for c in Qh]
+            work_factors.append((m, _p_integral(Qh_re), False))
+            continue
+        p_re = _p_strip([Fr(c.re) if hasattr(c, "re") and not isinstance(c, (int, Fr)) else Fr(c) for c in Qh])
+        p_im = _p_strip([Fr(c.im) if hasattr(c, "im") and not isinstance(c, (int, Fr)) else Fr(0) for c in Qh])
+        g_real = _p_gcd(p_re, p_im)
+        if len(g_real) > 1:
+            work_factors.append((m, _p_integral(g_real), False))
+            q_rem = _p_divexact(Qh, g_real)
+        else:
+            q_rem = Qh
+        if len(q_rem) > 1:
+            q_rem = _p_integral(q_rem)
+            rem_cplx = any(hasattr(c, "im") and not isinstance(c, (int, Fr)) and Fr(c.im) != 0 for c in q_rem)
+            if rem_cplx:
+                work_factors.append((m, q_rem, True))
+            else:
+                q_rem_re = [Fr(c.re) if hasattr(c, "re") and not isinstance(c, (int, Fr)) else Fr(c) for c in q_rem]
+                work_factors.append((m, _p_integral(q_rem_re), False))
+
+    for fidx, (m, Qh, cplx) in enumerate(work_factors):
         if cplx:
             qa = [_gauss(c) for c in reversed(Qh)]
             while len(qa) > 1 and qa[0] == (0, 0):
@@ -878,8 +908,8 @@ def certify_polynomial(exact_high, factors, target_digits, cluster_tol):
             Qr = list(reversed(qa))
             cplx_jobs.append((fidx, Qr, [(Fr(c), Fr(0)) for c in qa], True, m))
 
-    # Enforce strict pairwise disjointness across ALL real intervals from ALL Yun factors
-    if len(factors) > 1 and len(real_recs) > 1:
+    # Enforce strict pairwise disjointness across ALL real intervals from ALL subfactors
+    if len(work_factors) > 1 and len(real_recs) > 1:
         max_refine_steps = 16000
         steps = 0
         while True:
@@ -927,7 +957,7 @@ def certify_polynomial(exact_high, factors, target_digits, cluster_tol):
             _complex_roots(Qh_job, qa_job, reals_for_f, m_job, wp_cross, tmp_out)
             for _, c, mult_c, (_, r2n) in tmp_out:
                 disc_recs.append((c, r2n, mult_c))
-        if len(factors) <= 1 or not disc_recs or _all_regions_disjoint(real_recs, disc_recs):
+        if not disc_recs or _all_regions_disjoint(real_recs, disc_recs):
             break
         wp_cross *= 2
         if wp_cross > max_wp:

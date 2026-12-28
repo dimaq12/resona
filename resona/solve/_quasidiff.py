@@ -47,7 +47,9 @@ def _safe_norm(v) -> float:
     m = float(np.max(np.abs(v)))
     if m == 0.0 or not math.isfinite(m):
         return m
-    return m * float(np.linalg.norm(v / m))
+    _, e = math.frexp(m)
+    sh = max(-1022, min(1022, e))
+    return math.ldexp(float(np.linalg.norm(v * math.ldexp(1.0, -sh))), sh)
 
 
 def min_norm_point(lmo, p0, max_iter=500, rtol=1e-13):
@@ -218,6 +220,23 @@ def _qd_dir_scale(lower, upper, d) -> float:
     return max(sl, su)
 
 
+def _max_abs_set(st) -> float:
+    if st[0] == "zono":
+        _, c, G = st
+        mc = float(np.max(np.abs(c))) if c.size else 0.0
+        mg = float(np.max(np.abs(G))) if G.size else 0.0
+        return max(mc, mg)
+    P = st[1]
+    return float(np.max(np.abs(P))) if P.size else 0.0
+
+
+def _scale_set(st, factor: float):
+    if st[0] == "zono":
+        _, c, G = st
+        return ("zono", c * factor, G * factor)
+    return ("hull", st[1] * factor)
+
+
 def dr_inclusion(lower, upper, rtol=1e-9, seed=0):
     """Exact test −∂̄f ⊆ ∂̲f.  ``lower`` / ``upper``: ('zono', c, G) or ('hull', P).
 
@@ -226,6 +245,17 @@ def dr_inclusion(lower, upper, rtol=1e-9, seed=0):
     ``complete`` False when the vertices of −∂̄f were sampled (then only a
     refutation is conclusive).
     """
+    max_abs = max(_max_abs_set(lower), _max_abs_set(upper))
+    if not math.isfinite(max_abs):
+        return dict(stationary=False, rate=float("nan"), witness=None, complete=False)
+    if max_abs == 0.0:
+        return dict(stationary=True, rate=0.0, witness=None, complete=True)
+    _, exp_max = math.frexp(max_abs)
+    sh = max(-1022, min(1022, exp_max))
+    inv_scale = math.ldexp(1.0, -sh)
+    lower = _scale_set(lower, inv_scale)
+    upper = _scale_set(upper, inv_scale)
+
     rng = np.random.default_rng(seed)
     verts, complete = _vertices(upper, rng)
     cand_dirs = []
@@ -281,7 +311,13 @@ def dr_inclusion(lower, upper, rtol=1e-9, seed=0):
                 best_witness = d
 
     stationary = best_witness is None
-    rate = 0.0 if stationary else float(best_rate)
+    if stationary:
+        rate = 0.0
+    else:
+        try:
+            rate = math.ldexp(float(best_rate), sh)
+        except OverflowError:
+            rate = -math.inf if best_rate < 0 else math.inf
     return dict(stationary=bool(stationary), rate=rate, witness=best_witness, complete=complete)
 
 

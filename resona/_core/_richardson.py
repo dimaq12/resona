@@ -37,7 +37,7 @@ from typing import NamedTuple, Sequence
 import numpy as np
 
 from ._backend import _host, _norm as _dev_norm, _xp
-from .errors import InvalidArgument, NonFiniteInput, ShapeError
+from .errors import DomainError, InvalidArgument, NonFiniteInput, ShapeError
 
 __all__ = ["richardson_step", "richardson_tableau", "richardson_extrapolate", "RichardsonEstimate",
            "neville_limit", "successive_defects", "observed_orders", "expansion_orders",
@@ -83,12 +83,45 @@ def _check_values(values, least=1) -> list:
     return v
 
 
+def _elim_step(coarse, fine, f: float):
+    """Constant-preserving overflow-safe evaluation of (f * fine - coarse) / (f - 1)."""
+    if _xp(fine) is not None or _xp(coarse) is not None:
+        return (f * fine - coarse) / (f - 1.0)
+    a = np.asarray(coarse)
+    b = np.asarray(fine)
+    if a.dtype.kind in "biu":
+        a = a.astype(np.float64)
+    if b.dtype.kind in "biu":
+        b = b.astype(np.float64)
+    denom = f - 1.0
+    if np.array_equal(a, b):
+        return b.copy() if b.ndim > 0 else b[()]
+    with np.errstate(over="ignore", invalid="ignore"):
+        out = (f * b - a) / denom
+    if not np.all(np.isfinite(out)):
+        fin_in = np.isfinite(a) & np.isfinite(b)
+        if np.any(fin_in & ~np.isfinite(out)):
+            with np.errstate(over="ignore", invalid="ignore"):
+                ha = 0.5 * a
+                hb = 0.5 * b
+                safe = 2.0 * (hb + (hb - ha) / denom)
+            if out.ndim == 0:
+                out = safe
+            else:
+                out = np.where(fin_in & ~np.isfinite(out), safe, out)
+    if np.ndim(coarse) == 0 and np.ndim(fine) == 0 and isinstance(out, np.ndarray) and out.ndim == 0:
+        return out[()]
+    return out
+
+
 def richardson_step(coarse, fine, order: float, ratio: float = 2.0):
     """One elimination of the h^order term: (r^p·fine − coarse) / (r^p − 1)."""
-    if order <= 0:
+    if isinstance(order, (bool, np.bool_)) or not (math.isfinite(float(order)) and float(order) > 0.0):
         raise InvalidArgument("richardson needs p>0")
-    f = _check_ratio(ratio) ** order
-    return (f * np.asarray(fine) - np.asarray(coarse)) / (f - 1.0)
+    f = _check_ratio(ratio) ** float(order)
+    if not math.isfinite(f) or f <= 1.0:
+        raise InvalidArgument(f"richardson: degenerate elimination factor r^p = {f!r}")
+    return _elim_step(coarse, fine, f)
 
 
 def richardson_tableau(values: Sequence, orders: Sequence, ratio: float = 2.0) -> list:
@@ -109,7 +142,7 @@ def richardson_tableau(values: Sequence, orders: Sequence, ratio: float = 2.0) -
         prev = T[-1]
         col = [None] * len(v)
         for k in range(j, len(v)):
-            col[k] = (f * prev[k] - prev[k - 1]) / (f - 1.0)
+            col[k] = _elim_step(prev[k - 1], prev[k], f)
         T.append(col)
     return T
 
@@ -143,14 +176,47 @@ def neville_limit(values: Sequence, ns: Sequence, p0: float = 1.0):
     ``values[k]`` is the quantity at resolution ``ns[k]``.  Column ``col`` uses
     the ratio (ns[k] / ns[k − col])^p0, so on a geometric doubling it removes
     n^{-p0}, n^{-2 p0}, … in turn.  Returns the top of the tableau."""
-    v = [np.asarray(x) for x in values]
-    ns = list(ns); L = len(v)
+    if isinstance(p0, (bool, np.bool_)):
+        raise InvalidArgument(f"richardson_limit: p0 must be a positive finite number, got {p0!r}")
+    try:
+        p0_f = float(p0)
+    except (TypeError, ValueError):
+        raise InvalidArgument(f"richardson_limit: p0 must be a positive finite number, got {p0!r}") from None
+    if not (math.isfinite(p0_f) and p0_f > 0.0):
+        raise InvalidArgument(f"richardson_limit: p0 must be finite and > 0, got {p0!r}")
+    v = _check_values(values, least=1)
+    if isinstance(ns, np.ndarray) and ns.ndim != 1:
+        raise ShapeError(f"richardson_limit: ns must be a 1-D sequence, got shape {ns.shape}")
+    try:
+        ns_raw = list(ns)
+    except TypeError:
+        raise InvalidArgument(f"richardson_limit: ns must be a sequence of resolutions, got {ns!r}") from None
+    L = len(v)
+    if len(ns_raw) != L:
+        raise ShapeError(f"richardson_limit: len(values)={L} does not match len(ns)={len(ns_raw)}")
+    ns_f = []
+    for item in ns_raw:
+        if isinstance(item, (bool, np.bool_)) or np.iscomplexobj(item):
+            raise InvalidArgument(f"richardson_limit: resolutions ns must be real positive numbers, got {item!r}")
+        try:
+            nf = float(item)
+        except (TypeError, ValueError):
+            raise InvalidArgument(f"richardson_limit: resolutions ns must be real positive numbers, got {item!r}") from None
+        if not math.isfinite(nf):
+            raise InvalidArgument(f"richardson_limit: resolutions ns must be finite, got {item!r}")
+        if not nf > 0.0:
+            raise DomainError(f"richardson_limit: resolutions ns must be strictly positive, got {item!r}")
+        ns_f.append(nf)
+    if len(set(ns_f)) != L:
+        raise InvalidArgument("richardson_limit: resolutions ns must be pairwise distinct")
     T = [v[:]]                                              # T[0] = raw column
     for col in range(1, L):
         prev = T[col - 1]; newcol = [None] * L
         for k in range(col, L):
-            r = (ns[k] / ns[k - col]) ** p0                 # Neville ratio (resolutions^p)
-            newcol[k] = (r * prev[k] - prev[k - 1]) / (r - 1.0)
+            r = (ns_f[k] / ns_f[k - col]) ** p0_f           # Neville ratio (resolutions^p)
+            if not math.isfinite(r) or r == 1.0:
+                raise DomainError("richardson_limit: degenerate or overflowing resolution ratio")
+            newcol[k] = _elim_step(prev[k - 1], prev[k], r)
         T.append(newcol)
     return T[L - 1][L - 1]
 

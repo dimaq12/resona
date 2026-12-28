@@ -15,8 +15,8 @@ spectrum.  Two consequences are exposed here:
 
 • The DEFECT-JUMP law: for a linear stationary iteration x ← J x + c (gradient
   descent, power iteration, Gauss–Seidel, PageRank), the defect of a doubling is
-  EXACTLY D_{2n} = J^n · D_n — so one cheap defect predicts the converged answer
-  with no extra iterations.
+  EXACTLY D_{2n} = J^n (I + J^n) D_n — so one cheap defect predicts the next
+  doubling defect with no extra state evaluations.
 
 • The PSEUDOSPECTRUM — the geometric half of the defect calculus.  For a NORMAL
   operator the spectrum is the whole story; for a defective one (a Jordan block)
@@ -52,6 +52,32 @@ def defect(P_n, P_2n) -> np.ndarray:
     b = np.asarray(P_2n)
     if a.shape != b.shape:
         raise InvalidArgument("P_n and P_2n must have the same shape")
+    if a.dtype == np.bool_ or b.dtype == np.bool_:
+        a = a.astype(np.int64) if a.dtype == np.bool_ else a
+        b = b.astype(np.int64) if b.dtype == np.bool_ else b
+    if np.issubdtype(a.dtype, np.integer) and np.issubdtype(b.dtype, np.integer):
+        if a.dtype.itemsize <= 4 and b.dtype.itemsize <= 4:
+            return a.astype(np.int64) - b.astype(np.int64)
+        if a.size == 0:
+            return np.empty(a.shape, dtype=np.int64)
+        amin, amax = int(np.min(a)), int(np.max(a))
+        bmin, bmax = int(np.min(b)), int(np.max(b))
+        if (
+            -4611686018427387904 <= amin
+            and amax <= 4611686018427387903
+            and -4611686018427387904 <= bmin
+            and bmax <= 4611686018427387903
+        ):
+            return a.astype(np.int64) - b.astype(np.int64)
+        diff_obj = a.astype(object) - b.astype(object)
+        dmin, dmax = int(np.min(diff_obj)), int(np.max(diff_obj))
+        if -9223372036854775808 <= dmin and dmax <= 9223372036854775807:
+            return diff_obj.astype(np.int64)
+        return diff_obj
+    if np.issubdtype(a.dtype, np.unsignedinteger) and a.dtype.itemsize <= 4:
+        a = a.astype(np.int64)
+    if np.issubdtype(b.dtype, np.unsignedinteger) and b.dtype.itemsize <= 4:
+        b = b.astype(np.int64)
     return a - b
 
 
@@ -385,9 +411,27 @@ def normality(A, N: int | None = None, rmatvec: Callable | None = None,
     if int(groups) <= 0:
         raise InvalidArgument(f"groups must be positive; got {groups}")
     if not callable(A):
+        import math
+        from .._core._backend import _host
         M = _astype(_asarray(A), _cdt(A))                     # device matrix: two matmuls there
+        mh = np.asarray(_host(M))
+        mmax = float(np.max(np.abs(mh))) if mh.size else 0.0
+        if mmax == 0.0:
+            return 0.0, 0.0
+        if mmax > 0.0 and (mmax < 1e-70 or mmax > 1e70):
+            e_m = max(-1022, min(1022, math.frexp(mmax)[1]))
+            inv_sc = math.ldexp(1.0, -e_m)
+            Ms = M * inv_sc
+            Cs = Ms @ Ms.conj().T - Ms.conj().T @ Ms
+            nrm_s = float(_norm(Cs))
+            if nrm_s == 0.0:
+                return 0.0, 0.0
+            try:
+                return math.ldexp(nrm_s * nrm_s, 4 * e_m), 0.0
+            except OverflowError:
+                return math.inf, 0.0
         C = M @ M.conj().T - M.conj().T @ M
-        return _norm(C) ** 2, 0.0
+        return float(_norm(C)) ** 2, 0.0
     if N is None:
         raise OperatorAccessError("normality(matvec, ...) needs N (and rmatvec=A*·x)")
     N = int(N)
@@ -804,28 +848,36 @@ def pseudospectrum(A, zs, eps: float, N: int | None = None,
 
 
 def defect_jump(D_n, J, n: int) -> np.ndarray:
-    """The exact defect-jump  D_{2n} = J^n · D_n  for a linear iteration matrix J
-    (or matvec).  Predicts the next-doubling defect without running the iteration.
+    """The exact defect-jump  D_{2n} = x_{2n} − x_{4n} = J^n (I + J^n) D_n
+    for a linear stationary iteration x_{k+1} = J x_k + b (matrix J or matvec).
+    Predicts the next-doubling defect without re-running the iteration.
     """
+    if isinstance(n, (bool, np.bool_)) or not isinstance(n, (int, np.integer)) or int(n) < 0:
+        raise InvalidArgument(f"defect_jump: n must be a non-negative integer, got {n!r}")
+    steps = int(n)
     mv = J if callable(J) else (lambda x, J=J: J @ x)
-    x = np.asarray(D_n)
-    for _ in range(n):
-        x = mv(x)
-    return x
+    y = np.asarray(D_n)
+    for _ in range(steps):
+        y = mv(y)
+    z = y
+    for _ in range(steps):
+        z = mv(z)
+    return y + z
 
 
 def generator_read(P_n, P_2n, t: float, n: int, solver: str = "be") -> np.ndarray:
     """Read the GENERATOR term a one-step solver already computed and threw
     away: for backward Euler,  D_n = P_n − P_2n = (t²/4n)·A²e^{−tA}u₀ + O(n⁻²),
-    so  (4n/t²)·D_n  estimates the Koopman-generator observable A²e^{−tA}u₀ —
-    from two runs of an UNMODIFIED solver, treated as a black box.
+    so  G_n = (4n/t²)·D_n  is a first-order (O(n⁻¹)) estimate of the
+    Koopman-generator observable A²e^{−tA}u₀ from two runs of an UNMODIFIED
+    solver, treated as a black box.
 
     Family: defect.py owns D_n = P_n − P_2n; this is D_n's leading
     coefficient under the solver's defect expansion.
 
-    Verified: absolute error O(n⁻²) exactly, on families
-    far beyond the original suite (graph Laplacians, complex Hermitian,
-    stiff κ=1e6, defective Jordan bands; the original: slopes −2.3…−2.0).
+    Verified: defect D_n matches (t²/4n)·A²e^{−tA}u₀ to O(n⁻²) (hence G_n
+    converges at O(n⁻¹), and one Richardson step 2·G_2n − G_n reaches O(n⁻²))
+    on graph Laplacians, complex Hermitian, stiff κ=1e6, defective Jordan bands.
 
     Notes: the constant is SOLVER-SPECIFIC — this formula is for
     backward Euler ("be"); Crank–Nicolson deviates O(1) (measured rel. dev.

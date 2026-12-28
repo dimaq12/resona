@@ -3,6 +3,31 @@
 All notable changes to resona.  The discipline throughout: every number below
 is printed by a test or a gallery stand, not asserted by hand.
 
+## [6.0.6] - 2026-12-28
+Mathematical identity, strict fail-closed self-certification, exact arithmetic,
+and extreme-scale covariance fixes closing all 50 reproducible counterexamples
+(`R01..R50`: 12 P0, 26 P1, 12 P2) from the Round-5 external audit of 6.0.5
+(`c283af5`) across both pure NumPy and compiled ISO C99 backends, locked by
+`tests/test_v606_external_audit_round5.py` with zero CPU or peak-heap regression.
+
+### Fixed
+- **Defect doubling identity, exact rational Wasserstein mismatch, and Richardson limits (`resona.defect`, `resona._core`, `THEORY.md`, `COOKBOOK.md`).**
+  - Fixed `defect.convergence_order_jumps` (`defect_jump`), `THEORY.md`, `COOKBOOK.md`, and `tests/test_theory.py` to propagate the true geometric doubling factor $D_{2n} = x_{2n} - x_{4n} = J^n(I + J^n)D_n$ (`R01`).
+  - `defect.spectral_mismatch` eliminates `int64`/`float64` precision loss, CDF jump quantization, extreme weight ratios (`1 : 1e-18`), and weight/node overflow via exact `Fraction` Wasserstein $W_1, W_2, W_\infty$ evaluation and power-of-two `ldexp` rescaling (`R20, R21, R22, R47, R48`).
+  - `defect.discretization_defect`, `defect.normality_defect`, `defect.generator_symbol(..., converged=True)`, `_core.richardson_step`, `_core.richardson_tableau`, and `_core.neville_limit` preserve narrow integer types without wrap-around, return observed 3-grid convergence orders, eliminate $O(10^{308})$ constant-sequence subtraction overflow, and enforce grid monotonicity (`R30, R31, R33, R42, R49`).
+- **Exact polynomial root isolation, Yun factor verification, and quasi-differential optimization (`resona.solve`).**
+  - Canonicalized `Fraction` numerators/denominators to arbitrary-precision Python `int` (eliminating `Fraction(np.int8)` 8-bit overflow), lossless extended-precision `np.longdouble` mantissa conversion, and exact $\prod_j \operatorname{monic}(Q_j)^{m_j} \equiv \operatorname{monic}(P)$ Yun factor verification before certification (`R02, R03, R46`).
+  - `solve.polynomial_roots_exact` extracts $\gcd_{\mathbb{Q}[x]}(P_{\mathrm{re}}, P_{\mathrm{im}})$ on complex polynomials to isolate exact real roots into real `(lo, hi)` intervals disjoint from non-real discs, and freezes `RootsResult` isolating snapshots against post-return mutation (`R40, R41`).
+  - `solve.nonsmooth_ravine(..., verify_quasidiff=True)` and `solve.lift_rank` use common power-of-two `frexp`/`ldexp` scaling so extreme $10^{-200}$ objectives and series remain scale-invariant (`R10, R32`).
+- **Chebyshev enclosures, Gauss-Radau subnormal/dtype rounding, Henrici pseudospectral disks, and Krylov true-residual contracts (`resona._core`, `resona.operator`, `resona.dynamics`).**
+  - Accounted for the $O(\|A\| / b)$ shift-and-scale rounding recurrence error in Chebyshev enclosures (`R04`), outward-rounded Gauss-Radau brackets across `float32`/subnormal `exp` outputs (`R05, R06`), and replaced 1D eigenvector-condition disks with Henrici's (1962) rigorous Schur departure-from-normality disk $\sum_{j=0}^{n-1} \nu^j d^{n-1-j} = d^n / r$ plus 0-extra-matvec joint Rayleigh-Ritz `NonHermitianSpectrum.radius` (`R08, R38`).
+  - Fixed `eigsh` cyclic breakdown recovery via orthogonal restart (`R19`), unclamped user `rtol`/`atol` true-residual checks in `gmres`/`minres` (`R29`), sign-only `brentq` root bracketing at `1e-200` (`R28`), scale-covariant `stieltjes` & MP shrinkage (`R27, R34`), defective/non-accretive `DomainError` guards in `fractional_power` (`R36`), and shift-normalized `dynamics.thermal_correlator` at $\pm 800 I$ (`R14`).
+- **Jaynes MaxEnt boundary quadrature, C99/NumPy small-parameter Beta inversion, and subtracted Voiculescu transforms (`resona.rmt`, `resona.free`, `resona._core._accel`).**
+  - Replaced single-panel GL32 with a 36-panel boundary-graded GL16 mesh and moment-closure verification in `rmt.beta_levels(..., family="maxent")` (`R13`), and removed the `1e-3` parameter floor in `beta_spectrum` via log-space incomplete-beta inversion across both pure NumPy and ISO C99 `_accel.c` down to $a, b = 10^{-14}$ (`R16`).
+  - Eliminated $\lambda_{\max} - \delta$ cancellation and tiny-atom pole clipping in `free.r_transform`, anchored `r_inverse`/`s_inverse` at exact $w \to 0^+$ analytical limits, and added narrow-integer upcasting and power-of-two scale covariance across `free.block_spectrum`, `free.cauchy`, `free.shock_time`, `rmt.mp_spikes`, `rmt.save`, and `rmt.clean_covariance` (`R07, R17, R18, R23, R24, R25, R26, R28, R35, R37, R43, R44`).
+- **Fail-closed Duhamel & Polar certificates, lossless `longdouble`/`Q(i)` exact EP atlas, and Procrustes scale safety (`resona.algebra`, `resona.dynamics`).**
+  - Enforced strict fail-closed certification on overflow/non-finite outputs in `dynamics.duhamel_grad` and `algebra.polar`, slice-invariant randomized sketch seeding in batched `polar`, true-output scaled residual evaluation and rank-deficient equivariance specification in `algebra.procrustes`, and lossless `np.longdouble` + $\mathbb{Q}(i)$ minimal-polynomial extraction in `dynamics.exceptional_points_exact` (`R09, R11, R12, R15, R39, R45, R50`).
+
 ## [6.0.5] - 2026-12-28
 Operator-theoretic mathematical upgrades and sixty-eight numerical, certification,
 scale-invariance, and Array-API portability fixes closing all 88 parameterized

@@ -13,6 +13,7 @@ linearities").  Two atoms ±1 merge into one band at the critical time t_c = 1.
 """
 from __future__ import annotations
 
+import math
 import numpy as np
 from . import _subordination as _sub
 
@@ -27,6 +28,55 @@ def burgers_density(spectral, t: float, xs, eta: float = 1e-3, g0=None) -> np.nd
     of the same fixed point.  `g0` warm-starts a t-sweep (see `shock_time`).
     """
     return _sub.averaged_dos(spectral, np.sqrt(max(t, 0.0)), xs, eta=eta, g0=g0)
+
+
+def _brentq_flow(f, a: float, b: float, xtol: float, rtol: float, maxiter: int = 100) -> float:
+    """Overflow/underflow-safe Brent root-finder on [a, b] using direct sign checks."""
+    fa, fb = float(f(a)), float(f(b))
+    if fa == 0.0:
+        return a
+    if fb == 0.0:
+        return b
+    if (fa > 0.0) == (fb > 0.0):
+        raise ValueError("f(a) and f(b) must have opposite signs")
+    c, fc = a, fa
+    d = e = b - a
+    for _ in range(maxiter):
+        if (fb > 0.0) == (fc > 0.0):
+            c, fc = a, fa
+            d = e = b - a
+        if abs(fc) < abs(fb):
+            a, b, c = b, c, b
+            fa, fb, fc = fb, fc, fb
+        tol1 = 2.0 * rtol * abs(b) + 0.5 * xtol
+        xm = 0.5 * (c - b)
+        if abs(xm) <= tol1 or fb == 0.0:
+            return b
+        if abs(e) >= tol1 and abs(fa) > abs(fb) and math.isfinite(fa) and math.isfinite(fc):
+            s = fb / fa
+            if a == c:
+                p = 2.0 * xm * s
+                q = 1.0 - s
+            else:
+                q = fa / fc
+                r = fb / fc
+                p = s * (2.0 * xm * q * (q - r) - (b - a) * (r - 1.0))
+                q = (q - 1.0) * (r - 1.0) * (s - 1.0)
+            if p > 0.0:
+                q = -q
+            p = abs(p)
+            if 2.0 * p < min(3.0 * xm * q - abs(tol1 * q), abs(e * q)):
+                e, d = d, p / q
+            else:
+                d = xm
+                e = d
+        else:
+            d = xm
+            e = d
+        a, fa = b, fb
+        b = b + (d if abs(d) > tol1 else (tol1 if xm > 0.0 else -tol1))
+        fb = float(f(b))
+    return b
 
 
 def _caustic_time(spectral, t_max):
@@ -45,7 +95,6 @@ def _caustic_time(spectral, t_max):
     if it is wider than 3× the median per-probe node spacing AND every probe sees
     it (its own spanning gap ≤ 2× the merged one; band-edge Ritz values coincide
     across probes, interior ones interleave).  A gapless band returns None."""
-    from .._core._krylov import brentq
     lam, w = _sub._nw(spectral)
     lam = np.asarray(lam, float); w = np.asarray(w, float)
     o = np.argsort(lam); lam, w = lam[o], w[o]
@@ -79,13 +128,23 @@ def _caustic_time(spectral, t_max):
                         return False
                 return True
             cand = np.array([r for r in cand if genuine(lam[r], lam[r + 1])], int)
-    psi = lambda u: float(np.sum(w / (u - lam) ** 3))
+    if cand.size == 0:
+        return None
+    scale = float(np.abs(lam).max()) or 1.0
+    if 1e-30 <= scale <= 1e30:
+        lam_s = lam
+        exp2 = 0
+    else:
+        _, exp2 = math.frexp(scale)
+        lam_s = np.ldexp(lam, -exp2)
+    psi = lambda u: float(np.sum(w / (u - lam_s) ** 3))
     best = None
     for r in cand:
-        a, b = lam[r], lam[r + 1]
+        a, b = lam_s[r], lam_s[r + 1]
         eps = 1e-12 * (b - a)
-        u = brentq(psi, a + eps, b - eps, xtol=1e-15 * max(abs(a), abs(b)), rtol=4 * np.finfo(float).eps)
-        tc = 1.0 / float(np.sum(w / (u - lam) ** 2))
+        u = _brentq_flow(psi, a + eps, b - eps, xtol=1e-15 * max(abs(a), abs(b)), rtol=4 * np.finfo(float).eps)
+        tc_s = 1.0 / float(np.sum(w / (u - lam_s) ** 2))
+        tc = tc_s if exp2 == 0 else math.ldexp(tc_s, 2 * exp2)
         best = tc if best is None else min(best, tc)
     return best if best is not None and best <= t_max else None
 

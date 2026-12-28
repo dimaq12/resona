@@ -28,8 +28,17 @@ from typing import Callable
 import numpy as np
 from .._core._lanczos import _eigh_tridiag
 from .._core._lanczos import apply as _apply, _thermal_state
+from .._core.errors import InvalidArgument
 
 __all__ = ["correlator"]
+
+
+def _boltzmann_weights_from_logs(log_wts: np.ndarray) -> np.ndarray:
+    """Shift log-weights by their global maximum across probes before exponentiating
+    so C(t) is strictly invariant under H -> H + c*I for arbitrary energy offsets c."""
+    lw_max = float(np.max(log_wts))
+    with np.errstate(under="ignore"):
+        return np.exp(log_wts - lw_max)
 
 
 def _evolve_all(Hmv, v, ts, k, tol):
@@ -61,10 +70,10 @@ def _correlator_one_basis(Hmv, Omv, beta, ts, N, probes, k, seed, tol=1e-12):
     ψ_β (and of Oψ_β) does not depend on t.  None → the caller's stepping
     path (the basis is too short for the largest t)."""
     out = np.zeros((probes, len(ts)), complex)
-    wts = np.zeros(probes)
+    log_wts = np.empty(probes, float)
     for p in range(probes):
-        psi, w = _thermal_state(Hmv, beta, N, seed=seed + p, k=k)
-        wts[p] = w
+        psi, lw = _thermal_state(Hmv, beta, N, seed=seed + p, k=k, return_log_weight=True)
+        log_wts[p] = lw
         phi = np.asarray(Omv(psi), complex)
         if not np.any(phi):
             continue
@@ -74,6 +83,7 @@ def _correlator_one_basis(Hmv, Omv, beta, ts, N, probes, k, seed, tol=1e-12):
             return None
         for i in range(len(ts)):
             out[p, i] = np.vdot(Ps[:, i], np.asarray(Omv(Fs[:, i]), complex))
+    wts = _boltzmann_weights_from_logs(log_wts)
     wsum = float(wts.sum())
     return np.zeros(len(ts), dtype=complex) if wsum == 0.0 else (out * wts[:, None]).sum(0) / wsum
 
@@ -88,6 +98,8 @@ def correlator(Hmv: Callable, Omv: Callable, beta: float, ts, N: int,
     used only when its a-posteriori error β_k·|e_kᵀe^{−iTt}e₁| stays below
     1e-12 at every t; otherwise (t·‖H‖ too large for k) the per-step
     Krylov evolution below is used.  FFT C(t) for the spectral function S(ω)."""
+    if probes < 1:
+        raise InvalidArgument("probes must be >= 1")
     ts = np.asarray(ts, float)
     fast = _correlator_one_basis(Hmv, Omv, beta, ts, N, probes, k, seed)
     if fast is not None:
@@ -95,10 +107,10 @@ def correlator(Hmv: Callable, Omv: Callable, beta: float, ts, N: int,
     dts = np.diff(ts)
     uniform = len(ts) > 1 and np.allclose(dts, dts[0])
     out = np.zeros((probes, len(ts)), complex)
-    wts = np.zeros(probes)
+    log_wts = np.empty(probes, float)
     for p in range(probes):
-        psi, w = _thermal_state(Hmv, beta, N, seed=seed + p, k=k)
-        wts[p] = w
+        psi, lw = _thermal_state(Hmv, beta, N, seed=seed + p, k=k, return_log_weight=True)
+        log_wts[p] = lw
         phi = np.asarray(Omv(psi), complex)
         if not np.any(phi):
             continue
@@ -108,7 +120,7 @@ def correlator(Hmv: Callable, Omv: Callable, beta: float, ts, N: int,
             # matvecs; per-step Krylov error ~1e-12 accumulates linearly and
             # stays far below the typicality noise
             dt = float(dts[0])
-            step = lambda v: _apply(Hmv, lambda lam: np.exp(-1j * dt * lam),
+            step = lambda v: _apply(Hmv, ("exp", -1j * dt),
                                    v, k=k, hermitian=False)
             psi_t, phi_t = psi.astype(complex), phi
             if ts[0] != 0.0:
@@ -116,7 +128,7 @@ def correlator(Hmv: Callable, Omv: Callable, beta: float, ts, N: int,
                 # incremental loop, else i=0 would report C(t−ts[0]).
                 t0 = float(ts[0])
                 evolve0 = lambda v: _apply(Hmv,
-                                           lambda lam: np.exp(-1j * t0 * lam),
+                                           ("exp", -1j * t0),
                                            v, k=k, hermitian=False)
                 psi_t, phi_t = evolve0(psi_t), evolve0(phi_t)
             for i, t in enumerate(ts):
@@ -128,10 +140,11 @@ def correlator(Hmv: Callable, Omv: Callable, beta: float, ts, N: int,
                 if t == 0.0:
                     psi_t, phi_t = psi.astype(complex), phi
                 else:
-                    psi_t = _apply(Hmv, lambda lam: np.exp(-1j * t * lam),
+                    psi_t = _apply(Hmv, ("exp", -1j * float(t)),
                                   psi.astype(complex), k=k, hermitian=False)
-                    phi_t = _apply(Hmv, lambda lam: np.exp(-1j * t * lam),
+                    phi_t = _apply(Hmv, ("exp", -1j * float(t)),
                                   phi, k=k, hermitian=False)
                 out[p, i] = np.vdot(psi_t, np.asarray(Omv(phi_t), complex))
+    wts = _boltzmann_weights_from_logs(log_wts)
     wsum = float(wts.sum())
     return np.zeros(len(ts), dtype=complex) if wsum == 0.0 else (out * wts[:, None]).sum(0) / wsum
